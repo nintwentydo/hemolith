@@ -43,7 +43,7 @@ from pathlib import Path
 import both
 import hanging
 from both import HANG_FLUSH, HANG_OPEN, HANG_WRITE, Bad, need
-from hanging import CLOSE, CLOSE_EACH, SLACK, Hanging
+from hanging import ALL_IS_SAVED, CLOSE, CLOSE_EACH, FAILED_TO_CLOSE, SLACK, Hanging
 from real import Real, Refused, build
 
 OPEN = 5.0            # How long the server waits for its databases. See program.blood.
@@ -165,13 +165,13 @@ def early(h):
     said = h.server.log()
     need(not h.server.find_port(), "it listened already, so this shows nothing")
     need("Warning: 3 databases with cache_mb=" in said, f"it opens databases, and hasn't said yet that their caches may not fit: '{said[-500:]}'")
-    ended = h.stop(("Told to stop before it listened.", "Ended without closing every database"), CLOSE + len(h.names) * CLOSE_EACH)
+    ended = h.stop(("Told to stop before it listened.", FAILED_TO_CLOSE, ALL_IS_SAVED), CLOSE + len(h.names) * CLOSE_EACH)
     return f"it was told to stop before it listened, and ended {ended:.1f} s after that"
 
 
 def stopping(h):
     took = start_on_hanging_disk(h, 1)
-    ended = h.stop(("Ended without closing every database",), CLOSE + len(h.names) * CLOSE_EACH)
+    ended = h.stop((FAILED_TO_CLOSE, ALL_IS_SAVED), CLOSE + len(h.names) * CLOSE_EACH)
     return f"it listened after {took:.1f} s, and ended {ended:.1f} s after SIGTERM"
 
 

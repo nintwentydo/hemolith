@@ -25,7 +25,7 @@ from plant_mistakes import copy_workspace
 from real import WORKSPACE, build
 
 HERE = Path(__file__).resolve().parent
-S, L, T = "hemolith/store/", "hemolith/log/", "hemolith/tables/"
+S, L, T, E = "hemolith/store/", "hemolith/log/", "hemolith/tables/", "hemolith/engine/"
 
 
 def look(kind, split, *more):
@@ -54,10 +54,14 @@ MISTAKES = [
      look("flush", "log", "--every", "1"), BACK),
     ("opening doesn't notice that the log ends before a save that the root knows of",
      [(S + "open.blood", "        if opening.last() < saved { fail Error.LogEndsEarly { last: opening.last(), saved } }\n", "        let _ = opening.last() < saved\n")], look("lied", "log", "--every", "1", "--endings", "4"), f"{GONE}|ends at"),
+    # A lie can leave a folder like that too, but only one that lost something. This leaves every one.
+    ("the logs of a database that was never finished stay",
+     [(E + "folders.blood", "if name.starts_with(\"log\") && !is_surely_own(folder, main, d.id)? { continue }", "if name.starts_with(\"log\") && (d.stage == .BeingMade || !is_surely_own(folder, main, d.id)?) { continue }")],
+     look("lied", "users", "--every", "30"), r"databases/\d+ stays with \['log0'(, 'log1')?\], and only"),
     ("a full disk is only found out after the write is in the log",
      [(S + "write.blood", "    s.room_for(pages + FEW, room)?\n", "    let _ = pages\n    let _ = room\n"),
-      (S + "write.blood", "        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed)?\n        append(", "        put_pages(s, sealed)?\n        append(")],
-     look("full", "log", "--every", "2"), f"{BACK}|was only full"),
+      (S + "write.blood", "        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed, bytes)?\n        append(", "        put_pages(s, sealed, bytes)?\n        append(")],
+     look("full", "log", "--every", "2"), f"{BACK}|was only full|can't be opened just now: the disk is full"),
     ("a write that waits for its turn behind a hanging disk forgets its time limit",
      [(T + "layer.blood", "        cutoff.check()?\n        match move (try m.s.inner.begin_within(", "        match move (try m.s.inner.begin_within(")], look("hangs", "log", "--every", "2"), r"with a limit of \d+ ms took"),
     # Either of these by itself does no harm here. It takes two disk errors, and there's only one in these runs.

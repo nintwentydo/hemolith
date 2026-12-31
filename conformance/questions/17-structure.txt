@@ -1896,6 +1896,26 @@ alter table Item alter column day set default now()
 alter table Item alter column nope set default 1
 --- refuse unknown_field
 
+=== JSON can't start as a bare null
+why: It would look the same as a missing value. Inside something else, a null is fine.
+--- schema
+create table Item (n int, j json optional)
+--- ask
+alter table Item alter column j set default 'null'
+--- refuse bad_rule
+--- ask
+alter table Item alter column j set default json 'null'
+--- refuse bad_rule
+--- ask
+alter table Item add column k json default json ' null '
+--- refuse bad_rule
+--- ask
+alter table Item alter column j set default json '{"a": null}';
+insert into Item set n = 1
+--- changed 1
+--- after
++ Item {"n": 1, "j": {"a": null}}
+
 === A field can only be required if every row has it
 why: y has no c. The refusal changes nothing, so y is still missing afterwards. Filling it in first, in the same request, makes it work, and then a row without one is refused.
 --- schema
@@ -3907,6 +3927,62 @@ drop index on Item (a, b)
 create index both on Item (b)
 --- changed 0
 --- after
+
+=== Two indexes can't share a name in the middle of a list
+why: The name has to be free when its turn comes. Dropping the first index after that is too late, and a drop by name would have to guess. Dropping it before is fine, and then the name means the new one.
+reading: structure-in-turn
+--- schema
+create table Item (a int, b int);
+create table Other (c int)
+--- ask
+create index quick on Item (a);
+create index quick on Item (b);
+drop index on Item (a)
+--- refuse duplicate_name
+--- ask
+create index quick on Item (a);
+create index quick on Other (c);
+drop table Item
+--- refuse duplicate_name
+--- ask
+create index quick on Item (a);
+drop index quick;
+create index quick on Other (c);
+drop index quick;
+create index quick on Item (b)
+--- changed 0
+--- after
+--- ask
+create index quick on Item (a);
+drop index quick
+--- refuse duplicate_name
+--- ask
+drop index on Item (b);
+create index quick on Item (a)
+--- changed 0
+--- after
+
+=== Dropping an index by a field that isn't there
+why: That's a slip in the field's name, so the refusal is about the field. After a rename, only the new name works.
+reading: structure-in-turn, drop-nothing
+--- schema
+create table Item (a int, b int);
+create index on Item (a)
+--- ask
+drop index on Item (c)
+--- refuse unknown_field
+--- ask
+alter table Item rename column a to c;
+drop index on Item (a)
+--- refuse unknown_field
+--- ask
+alter table Item rename column a to c;
+drop index on Item (c)
+--- changed 0
+--- after
+--- ask
+drop index on Item (c)
+--- refuse unknown_index
 
 # Everything or nothing
 

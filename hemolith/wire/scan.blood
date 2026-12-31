@@ -142,6 +142,12 @@ priv fn take_text(mut s: Scan) -> str fails { Trouble } {
     let first = peek(mut s)?
     let start = s.at
     if first != '"' { skip_other(mut s)?; fail wrong(start) }
+    // Finds the end and undoes the escapes in one go. If anything is wrong with the string, what follows says what and where.
+    let once = std.json.Pull.with_surrogates(s.src[start..], .Reject)
+    if (try once.read_str()) is .Ok(text) {
+        s.at = start + once.offset()
+        return text
+    }
     decode_text(take_raw(mut s)?) catch { Trouble { at, kind } => fail Trouble { at: start + at, kind } }
 }
 

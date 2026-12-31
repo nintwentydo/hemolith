@@ -24,6 +24,7 @@ from pathlib import Path
 
 from plant_mistakes import copy_workspace
 from real import WORKSPACE, build
+from ending import run_with_limit  # After real.py, which says where that is.
 
 HERE = Path(__file__).resolve().parent
 S, T, R, E = "hemolith/store/", "hemolith/tables/", "hemolith/run/", "hemolith/engine/"
@@ -49,8 +50,8 @@ Mistake = collections.namedtuple("Mistake", "name edits words wanted never", def
 MISTAKES = [
     # The writer still waits for the flush. So all that can go is something that somebody else saw.
     Mistake("readers get a write before it's flushed",
-            [(S + "write.blood", "    if looked.is_err() { store.stop(); fail Error.Stopped }\n    logged\n",
-              "    if looked.is_err() { store.stop(); fail Error.Stopped }\n    if logged >= 40 { store.publish(logged) }\n    logged\n"),
+            [(S + "write.blood", "names: sealed.names }, move sealed, move unused)\n    logged\n",
+              "names: sealed.names }, move sealed, move unused)\n    if logged >= 40 { store.publish(logged) }\n    logged\n"),
              (S + "write.blood", "    if seen { return }\n", "    if seen && logged < 40 { return }\n")],
             (*LISTS, *CUTS), SEEN, SAVED),
     # After a clean stop the root can say that such a write is safe. Then Hemolith itself sees that its log is too short, and won't open.
@@ -159,7 +160,7 @@ def is_noticed(mistake, code, said):
 def run(base, name, program, words):
     folder = base / f"{name}-runs"
     folder.mkdir()
-    ran = subprocess.run([sys.executable, HERE / "histories.py", "--program", program, "--seconds", "20", "--seed", "7", *words], capture_output=True, text=True, timeout=500,
+    ran = run_with_limit([sys.executable, HERE / "histories.py", "--program", program, "--seconds", "20", "--seed", "7", *words], 500,
                          env={**os.environ, "CHECK_FOLDER": str(folder)})
     return ran.returncode, ran.stdout + ran.stderr[-600:]
 

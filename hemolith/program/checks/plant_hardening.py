@@ -22,6 +22,7 @@ from pathlib import Path
 
 from plant_mistakes import copy_workspace
 from real import WORKSPACE, build
+from ending import end_all  # After real.py, which says where that is.
 
 LONG = ("long.py", "--seconds", "40", "--rounds", "12", "--kills", "0", "--clients", "8", "--seed", "1")
 
@@ -95,8 +96,17 @@ MISTAKES = [
      [("hemolith/store/store.blood", "    if s.core.is_stopped() { return false }\n    if (try", "    if s.core.is_stopped() { return true }\n    if (try")],
      ("databases.py", "--only", "failed_at_the_stop"), "its disk fails at the stop, it ended with 0"),
     ("nobody remembers that a database's disk failed before the stop",
-     [("hemolith/engine/keep.blood", "if !is_told { e.leave_unfinished(number) }", "if false && !is_told { e.leave_unfinished(number) }")],
+     [("hemolith/engine/keep.blood", "            e.leave_unfinished(number)\n            if is_proven {", "            if is_proven {")],
      ("databases.py", "--only", "failed_at_the_stop"), "its disk failed a while before the stop, it ended with 0"),
+    ("the last line says that all is well when nobody could look, on a file system that wasn't tested",
+     [("hemolith/program/program.blood", "give_up(end, shared.with { e => e.if_it_cant_close() })", "give_up(end, \"Everything that was answered as saved is saved.\")")],
+     hanging("closing_untested"), "the log doesn't say 'First copy"),
+    ("the same when it's closing the databases, on a file system that wasn't tested",
+     [("hemolith/program/program.blood", "{ give_up(end, advice) }", "{ give_up(end, \"Everything that was answered as saved is saved.\") }")],
+     hanging("hurried_untested"), "the log doesn't say 'First copy"),
+    ("the same when a request still waits, on a file system that wasn't tested",
+     [("hemolith/server/ending.blood", "match Database.if_it_cant_close() { .Some(text) => \" $text\", .None => \"\" }", "match Database.if_it_cant_close() { .Some(_) => \" Everything that was answered as saved is saved.\", .None => \"\" }")],
+     hanging("reads_untested"), "the log doesn't say 'First copy"),
     ("a request goes to whichever database has the name by then",
      [("hemolith/engine/layer.blood", "            if !is_same {", "            if false && !is_same {")],
      ("databases.py", "--only", "removed_while_waiting"), "a write to a database that's gone got"),
@@ -105,13 +115,13 @@ MISTAKES = [
     ("every spare keeper works all the time",
      [("hemolith/engine/keep.blood", "    n >= KEEPERS_AT_ONCE\n", "    n >= 1_000\n")], starting("hurry"), "after a second signal, the logs of"),
     ("a database that's being opened is said not to be there",
-     [("hemolith/engine/words.blood", ".Fine | .Opening => shut_for_now(it) }", ".Fine | .Opening => not_there(name) }")],
+     [("hemolith/engine/words.blood", ".Fine | .Opening => being_opened(it) }", ".Fine | .Opening => not_there(name) }")],
      starting("stuck"), "a read of 'one': it got unknown_database"),
     ("/health says that all is well while a database can't be used",
      [("hemolith/engine/keep.blood", "if !all[i].is_removed && all[i].why_shut().is_some() { return false }", "if false { return false }")],
      starting("stuck"), "while two databases can't be used"),
     ("a removed database's files are deleted while it's still being opened",
-     [("hemolith/engine/keep.blood", "            if all[i].is_claimed { continue }\n            if best is", "            if all[i].is_claimed && !all[i].is_removed { continue }\n            if best is")],
+     [("hemolith/engine/keep.blood", "if all[i].is_claimed || (all[i].health is .Broken(_) && !all[i].is_removed) {", "if (all[i].is_claimed || all[i].health is .Broken(_)) && !all[i].is_removed {")],
      starting("stuck"), "while they were being opened"),
     ("nobody listens for SIGTERM until the server listens for requests",
      [("hemolith/program/program.blood", "is_told = ready.is_told_to_stop(1_000_000)", "is_told = false && ready.is_told_to_stop(1_000_000)")],
@@ -181,7 +191,8 @@ def plant(source, base, number, mistake, given, running):
         except subprocess.TimeoutExpired:
             return f"{script} hadn't ended after ten minutes", ""
         finally:
-            check.kill()
+            if check.poll() is None:
+                end_all(check.pid)
             check.wait()
         if want is None:
             return "" if check.returncode == 0 else f"{script} complains, and nothing is wrong: {(out + err)[-1500:]}", out.splitlines()[-1] if out else ""

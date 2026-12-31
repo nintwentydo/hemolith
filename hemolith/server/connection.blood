@@ -61,7 +61,7 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
+    if c.rx.is_empty() && receive_next(fd, mut c, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
@@ -70,11 +70,12 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    end_and_log(shared.progress[c.thread], shared.log, number, std.sys.Clock.now() - started, outcome)
+    end_and_log(shared.progress[c.thread], shared.log, mut c.line, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
     // write what's there already.
     if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
+    c.answered = true
     keep && phase(shared) == SERVING
 }
 
@@ -86,7 +87,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
     let whole = false
     let ready = try prepare(fd, mut c, started, mut room, mut whole, mut outcome, shared)
     match move ready {
-        .Ok(.Run(p)) => run_request(fd, mut c, move p, mut room, mut outcome, shared),
+        .Ok(.Run(p)) => run_request(fd, mut c, move p, started, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
             // The status is 200 either way. Another one would have a service manager start the server again, and that mends no disk.
@@ -147,7 +148,7 @@ priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
 priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut outcome: Outcome, shared: Shared) -> Next
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
-    let read = try read_head(fd, mut c, started + settings.head_time_ms * MS, shared)
+    let read = try read_head(fd, mut c, started + head_ms(settings) * MS, shared)
     // Before anything is refused, a bad head included.
     c.head_only = asks_for_head(c.rx.view_of())
     let (head, end) = read?
@@ -205,6 +206,9 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     .Run(Ready { work: Work { by: login, allowed, kind, request, once, until, place: 0 }, keep: head.keep_alive })
 }
 
+/// How long a head may take. It's part of the request, so never longer than all of that.
+priv fn head_ms(s: Settings) -> u64 { std.num.min(s.head_time_ms, s.request_time_ms) }
+
 /// The head at the front of `c.rx`, and where it ends.
 priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (http.RequestHead, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
@@ -218,10 +222,10 @@ priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (ht
             .Refused { status, .. } => fail .Refused(bad_head(status, s)),
             .More => (),
         }
-        match receive(fd, mut c, until, FINISHING, shared) {
+        match receive_more(fd, mut c, until, shared) {
             .More => (),
             .Closed => fail .Left,
-            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${s.head_time_ms} ms."),
+            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${head_ms(s)} ms."),
             .Stopping => fail .Refused(Refusal { status: 503, error: server_stopping() }),
         }
     }
@@ -242,7 +246,7 @@ priv fn bad_head(status: u16, s: Settings) -> Refusal {
 /// Waits for more of a body.
 priv fn more_body(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
-    match receive(fd, mut c, until, FINISHING, shared) {
+    match receive_more(fd, mut c, until, shared) {
         .More => (),
         .Closed => fail .Left,
         .Late => fail refuse(408, .Limit, "request_too_slow", "All of a request has to arrive within ${shared.settings.request_time_ms} ms."),

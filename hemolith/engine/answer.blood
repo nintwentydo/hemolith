@@ -125,6 +125,9 @@ priv fn try_once(m: hemolith.tables.Moment, asked: Asked, mut known: hemolith.ru
         let .Some(request) = asked.request else { fail asked.refusal.clone() ?? never() }
         let q = question(asked, request)
         if asked.changes { return write(asked, q, mut known, mut answer, send)? }
+        answer.set_only_reads()
+        // The whole read runs before `send` is called again, so one whose client has already gone mustn't begin.
+        give_up_if_nobody_waits(mut answer, send)?
         let found = hemolith.run.read_request(q, mut known, { need => may(asked, need) }) catch { e => fail refuse(asked, e) }
         write_rows(found, mut answer, send)?
         answer.finish()?
@@ -153,6 +156,14 @@ priv fn may(asked: Asked, need: hemolith.run.Need) -> bool {
         .Delete => .Rows { action: .Delete, database, table },
         .Structure => .Structure { database },
     })
+}
+
+/// Fails if the client has gone, and for no other reason.
+///
+/// If the time is up, `run` finds out for itself. **What it says then counts for more,** because it knows whether an earlier copy of a write
+/// could have been saved. From here it would sound as if nothing had been. If the server is stopping, the next `send` says so again.
+priv fn give_up_if_nobody_waits(mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
+    if send(mut answer) is .Some(why) { if why.code == "client_left" { fail why } }
 }
 
 /// A request that changes something and has no ID. Its whole answer is made before anything is saved, so if there can't be one, nothing
@@ -193,6 +204,8 @@ priv fn write_done(done: hemolith.run.Done, mut answer: hemolith.wire.AnswerWrit
 priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith.run.Structure, mut answer: hemolith.wire.AnswerWriter,
                    send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> Try
     needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
+    // Before anything runs or is kept. This error is never kept as the reply, so sending the write again still works.
+    give_up_if_nobody_waits(mut answer, send)?
     let bytes = match asked.request {
         .None => keep_refusal(key, asked.refusal.clone() ?? never())?,
         .Some(request) => {
@@ -268,6 +281,7 @@ priv fn not_kept(why: hemolith.run.ChangeError) -> hemolith.wire.Error {
     match why {
         .BadWriteId => hemolith.wire.write_id_too_new("The time in this write_id is more than a day ahead of the server's clock. Check the clock that made it."),
         .Failed(e) if e.code == "disk_full" => hemolith.wire.disk_full("The disk is full, so this refusal couldn't be saved. This try changed nothing.").with_maybe_done(),
+        .Failed(e) if e.code == "damaged_reply" => hemolith.wire.Error.new(.Broken, e.code, "This write came before, but its saved reply is damaged, so nobody knows how it went. Look at the data before you try again. Not finding the change doesn't prove that it never happened.").with_maybe_done(),
         .Failed(e) | .MaybeSaved(e) => hemolith.wire.Error.new(.Broken, e.code, "The storage couldn't save this refusal, so nobody knows whether an earlier copy of this write was made. Send it again with the same ID.").with_maybe_done(),
         _ => hemolith.wire.Error.new(.Broken, "not_kept", "The storage refused to save this refusal. Send it again with the same ID.").with_maybe_done(),
     }

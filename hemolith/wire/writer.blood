@@ -39,6 +39,8 @@ pub struct AnswerWriter {
     priv refusal: Option<Refusal>,
     /// Whether any of the answer has been taken.
     priv started: bool,
+    /// Whether the request that this answers surely changes nothing.
+    priv only_reads: bool,
     /// For dates and numbers.
     priv scratch: Vec<u8>,
 }
@@ -57,7 +59,7 @@ priv enum LevelKind { Row, List, Item }
 pub fn AnswerWriter.new() -> AnswerWriter {
     AnswerWriter {
         out: std.bytes.Bytes.new(), types: [], open: [], stage: .Empty, row_start: 0, rows: 0, changed: 0,
-        ending: 0, refusal: .None, started: false, scratch: [],
+        ending: 0, refusal: .None, started: false, only_reads: false, scratch: [],
     }
 }
 
@@ -299,6 +301,13 @@ pub fn AnswerWriter.value(mut w: AnswerWriter, v: hemolith.value.Value) fails { 
 
 /// How many rows changed. The last call counts.
 pub fn AnswerWriter.changed(mut w: AnswerWriter, rows: u64) { w.changed = rows }
+
+/// Says that the request surely changes nothing, whatever happens to it. The server then looks less often whether its client has left.
+/// Until someone says so, the request counts as one that may change something. That costs a little more, and it's never wrong.
+pub fn AnswerWriter.set_only_reads(mut w: AnswerWriter) { w.only_reads = true }
+
+/// Whether [[AnswerWriter.set_only_reads]] has been called.
+pub fn AnswerWriter.only_reads(w: AnswerWriter) -> bool { w.only_reads }
 
 /// How many whole rows have been written.
 pub fn AnswerWriter.rows(w: AnswerWriter) -> u64 { w.rows }

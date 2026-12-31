@@ -20,9 +20,10 @@ pub struct RowAt { pub table: u32, pub number: u64 }
 /// The caller then reads single fields straight out of the batch with `value.Row`, without another
 /// copy, and uses the same batch again for the next call.
 ///
-/// **Batches.** A layer adds items while `has_room()` is true, then stops. It always adds at least one
-/// if there is one, so a row that's bigger than the batch still gets through. Ops that return a bool
-/// say whether there are more. That can only be true if the call added something.
+/// **Batches.** A layer adds items while `has_room()` is true, then stops. If it copies whole pages of
+/// rows, it only has to look after each page, but it never adds more items than `room()`. It always adds
+/// at least one if there is one, so a row that's bigger than the batch still gets through. Ops that
+/// return a bool say whether there are more. That can only be true if the call added something.
 ///
 /// **Numbers.** `table` and `index` are the numbers in the schema. A unique rule and a reference field
 /// each have an index too: `Unique.number` and `Field.index`. The caller only asks for ones that exist.
@@ -372,6 +373,10 @@ pub struct RowBatch {
     /// bytes, then [[RowBatch.end_row]]. Otherwise use [[RowBatch.add]].
     pub bytes: Vec<u8>,
     priv heads: Vec<RowHead>,
+    /// Every row's bytes are before this. What comes after belongs to none.
+    priv kept: u64,
+    /// Whether each row ends after the one before it.
+    priv in_order: bool,
     priv most_rows: u64,
     priv most_bytes: u64,
 }
@@ -382,12 +387,14 @@ priv struct RowHead { priv id: std.Uuid, priv number: u64, priv start: u64, priv
 /// Marks an item that has no row. No row's bytes start here.
 priv const ABSENT: u64 = std.u64.MAX
 
-pub fn RowBatch.new() -> RowBatch { RowBatch { bytes: [], heads: [], most_rows: 0, most_bytes: 0 } }
+pub fn RowBatch.new() -> RowBatch { RowBatch { bytes: [], heads: [], kept: 0, in_order: true, most_rows: 0, most_bytes: 0 } }
 
 /// Empties the batch for another call, and sets how much it takes. It keeps its memory.
 pub fn RowBatch.reset(mut b: RowBatch, most_rows: u64, most_bytes: u64) {
     b.bytes.clear()
     b.heads.clear()
+    b.kept = 0
+    b.in_order = true
     b.most_rows = most_rows
     b.most_bytes = most_bytes
 }
@@ -402,15 +409,33 @@ pub fn RowBatch.has_room(b: RowBatch) -> bool {
 @inline
 pub fn RowBatch.room(b: RowBatch) -> u64 { if b.has_room() { std.num.max(b.most_rows.saturating_sub(b.heads.len()), 1u64) } else { 0 } }
 
-/// Drops any bytes that don't belong to a finished row, so a read that had to start again is clean.
+/// How long `bytes` can get before there's no room for another item.
 @inline
-pub fn RowBatch.start_row(mut b: RowBatch) { b.bytes.truncate(b.end_of_last()) }
+pub fn RowBatch.full_at(b: RowBatch) -> u64 { b.most_bytes }
+
+/// Drops the bytes after all the finished rows, so a read that had to start again is clean.
+@inline
+pub fn RowBatch.start_row(mut b: RowBatch) { b.bytes.truncate(b.kept) }
 
 /// Makes everything added to `bytes` since the last item into a row.
 @inline
 pub fn RowBatch.end_row(mut b: RowBatch, number: u64, id: std.Uuid) {
-    let start = b.end_of_last()
-    b.heads.push(RowHead { id, number, start, end: b.bytes.len() })
+    let start = b.kept
+    b.kept = b.bytes.len()
+    b.heads.push(RowHead { id, number, start, end: b.kept })
+}
+
+/// Adds a row that's in `bytes` already, `len` of them from `start` on, and leaves it there. So a layer can add a whole page to `bytes`,
+/// and then each row where it lies in it, in any order.
+///
+/// Add everything to `bytes` before the first of them. [[RowBatch.start_row]], [[RowBatch.add]] and [[RowBatch.add_absent]] drop what's
+/// after the rows so far, and that could be the ones still to come.
+@inline
+pub fn RowBatch.add_lying(mut b: RowBatch, number: u64, id: std.Uuid, start: u64, len: u64) {
+    let end = start + len
+    b.in_order = b.in_order && end >= b.kept
+    b.kept = std.num.max(b.kept, end)
+    b.heads.push(RowHead { id, number, start, end })
 }
 
 /// Adds a row by copying it.
@@ -424,8 +449,7 @@ pub fn RowBatch.add(mut b: RowBatch, number: u64, id: std.Uuid, row: [u8]) {
 /// Says that there's no row for this item.
 pub fn RowBatch.add_absent(mut b: RowBatch) {
     b.start_row()
-    let end = b.bytes.len()
-    b.heads.push(RowHead { id: std.Uuid.nil(), number: 0, start: ABSENT, end })
+    b.heads.push(RowHead { id: std.Uuid.nil(), number: 0, start: ABSENT, end: b.kept })
 }
 
 /// Makes room for just `more` rows after the ones it has.
@@ -437,13 +461,11 @@ priv fn make_room(mut b: RowBatch, more: u64) {
 /// Drops every item after the first `len`.
 priv fn cut(mut b: RowBatch, len: u64) {
     b.heads.truncate(len)
-    b.bytes.truncate(b.end_of_last())
-}
-
-@inline
-priv fn RowBatch.end_of_last(b: RowBatch) -> u64 {
     let n = b.heads.len()
-    if n == 0 { 0 } else { b.heads[n - 1].end }
+    b.kept = if n == 0 { 0 } else { b.heads[n - 1].end }
+    // The one that ends last can be any of them.
+    if !b.in_order { for head in b.heads { b.kept = std.num.max(b.kept, head.end) } }
+    b.bytes.truncate(b.kept)
 }
 
 /// How many items there are, counting absent ones.

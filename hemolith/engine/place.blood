@@ -13,6 +13,9 @@ struct Opened {
     spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,
 }
 
+/// Whether it's on a disk where a failed flush was tested. If not, it isn't opened again after one. See [[stays_shut]].
+fn Opened.is_on_proven_disk(o: Opened) -> bool { o.db.warning().is_none() }
+
 /// The files that an open database keeps open: its lock, its data and its two logs.
 priv const FILES_EACH: u64 = 4
 /// The same for everything else in the engine: the lock on the folder, the small database, the files and folders that are open for a
@@ -28,7 +31,8 @@ priv const FILES_FOR_NEW: u64 = 48
 pub fn Engine.more_files(e: Engine) -> u64 {
     let shut: u64 = e.places.all.with { mut all =>
         let n: u64 = 0
-        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 { n += 1 } }
+        // Nobody opens a removed one, and a new one that was never finished counts as removed.
+        for i in 0..all.len_linear() { if all[i].open.len_linear() == 0 && !all[i].is_removed { n += 1 } }
         n
     }
     FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
@@ -38,6 +42,7 @@ pub fn Engine.more_files(e: Engine) -> u64 {
 /// said already.
 fn Engine.look_at_disk(e: Engine, o: Opened) {
     let .Some(text) = o.db.warning() else { return }
+    e.has_unproven.store(true, .Relaxed)
     if e.own_disk != .Some(text.clone()) { e.disks.with { mut all => all.push("Database ${o.number} $text") } }
 }
 
@@ -82,6 +87,8 @@ enum Health {
     Fine,
     /// Not yet, but in a moment.
     Opening,
+    /// Its disk has just failed. Whether it's opened again is only known once nobody is using it any more and it's closed.
+    Stopped,
     /// Opening it failed, but whatever this says can pass, so a keeper tries again.
     Waiting(str),
     /// Not until something changes on the disk. This says why.
@@ -100,8 +107,9 @@ linear struct Place {
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
-    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
-    is_in_doubt: bool,
+    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain, and
+    /// this says why.
+    doubt: Option<Health>,
     /// Its own files have been deleted, and this is why its folder is still there.
     why_it_stays: Option<str>,
     is_claimed: bool,
@@ -109,6 +117,8 @@ linear struct Place {
     is_cleared: bool,
     /// It was closed after its disk failed, and hasn't been opened since. So its last saves may only be in its log.
     is_unfinished: bool,
+    /// Something couldn't be flushed, on a disk where nobody tested what's left then. So somebody has to copy it before it's opened again.
+    has_to_be_copied: bool,
     /// When it was claimed last, on the same clock as `next_look`.
     claimed_at: u64,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
@@ -117,7 +127,7 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, doubt: .None, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, has_to_be_copied: false, claimed_at: 0, next_look: 0, tries: Tries {} }
 }
 
 fn Place.claim(mut p: Place, now: u64) {
@@ -125,9 +135,32 @@ fn Place.claim(mut p: Place, now: u64) {
     p.claimed_at = now
 }
 
+/// Nobody opens it again until the server is started again.
+fn Place.leave_shut(mut p: Place, why: str, has_to_be_copied: bool) {
+    p.has_to_be_copied = has_to_be_copied
+    p.health = .Broken(if has_to_be_copied { stays_shut(why, "databases/${p.number}") } else { why.clone() })
+    p.next_look = 0
+}
+
+/// Why it has to be copied. Where nobody has tested it, a disk that's full can do the same as one that's broken.
+const DISK_FAILED: str = "its disk failed, or it's full"
+
+/// Why a database isn't opened again after its disk failed, and what to do about it. That's for a disk where nobody has tested what's left
+/// after a failed flush. Linux can show changes there that never reached the disk, and opening the database would build on those. `folder` is
+/// in the server's own.
+///
+/// The copy comes first, because it can have more in it than the disk. Restarting the computer makes Linux forget what it couldn't save, and
+/// then opening it is as safe as after a power cut.
+fn stays_shut(what: str, folder: str) -> str { "$what. The server leaves it shut, because on this kind of file system, opening it again now could lose everything in it. ${copy_first("the folder $folder")}" }
+
+/// What to do about it. `these` are the folders.
+fn copy_first(these: str) -> str {
+    "First copy $these to another disk. Then restart the computer if you can, because until then Linux can show what it never saved. Then start the server again"
+}
+
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
 fn Place.why_shut(p: Place) -> Option<Health> {
-    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being made or removed, so nobody knows yet whether it exists")) }
+    if p.doubt.is_some() { return p.doubt.clone() }
     if p.health != .Fine { return .Some(p.health.clone()) }
     if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
 }

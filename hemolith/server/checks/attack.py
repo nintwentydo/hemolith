@@ -11,6 +11,7 @@ Without --program it builds the stand-in first.
 """
 
 import argparse
+import contextlib
 import json
 import os
 import random
@@ -417,6 +418,103 @@ def chunks_never_end(server, ann):
         s.close()
 
 
+def always_more(server, ann, seconds, begun=None):
+    """Sends a body that never ends, and always has its next bytes ready, so the server never waits for any. Gives back the answer, and how
+    long it took.
+
+    Each byte of the body comes in a chunk of its own with 4,000 that don't count, so its size never gets near the limit. If nothing ends
+    it, the client gives up after so many seconds. One call sends 32 MB, so that Python isn't needed in between and leaves no gap."""
+    pieces = (b"1;" + b"e" * 4000 + b"\r\n \r\n") * 8000
+    s = connect(server.port, seconds + 20)
+    started = time.monotonic()
+    s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False))
+    if begun:
+        begun.wait()
+
+    def keep_sending():
+        while time.monotonic() < started + seconds:
+            try:
+                s.sendall(pieces)
+            except OSError:
+                return
+
+    sender = threading.Thread(target=keep_sending)
+    sender.start()
+    try:
+        got = read_to(s, b"}}")
+        return got, took_since(started)
+    finally:
+        # That stops the sender too.
+        with contextlib.suppress(OSError):  # The server may have closed it by now.
+            s.shutdown(socket.SHUT_RDWR)
+        sender.join()
+        s.close()
+
+
+def never_a_gap(server, ann):
+    """It hears that its time is up while it's still sending, and not only when it first makes a pause."""
+    # Three, because a busy machine can make one of them pause.
+    for got, took in side_by_side([lambda: always_more(server, ann, 12)] * 3, 3):
+        expect(got.startswith(b"HTTP/1.1 408 ") and b"request_too_slow" in got, f"got {got[:300]!r}")
+        in_time(took < 4, f"it had 1 s, and heard that after {took:.1f} s")
+
+
+def here_before_its_time_was_up(server, ann):
+    """The body arrives at once, but the server only gets to it after the time is up, because the login took so long. That isn't the
+    client's fault. Twice on one connection, because what counted for one request mustn't change the next."""
+    idle, h = server.client(), Hanging(server)
+    s = connect(server.port)
+    in_one_chunk = b"%x\r\n%s\r\n0\r\n\r\n" % (len(GOOD_BODY), GOOD_BODY)
+    for body, kind in ((GOOD_BODY, b"Content-Length: %d" % len(GOOD_BODY)), (in_one_chunk, b"Transfer-Encoding: chunked")):
+        for end in ("hangs", "go"):
+            h.file("log_in", end).unlink(missing_ok=True)
+        idle.value("hang log_in")
+        s.sendall(post(ann, b"", kind, length=False))
+        h.wait_for("log_in")
+        s.sendall(body)
+        time.sleep(1.5)
+        h.let_go("log_in")
+        got = read_to(s, b'"complete":true}')
+        expect(got.startswith(b"HTTP/1.1 200 ") and got.endswith(b'"complete":true}'), f"got {got[:300]!r}")
+    s.close()
+
+
+def stop_while_more_comes(server, ann):
+    """Nothing else ends these within a minute."""
+    begun = threading.Barrier(4)
+
+    def stop():
+        begun.wait()
+        # On a busy machine they can have sent it all before the server has taken any of them, and then it closes them without an answer.
+        wait_until_held(server, "connections", 3)
+        time.sleep(0.5)
+        return server.stop()
+
+    *answers, (code, took) = side_by_side([lambda: always_more(server, ann, 12, begun)] * 3 + [stop], 4)
+    for got, _ in answers:
+        expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
+    expect(code == 0, f"exit {code} after {took:.1f} s")
+    in_time(took < 5, f"it took {took:.1f} s to stop")
+
+
+def stop_while_all_is_quiet(server, ann):
+    """Each client has sent part of a request, says nothing more, and has a minute left for the rest."""
+    in_a_chunk = post(ann, b"%x\r\n" % len(GOOD_BODY) + GOOD_BODY[:9], b"Transfer-Encoding: chunked", length=False)
+    clients = []
+    for part in (post(ann)[:40], post(ann, GOOD_BODY)[:-5], in_a_chunk):
+        clients.append(connect(server.port))
+        clients[-1].sendall(part)
+    wait_until_held(server, "connections", 3)
+    time.sleep(0.5)
+    code, took = server.stop()
+    for s in clients:
+        got = read_to(s, b"}}")
+        expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
+        s.close()
+    expect(code == 0, f"exit {code} after {took:.1f} s")
+    in_time(took < 5, f"it took {took:.1f} s to stop")
+
+
 def endless_head(server, ann):
     """It's refused at once. The server drops what still comes for 2 seconds, then closes."""
     s = connect(server.port)
@@ -646,6 +744,136 @@ def gone_holds_nothing(server, ann):
                         rest, end = read_all(s)
                         expect(b'"complete"' not in rest and end in ("closed", "reset"), f"after closing its side it got {rest[-200:]!r}, {end}")
                     s.close()
+
+
+def leaves_before_the_save(server, ann):
+    """A write isn't saved if its client leaves after it began and before it's saved, however short that is.
+
+    The write looks for its client, works for 40 ms, and looks again. So a client that has left within 40 ms of sending it has always
+    gone before that second look."""
+    ways, ms, asked, in_time = (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)), 40, 0, 0
+    before = int(server.client().value("total"))
+    for _ in range(6):
+        lines, group = len(re.findall(" request=", server.log())), []
+        for n in range(12):
+            s, more = connect(server.port), {"write_id": v7()} if n % 2 else {}
+            group.append((s, time.monotonic(), ways[n % 3]))
+            s.sendall(post(ann, query(f"add_slowly 1 {ms}", **more)))
+        # Long enough for most of them to begin.
+        time.sleep(0.01)
+        for s, sent, leave in group:
+            leave(s)
+            in_time += time.monotonic() - sent < ms / 1000
+        asked += len(group)
+        until = time.monotonic() + 10
+        while len(re.findall(" request=", server.log())) < lines + len(group):
+            expect(time.monotonic() < until, "a write never ended")
+            time.sleep(0.01)
+        for s, _, _ in group:
+            s.close()
+    saved = int(server.client().value("total")) - before
+    expect(in_time >= asked / 3, f"only {in_time} of {asked} clients left in time, so this shows nothing")
+    expect(saved <= asked - in_time, f"{saved} of {asked} writes were saved, and {in_time} clients had left before that was decided")
+    left = server.log().count(" code=client_left ")
+    expect(left == asked - saved, f"{asked - saved} writes weren't saved, and the log says of {left} that the client left")
+
+
+def ask_echo(ann, n, *extra):
+    return post(ann, b'{"database":"shop","query":"echo","parameters":{"n":%d}}' % n, *extra)
+
+
+def take_answers(s, buffer, count):
+    """The next answers on a connection, as the numbers they echo, and what's left over. It never reads past what's there."""
+    found = []
+    while len(found) < count:
+        while b"\r\n\r\n" not in buffer or len(buffer) < (size := buffer.index(b"\r\n\r\n") + 4 + int(re.search(rb"Content-Length: (\d+)", buffer)[1])):
+            piece = s.recv(65536)
+            expect(piece, f"the server closed after {found}, with {count} asked for")
+            buffer += piece
+        ((status, _, body),) = answers_in(buffer[:size])
+        expect(status == 200, f"got {status} {body[:200]}")
+        ((value,),) = json.loads(body)["rows"]
+        found.append(int(value))
+        buffer = buffer[size:]
+    return found, buffer
+
+
+def sent_early(server, ann):
+    """Requests that arrive before the last one is answered, and requests in pieces. Each gets its own answer, in order. None waits for
+    the server's next look at whether it's stopping, which is every 500 ms."""
+    s, rest, n = connect(server.port), b"", 0
+
+    def in_time(what, pieces, count, first):
+        """Sends the pieces and reads the answers. The machine can be slow once, so this looks at the best of three."""
+        nonlocal rest
+        best = 9.0
+        for _ in range(3):
+            started = time.monotonic()
+            for piece in pieces:
+                s.sendall(piece)
+                if len(pieces) > 1:
+                    time.sleep(0.001)
+            got, rest = take_answers(s, rest, count)
+            expect(got == list(range(first, first + count)) and rest == b"", f"{what} got {got} and then {rest[:100]!r}, not {count} from {first}")
+            best = min(best, took_since(started))
+            if best < 0.4:
+                return
+        raise Wrong(f"{what} took {best:.2f} s at best")
+
+    for count in (1, 2, 3, 2, 1, 3, 20):
+        in_time(f"{count} in one packet", [b"".join(ask_echo(ann, n + i) for i in range(count))], count, n)
+        n += count
+    both = ask_echo(ann, 0) + ask_echo(ann, 1)
+    for at in range(1, len(both)):
+        in_time(f"two requests, cut after {at} bytes", [both[:at], both[at:]], 2, 0)
+    # Each packet has the end of one request and the start of the next.
+    whole = [ask_echo(ann, i) for i in range(12)]
+    for cut in (1, 60, 150, len(whole[0]) - 1):
+        in_time(f"the end of one with {cut} bytes of the next", [whole[0][:cut], *(a[cut:] + b[:cut] for a, b in zip(whole, whole[1:])), whole[-1][cut:]], len(whole), 0)
+    # The next one comes while the server is still busy with this one, so it waits in the socket and not in the server.
+    for cut in (1, 60, len(whole[0])):
+        s.sendall(post(ann, b'{"database":"shop","query":"wait 100"}'))
+        time.sleep(0.03)
+        s.sendall(whole[7][:cut])
+        time.sleep(0.03)
+        s.sendall(whole[7][cut:])
+        buffer = b""
+        while buffer.count(b'"complete":true') < 2:
+            piece = s.recv(65536)
+            expect(piece, "the server closed instead of answering what came early")
+            buffer += piece
+        rows = [json.loads(body)["rows"] for _, _, body in answers_in(buffer)]
+        expect(rows == [[["yes"]], [[7]]], f"what came early got {rows}")
+    s.close()
+
+
+def early_and_stopping(server, ann):
+    """What has arrived when the server begins to stop is treated the same, however it's waiting for the next request.
+
+    A connection that has nothing to do gets an answer to a request that was there before the signal: a good one, or that the server is
+    stopping. After an answer that's sent while it stops, the connection closes, and a request that came early isn't run."""
+    waiting = [connect(server.port, 10) for _ in range(12)]
+    busy = [connect(server.port, 10) for _ in range(12)]
+    for i, s in enumerate(waiting + busy):
+        s.sendall(ask_echo(ann, i))
+        take_answers(s, b"", 1)
+    for i, s in enumerate(busy):
+        # Three in one packet, or the later ones on their own, or half of the next.
+        next_one = [ask_echo(ann, 1) * 2, ask_echo(ann, 1), ask_echo(ann, 1)[:80]][i % 3]
+        s.sendall(post(ann, b'{"database":"shop","query":"wait 700"}') + next_one)
+    wait_until_held(server, "running", len(busy))
+    for i, s in enumerate(waiting):
+        s.sendall(ask_echo(ann, i) * (1 + i % 3))
+    code, took = server.stop()
+    for i, s in enumerate(waiting):
+        got = [(status, code_of(body)) for status, _, body in answers_in(read_all(s)[0])]
+        expect(got and all(g in ((200, "ok"), (503, "stopping")) for g in got), f"a connection that was waiting got {got}")
+        s.close()
+    for s in busy:
+        got = [(status, json.loads(body).get("rows")) for status, _, body in answers_in(read_all(s)[0])]
+        expect(got == [(200, [["yes"]])], f"a connection that was busy got {got}")
+        s.close()
+    expect(code == 0 and took < 5, f"exit {code} after {took:.1f} s")
 
 
 def in_chunks(body, size):
@@ -1184,6 +1412,39 @@ def idle_ends(server, ann):
     took = time.monotonic() - started
     expect(got == b"" and end == "closed" and took > 2, f"got {got!r}, {end} after {took:.1f} s")
     in_time(took < 4.5, f"it closed after {took:.1f} s")
+
+
+def idle_after_an_answer(server, ann):
+    """After an answer the limit is the same, and a client that goes while it's idle doesn't keep its place."""
+    s = connect(server.port)
+    s.sendall(ask_echo(ann, 5))
+    take_answers(s, b"", 1)
+    started = time.monotonic()
+    got, end = read_all(s)
+    took = time.monotonic() - started
+    expect(got == b"" and end == "closed" and 2 < took < 4.5, f"got {got!r}, {end} after {took:.1f} s")
+    # The limit starts again with each answer.
+    s, started = connect(server.port), time.monotonic()
+    for n in range(4):
+        s.sendall(ask_echo(ann, n))
+        take_answers(s, b"", 1)
+        time.sleep(1.2)
+    expect(time.monotonic() - started > 4, "that was too quick to show anything")
+    s.close()
+    for leave in (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)):
+        gone = [connect(server.port) for _ in range(10)]
+        for s in gone:
+            s.sendall(ask_echo(ann, 1))
+            take_answers(s, b"", 1)
+        started = time.monotonic()
+        for s in gone:
+            leave(s)
+        while server.held()["connections"]:
+            # Far less than the 2.5 seconds that they may sit there.
+            expect(took_since(started) < 1.5, f"{server.held()['connections']} connections are still there after their clients left")
+            time.sleep(0.01)
+        for s in gone:
+            s.close()
 
 
 def healthy(server):
@@ -2335,6 +2596,10 @@ SLOW_ATTACKS = [
     ("a body at one byte a time", slow_body, {}, 0),
     ("a body that never comes", body_never_comes, {}, 0),
     ("chunks that never end", chunks_never_end, {}, 0),
+    ("a body with never a gap", never_a_gap, {"request_time_ms": 1000}, 0),
+    ("a body that came before its time was up", here_before_its_time_was_up, {"request_time_ms": 1000, "idle_time_ms": 60_000}, 0),
+    ("stopping while more of a body comes", stop_while_more_comes, {"request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
+    ("stopping while half a request is there", stop_while_all_is_quiet, {"head_time_ms": 60_000, "request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),
@@ -2354,12 +2619,16 @@ SLOW_ATTACKS = [
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("a client that leaves before the save", leaves_before_the_save, {"idle_time_ms": 60_000}, 0),
+    ("requests sent early", sent_early, {"idle_time_ms": 60_000}, 0),
+    ("sent early while it stops", early_and_stopping, {"idle_time_ms": 60_000}, 1),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
     ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
+    ("idle after an answer", idle_after_an_answer, {}, 0),
     ("HEAD never has a body", head_has_no_body, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),

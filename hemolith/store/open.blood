@@ -1,14 +1,23 @@
 /// Making a database, and opening one after anything at all has happened to it.
 namespace hemolith.store
 
-/// Every file that a store can have in its folder, for whoever wants to delete one. Anything else in there is someone else's.
-pub const FILES: [str; 5] = ["data", "data.new", "log0", "log1", "lock"]
+/// Every file that a store can have in its folder, in the order to delete them. Anything else in there is someone else's.
+///
+/// A store has its data file before it has any log. So if the logs go first, a log without a data file is never a store's.
+pub const FILES: [str; 5] = ["log0", "log1", "data", "data.new", "lock"]
 
 /// Whether the store of the database with this ID can have made the file called `name` in `folder`. `name` is one of [[FILES]].
 ///
 /// A data file has the ID in its first bytes. A log only says that it's some store's, so look at the data file beside it as well. A file with
 /// nothing in it can be a store's too, because a power cut can leave one.
-pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } { is_own(folder, name, id, true)? }
+
+/// The same for a data file, but this one has to have the ID in it. A store has that on the disk before it makes a log, so a data file with
+/// nothing in it can't say that the logs beside it are the store's.
+pub fn is_surely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } { is_own(folder, name, id, false)? }
+
+/// `if_blank` is the answer for a file with nothing in it.
+priv fn is_own(folder: str, name: str, id: std.Uuid, if_blank: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let path = "$folder/$name"
     let there = std.sys.Fs.stat(path) catch { std.sys.IoError { kind: .NotFound, .. } => { return false }, e => fail disk_error(e) }
     // A store only makes plain files. A link can lead to anything.
@@ -24,7 +33,7 @@ pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.s
     while true {
         bytes.clear()
         let had = std.sys.Fs.read_at(file, at, AT_ONCE, mut bytes) catch { e => fail disk_error(e) }
-        if had == 0 { return true }
+        if had == 0 { return if_blank }
         let b = bytes.view_of()
         // Two of the log's blocks are as long as a page, so this finds the start of either.
         for i in 0..b.len { if b[i] != 0 { return starts_as_own(b[i / LOG_BLOCK * LOG_BLOCK..], name, id) } }
@@ -61,7 +70,8 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct
     defer std.sys.Fs.close_quiet(move lock)
     if !is_our_lock(lock)? { fail Error.AlreadyThere }
     check_free(folder)?
-    flush_lock(lock) catch { e => fail disk_error(e) }
+    let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK)) catch { e => fail disk_error(e) }
+    std.sys.Fs.sync(lock, .Stable) catch { e => fail disk_error(e) }
     for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
     make_files(folder, options)?
 }
@@ -94,7 +104,7 @@ priv fn check_free(folder: str) needs { std.sys.Fs } fails { Error } {
     for name in ["log0", "log1"] { if exists("$folder/$name")? && !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) { fail Error.AlreadyThere } }
 }
 
-/// Whether a `lock` that was there already has nothing in it but what `flush_lock` writes, or as much of that as a power cut left. Anything
+/// Whether a `lock` that was there already has nothing in it but [[IN_LOCK]], or as much of that as a power cut left. Anything
 /// else is somebody's own file.
 priv fn is_our_lock(lock: std.os.Fd) -> bool needs { std.sys.Fs } fails { Error } {
     let ours = std.bytes.of_str(IN_LOCK)
@@ -213,6 +223,8 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let options = within_reason(options)
     if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
+    let doubt = doubt_about_files(folder)
+    let is_proven = doubt.is_none()
     let (data, file_id, layout, found, cache) = {
         errdefer std.sys.Fs.close_quiet(move lock)
         let data = std.sys.Fs.open("$folder/data", .ReadWrite) catch { std.sys.IoError { kind: .NotFound, .. } => fail Error.NotThere, e => fail disk_error(e) }
@@ -220,8 +232,8 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         // Before anything is written. Making the changes in this folder's log to another database would ruin that one.
         let (file_id, layout) = read_header(data) catch { e => fail page_error(e) }
         if options.id is .Some(own) { if own != file_id { fail Error.WrongDataFile } }
-        flush_first(folder, lock, data)?
-        let found = find_root(folder, data, layout)?
+        flush_first(folder, lock, data, is_proven)?
+        let found = find_root(folder, data, layout, is_proven)?
         check_sizes(folder, found.known.sizes)?
         let cache = hemolith.cache.Cache.new(hemolith.cache.Config { bytes: options.cache_bytes, seats: options.sessions + 1 }) catch { e => fail Error.Cache { error: e } }
         (move data, file_id, layout, move found, move cache)
@@ -230,10 +242,10 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let state = State { number: saved.number, logged: saved.mark.number, names: saved.names }
     let frames = cache.stats().frames
     let core = Core {
-        id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, layout, file_id, warning: doubt_about(folder, "data"), cache: move cache,
+        id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, layout, file_id, warning: doubt, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
-            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
+            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(), memory: [],
             saved, roots,
             // `save_first` says which log file it is.
             known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, pace: Pace { is_running: false, work: 0, done: 0, is_out: false, from: Line { done: 0, used: 0 }, idle: 0, is_counted: false, is_overdue: false }, held_back: 0, squeezes: 0, tidied: 0, written: 0,
@@ -246,7 +258,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         let opening = hemolith.log.open(folder, saved.mark, options.log) catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
         replay<E>(core, move opening, apply)?
     }
-    core.with_desk { mut d => d.roots.is_opening = false }
+    core.with_desk { mut d => d.roots.can_go_on = false }
     Store { core: move core, log: move log }
 }
 
@@ -257,18 +269,24 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
 /// this changes something each time.
 ///
 /// If the first round fails, that can be about something from long ago, because Linux tells the next program that asks. So there's one more.
-priv fn flush_first(folder: str, lock: std.os.Fd, data: std.os.Fd) needs { std.sys.Fs } fails { Error } {
-    if flush_all(folder, lock, data) is .None { return }
-    if flush_all(folder, lock, data) is .Some(e) { fail e }
+/// But if nobody has tested what this kind of disk leaves behind then, what it shows may not be there, and nothing may build on that.
+priv fn flush_first(folder: str, lock: std.os.Fd, data: std.os.Fd, is_proven: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(e) = flush_all(folder, lock, data, is_proven) else { return }
+    if !is_proven { fail e }
+    if flush_all(folder, lock, data, is_proven) is .Some(e) { fail e }
 }
 
 /// One round, and the first thing that went wrong in it. It goes on after an error, because Linux tells about old trouble once for each
 /// file.
-priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd) -> Option<Error> needs { std.sys.Fs } {
+priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd, is_proven: bool) -> Option<Error> needs { std.sys.Fs } {
     let was_empty = (std.sys.Fs.size(lock) ?? 1) == 0
     let why: Option<Error> = .None
-    // If somebody deleted `lock`, or left it out of a copy, it's empty. Then a full disk is no reason to keep the database shut.
-    flush_lock(lock) catch { e => if !(was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } }
+    // If somebody deleted `lock`, or left it out of a copy, it's empty. Then a full disk is no reason to keep the database shut. But once
+    // it's written, a flush that fails is one like any other.
+    let wrote = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))
+    if wrote is .Err(e) { if !(was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } } else {
+        std.sys.Fs.sync(lock, .Stable) catch { e => if !(is_proven && was_empty && is_full(e.kind)) { why = .Some(disk_error(e)) } }
+    }
     // `create` may have been killed between giving the data file its name and making that safe. Without this, a power cut could take the name
     // away again, and everything that's saved from here on with it.
     std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => why = .Some(why ?? disk_error(e)) }
@@ -278,12 +296,6 @@ priv fn flush_all(folder: str, lock: std.os.Fd, data: std.os.Fd) -> Option<Error
 
 /// What's in `lock`. `create` puts it there, so writing it again needs no room on the disk.
 priv const IN_LOCK: str = "Hemolith"
-
-/// Writes over the few bytes in `lock`, and flushes them.
-priv fn flush_lock(lock: std.os.Fd) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))?
-    std.sys.Fs.sync(lock, .Stable)?
-}
 
 /// More than any disk or program has, so that sums with these can't overflow.
 priv const VAST: u64 = 1 << 50
@@ -369,7 +381,7 @@ priv struct Found {
 
 /// Finds the newest root, and holds every page that it needs. Nothing can use any page or slot yet, because an older root may still turn out
 /// to be the only good one. `save_for_opening` ends that.
-priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout) -> Found needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout, is_proven: bool) -> Found needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let slots: Vec<Slot> = []
     let unreadable: Option<Error> = .None
     for slot in 0u64..layout.slots {
@@ -380,7 +392,7 @@ priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout) -
             .Err(e) => { if unreadable is .Some(_) { fail e }; unreadable = .Some(e); slots.push(.Unreadable) },
         }
     }
-    let roots = Roots { slots, is_opening: true }
+    let roots = Roots { slots, can_go_on: is_proven }
     let .Some(newest) = roots.newest_but(.None) else { fail unreadable ?? Error.BadRoot }
     let .Has { root } = roots.slots[newest] else { fail Error.BadRoot }
     let root = hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }
@@ -515,10 +527,11 @@ priv fn replay_next<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
     let .Some(record) = next else { return false }
     let base = s.store.with_desk { mut d => d.newest }
     let Write { inner, .. } = apply_one<E>(s, record, base, apply)?
-    let sealed = seal(s.store, s.reader(), move inner)?
+    let hemolith.pages.SealedBytes { sealed, bytes, unused } = seal_bytes(s.store, s.reader(), move inner)?
     s.store.make_room(highest(sealed), s.store.spare_after(.Frees))?
-    put_pages(s, sealed)?
-    s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed)
+    put_pages(s, sealed, bytes)?
+    unused.append_move(move bytes)
+    s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed, move unused)
     s.store.publish(record.number)
     true
 }

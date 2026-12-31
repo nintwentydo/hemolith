@@ -41,6 +41,36 @@ test "a page is found once it's put, and gone once it's forgotten" {
     }
 }
 
+test "a page put as bytes is a copy, so its memory can be used again" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(6, 2))?
+        defer Cache.close(move c)
+        let s = c.open_seat()?
+        defer Seat.close(move s)
+        let r = s.reader(file)
+        let memory = page_bytes(1, 0)
+        for n in 1u64..60 {
+            let page = (n % 3).to_u32()
+            // What the last page left behind, and then this one.
+            memory = page_bytes(page, n)
+            let ticket = c.put(at(page, 1), hemolith.pages.PageBytes.over(memory).get()?)?
+            assert see(r, at(page, 1)) == .Whole { version: n }
+            let during = Seen.Nothing
+            // Even for somebody who's looking at it.
+            assert r.look(at(page, 1)) { p => for i in 0u64..hemolith.pages.PAGE { memory[i] = 0xA5 }; during = check(p, page, 1) }
+            assert during == .Whole { version: n }
+            assert see(r, at(page, 1)) == .Whole { version: n }
+            // The pages before it are still what they were too.
+            if n > 2 { assert see(r, at(((n - 1) % 3).to_u32(), 1)) == .Whole { version: n - 1 } }
+            if n % 2 == 0 { assert c.written(ticket) }
+        }
+        assert audit(c) == ""
+    }
+}
+
 /// Puts a page in each of two caches, and hands the first one the other's ticket. Returns whether it was taken, and how
 /// many pages the first still has to save.
 priv fn mix_up(broken: Rule) -> (bool, u64) fails { Error, std.NotFound } {

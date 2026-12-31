@@ -40,8 +40,10 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 
 - **Changes happen together or not at all.** The reply is made before the save. If
   `encode` can't make it, nothing is changed.
-- **`maybe_done` says whether anyone knows.** If it's false, the request changed
-  nothing. If it's true, the save may or may not have worked.
+- **`maybe_done` says whether anyone knows what this try did.** If it's false, this try
+  changed nothing. If it's true, the save may or may not have worked. It says nothing about
+  an earlier try with the same ID. If you never heard how that one went, keep the ID and send
+  it again.
 - **A write with an ID gets its first reply again, even if that was a refusal.** Going
   over the limit on work, memory or rows is a refusal too, so after that the app needs
   a new ID. Running out of time, being stopped and a failure of the storage aren't.

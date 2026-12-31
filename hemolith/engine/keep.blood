@@ -39,24 +39,33 @@ pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Rando
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
         if rank >= KEEPERS_AT_ONCE && !e.has_stuck(now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
-        match move e.next_job(now) {
-            .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
-            .Upkeep { number, open } => {
-                let kept = open.with { o => try upkeep(o) }
-                let_go(move open)
-                if kept is .Err(why) { e.note("Database $number stopped: $why. It'll be opened again.") }
-                e.after_upkeep(number, kept.is_ok())
-            },
-            .Finish { number, open, is_removed } => {
-                let is_told = close_and_tell(move open)
-                if is_removed { e.delete_files(number) } else {
-                    if !is_told { e.leave_unfinished(number) }
-                    e.open_place(number)
-                }
-            },
-        }
+        e.look_once(now)
     }
     e.clear_logs()
+}
+
+/// Does what comes next for whichever database needs it first, or waits a moment if none does.
+fn Engine.look_once(e: Engine, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
+    match move e.next_job(now) {
+        .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
+        .Upkeep { number, open } => {
+            let (kept, is_proven) = open.with { o => (try upkeep(o), o.is_on_proven_disk()) }
+            let_go(move open)
+            if kept is .Err(why) {
+                // If it's going to stay shut, what's said about that is enough.
+                if is_proven { e.note("Database $number stopped: $why. It'll be opened again.") } else if !(why is .Store { error: .Stopped }) { e.note("Database $number stopped: $why.") }
+            }
+            e.after_upkeep(number, kept.is_ok())
+        },
+        .Finish { number, open, is_removed } => {
+            let is_proven = open.len_linear() == 0 || open[0].with { o => o.is_on_proven_disk() }
+            let is_told = close_and_tell(move open)
+            if is_removed { return e.delete_files(number) }
+            if is_told { return e.open_place(number) }
+            e.leave_unfinished(number)
+            if is_proven { e.open_place(number) } else { e.leave_shut(number, DISK_FAILED, true) }
+        },
+    }
 }
 
 priv fn is_stuck(p: Place, now: u64) -> bool { p.is_claimed && now.saturating_sub(p.claimed_at) >= STUCK_NS }
@@ -167,26 +176,36 @@ fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Clock, hemolith.
     if kept is .Err(why) { if !(why is .MaybeSaved || why is .OwnWaiting || why is .OwnGivenUp) { e.note("The server's own small database: $why.") } }
 }
 
-/// How long something that happened is part of what's wrong. The server logs something new after a second at most.
-priv const TELL_NS: u64 = 1_500 * MS
+/// Something that happened is part of what's wrong until it has been told again this long after the first time. The server logs something new
+/// after a second at most, so by then it has. A busy machine can take longer than that from one look to the next.
+priv const TELL_NS: u64 = 1_100 * MS
 /// How long opening a database can take before that's part of what's wrong.
 priv const SLOW_NS: u64 = 4_000 * MS
-/// The most that can wait to be told.
+/// The most that can wait to be told. After that, one more counts the rest.
 priv const MOST_NOTES: u64 = 200
 /// The server's log shows the first 1,000 bytes of what's wrong. So there's never more than this of what happened, and of everything.
 priv const MOST_NOTES_BYTES: u64 = 500
 priv const MOST_TOLD_BYTES: u64 = 850
 
-/// Something that happened, and when it was first told.
-struct Note { text: str, told: Option<u64> }
+/// Something that happened, when it was first told, and whether the server has surely logged it. `others` isn't 0 if it only counts things
+/// that there was no room for.
+struct Note { text: str, told: Option<u64>, is_logged: bool = false, others: u64 = 0 }
 
-fn Engine.note(e: Engine, text: str) {
-    e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
+fn Engine.note(e: Engine, text: str) { e.notes.with { mut all => add_note(mut all, text) } }
+
+fn add_note(mut all: Vec<Note>, text: str) {
+    if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }); return }
+    // One that's been told says how many there were by then, so whatever comes later needs a new one.
+    let before = match all.get_view(all.len() - 1) { .Some(last) => if last.told.is_none() { last.others } else { 0 }, .None => 0 }
+    if before > 0 { all.truncate(all.len() - 1) }
+    let others = before + 1
+    let things = if others == 1 { "1 more thing" } else { "$others more things" }
+    all.push(Note { text: "$things happened, and there was no room to say what.", told: .None, others })
 }
 
-/// The notes to tell now, and how long they are together. It forgets those that have been told for long enough.
+/// The notes to tell now, and how long they are together. It forgets those that have been logged.
 fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
-    all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
+    all.retain { n => !n.is_logged }
     let found: Vec<str> = []
     let bytes: u64 = 0
     // The ones that have been told come first, and they did fit.
@@ -196,6 +215,7 @@ fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
             if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }
             all[i].told = .Some(now)
         }
+        if now.saturating_sub(all[i].told ?? now) >= TELL_NS { all[i].is_logged = true }
         bytes += more
         found.push(all[i].text.clone())
     }
@@ -205,12 +225,17 @@ fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
 /// Everything that happened and may not be in the log yet, for a program that's about to end. That includes what [[Engine.trouble]] gave a
 /// moment ago. The server logs one line a second, so it can have left that out. Seeing it twice is better than never.
 pub fn Engine.last_notes(e: Engine) -> Vec<str> {
-    e.notes.with { mut all =>
+    let found = e.notes.with { mut all =>
         let found = [n.text.clone() for n in all]
         all.clear()
         found
     }
+    // Some folders were looked at already, and are still on the list. The next start can't say as well why they stay.
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].why_it_stays is .Some(why) { found.push(it_stays(all[i].number, why)) } } }
+    found
 }
+
+priv fn it_stays(number: u32, why: str) -> str { "The folder databases/$number stays, because $why. No database on the list uses it now." }
 
 /// What's wrong now, and what went wrong a moment ago. `.None` when all is well. What happened and doesn't fit any more comes the next time.
 pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
@@ -218,18 +243,20 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     let (found, bytes) = e.notes.with { mut all => notes_now(mut all, now) }
     let own: Option<str> = e.own_trouble.with { mut why => why.clone() }
     if own is .Some(why) { bytes += why.len() + 1; found.push(why.clone()) }
+    // These come before the others, because somebody has to do something about each of them.
+    if e.about_shut(MOST_TOLD_BYTES.saturating_sub(bytes)) is .Some(text) { bytes += text.len() + 1; found.push(text) }
     let others: u64 = 0
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
-            if all[i].is_removed { continue }
+            if all[i].is_removed || all[i].has_to_be_copied { continue }
             if all[i].health is .Waiting(why) | .Broken(why) {
                 let text = "Database ${all[i].number} can't be opened: $why."
                 if bytes > 0 && bytes + text.len() + 1 > MOST_TOLD_BYTES { others += 1; continue }
                 bytes += text.len() + 1
                 found.push(text)
             }
-            if all[i].health == .Opening && all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= SLOW_NS {
-                let slow = "Database ${all[i].number} is still being opened. Its disk is slow, or doesn't answer."
+            if (all[i].health == .Opening || all[i].health == .Stopped) && all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= SLOW_NS {
+                let slow = "Database ${all[i].number} is still being ${if all[i].health == .Opening { "opened" } else { "closed" }}. Its disk is slow, or doesn't answer."
                 if bytes > 0 && bytes + slow.len() + 1 > MOST_TOLD_BYTES { others += 1 } else {
                     bytes += slow.len() + 1
                     found.push(slow)
@@ -241,6 +268,33 @@ pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     if found.is_empty() { .None } else { .Some(std.text.join(found, " ")) }
 }
 
+/// Which databases stay shut until somebody has copied them, and how to do that. If there are several, they're all in one sentence, because
+/// each has to be named.
+priv fn Engine.about_shut(e: Engine, room: u64) -> Option<str> {
+    let shut: Vec<(u32, str)> = e.places.all.with { mut all =>
+        [(all[i].number, if all[i].health is .Broken(why) { why.clone() } else { DISK_FAILED }) for i in 0..all.len_linear() if !all[i].is_removed && all[i].has_to_be_copied]
+    }
+    if shut.is_empty() { return .None }
+    if shut.len() == 1 { return .Some("Database ${shut[0].0} can't be opened: ${shut[0].1}.") }
+    .Some(about_copying([s.0 for s in shut], room))
+}
+
+/// If there are too many for `room` bytes, it says how many more there are, and where to find them: the last line of a stop names every one.
+fn about_copying(move numbers: Vec<u32>, room: u64) -> str {
+    numbers.sort_by { a, b => a.cmp(b) }
+    let advice = "The server leaves them shut, because on this kind of file system, opening them again now could lose everything in them. ${copy_first("their folders under databases/")}."
+    let named: Vec<str> = []
+    let bytes = advice.len() + 190
+    for n in numbers {
+        bytes += "$n, ".len()
+        if bytes > room && !named.is_empty() { break }
+        named.push("$n")
+    }
+    let more = numbers.len() - named.len()
+    let which = if more > 0 { "${std.text.join(named, ", ")} and $more more (stop the server, and its last line names them all)" } else { std.text.join(named, ", ") }
+    "Databases that can't be opened, because their disk failed, or it's full: $which. $advice"
+}
+
 /// Claims whichever place needs something first.
 fn Engine.next_job(e: Engine, now: u64) -> Job {
     e.places.all.with { mut all =>
@@ -249,7 +303,8 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
         if are_enough(all, now) { return .Wait(UPKEEP_NS) }
         let best: Option<u64> = .None
         for i in 0..all.len_linear() {
-            if all[i].is_claimed { continue }
+            // What's broken stays shut, also if nobody knew for a while whether it's still there.
+            if all[i].is_claimed || (all[i].health is .Broken(_) && !all[i].is_removed) { continue }
             if best is .Some(b) { if all[b].next_look <= all[i].next_look { continue } }
             best = .Some(i)
         }
@@ -281,7 +336,7 @@ priv fn Engine.after_upkeep(e: Engine, number: u32, is_working: bool) needs { st
             if all[i].number != number { continue }
             all[i].is_claimed = false
             if is_working { all[i].next_look = now + UPKEEP_NS } else {
-                all[i].health = .Opening
+                all[i].health = .Stopped
                 all[i].next_look = all[i].tries.stopped(now)
             }
             if all[i].is_removed { all[i].next_look = 0 }
@@ -342,22 +397,75 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock,
     for number in numbers { e.open_place(number) }
 }
 
+/// What became of the writes and flushes of an opening. See [[FailedSaves]].
+struct Saves { priv has_written: std.sync.Atomic<bool>, priv has_failed: std.sync.Atomic<bool> }
+
+fn Saves.new() -> Saves { Saves { has_written: std.sync.Atomic.new(false), has_failed: std.sync.Atomic.new(false) } }
+
+fn Saves.have_failed(s: Saves) -> bool { s.has_failed.load(.Relaxed) }
+
+/// Remembers whether the disk failed to save anything. The error by itself doesn't say. A computer that's out of memory gives the same one
+/// for a flush and for something that saves nothing.
+///
+/// A write counts too, because a write can be where Linux tells that it lost an earlier one, and then the next flush may say that all is well.
+/// That goes for a full disk as well. Only the first write can't be about an earlier one, so there it's just full.
+layer FailedSaves(saves: Saves): std.sys.Fs needs { std.sys.Fs } {
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let had_written = saves.has_written.swap(true, .Relaxed)
+        std.sys.Fs.write_at(fd, at, bytes) catch { why => {
+            if had_written || !hemolith.store.is_full(why.kind) { saves.has_failed.store(true, .Relaxed) }
+            fail why
+        } }
+    }
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        std.sys.Fs.sync(fd, mode) catch { why => { saves.has_failed.store(true, .Relaxed); fail why } }
+    }
+    /// It opens the folder first, because `sync_dir_os` doesn't say if it was the opening that failed. That says nothing about the disk.
+    fn sync_dir_os(folder: std.path.OsPath) fails { std.sys.IoError } {
+        std.sys.Fs.close_quiet(std.sys.Fs.open_mode_os(folder, .Read, 0)?)
+        std.sys.Fs.sync_dir_os(folder) catch { why => { saves.has_failed.store(true, .Relaxed); fail why } }
+    }
+    ..
+}
+
 /// Opens a claimed place, and gives up the claim.
-fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
-    match move (try e.open_files(number)) {
+fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } { e.open_and_note(number, Saves.new()) }
+
+priv fn Engine.open_and_note(e: Engine, number: u32, saves: Saves) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number && all[i].health == .Stopped { all[i].health = .Opening } } }
+    // Before anything is written. A disk that has just failed may not even say what it is.
+    let folder = e.database_folder(number)
+    let is_proven = hemolith.store.is_on_proven_disk(folder)
+    // If that disk never answers again, [[Engine.if_it_cant_close]] has to know about it.
+    if !is_proven && (is_there(folder) ?? true) { e.has_unproven.store(true, .Relaxed) }
+    match move (provide { FailedSaves(saves) } { try e.open_files(number) }) {
         .Ok(o) => e.put_in_place(number, move o),
-        .Err(CantOpen { why: text, can_pass }) => {
+        .Err(CantOpen { why, can_pass }) => {
+            if saves.have_failed() && !is_proven { return e.leave_shut(number, why, true) }
+            if !can_pass { return e.leave_shut(number, why, false) }
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
                 for i in 0..all.len_linear() {
                     if all[i].number != number { continue }
                     all[i].is_claimed = false
-                    let again = if can_pass { all[i].tries.not_opened(now) } else { Option<u64>.None }
-                    all[i].health = if again.is_some() { .Waiting(text.clone()) } else { .Broken(text.clone()) }
-                    all[i].next_look = if all[i].is_removed { 0 } else { again ?? std.u64.MAX }
+                    if all[i].tries.not_opened(now) is .Some(again) {
+                        all[i].health = .Waiting(why.clone())
+                        all[i].next_look = if all[i].is_removed { 0 } else { again }
+                    } else { all[i].leave_shut(why, false) }
                 }
             }
         },
+    }
+}
+
+/// Gives up the claim on a place that nobody opens again until the server is started again.
+priv fn Engine.leave_shut(e: Engine, number: u32, why: str, has_to_be_copied: bool) {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].number != number { continue }
+            all[i].is_claimed = false
+            all[i].leave_shut(why, has_to_be_copied)
+        }
     }
 }
 
@@ -414,7 +522,7 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
         // Whoever has the turn can be waiting for a slow disk. If every keeper waited too, nobody would look after the databases.
         if !e.turn.try_acquire(1) { return e.try_later(number, left) }
         defer e.turn.release(1)
-        if left is .Some(why) { e.note("The folder databases/$number stays, because $why. No database on the list uses it now.") }
+        if left is .Some(why) { e.note(it_stays(number, why)) }
         // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.
         if !e.is_unsure.load(.Acquire) {
             let next = e.list.with { mut l => l.clone() }

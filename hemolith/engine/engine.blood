@@ -75,8 +75,11 @@ pub struct Engine {
     priv has_more: std.sync.Atomic<bool>,
     /// Why the small database can't be opened, until it is.
     priv own_trouble: std.sync.Mutex<Option<str>>,
-    /// What to know about the disk that the small database is on, if there's something.
+    /// What to know about the disk that the small database is on, if there's something. Then nobody has tested what's left there after it has
+    /// failed, so the small database isn't opened again after that. See [[stays_shut]].
     priv own_disk: Option<str>,
+    /// Whether anything it has opened, or has begun to open, is on a disk that this wasn't tested on.
+    priv has_unproven: std.sync.Atomic<bool>,
     /// The same for any of them, until [[Engine.warning]] says it.
     priv disks: std.sync.Mutex<Vec<str>>,
 }
@@ -135,10 +138,15 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     if !is_there("${own_folder(folder)}/data")? { if is_beheaded(folder)? { fail Error.UsersGone }; fail Error.NotSetUp }
     let lock = lock_folder(folder)?
     errdefer std.sys.Fs.close_quiet(move lock)
-    let own = open_own(folder, options)?
+    let saves = Saves.new()
+    // Before anything is written. A disk that has just failed may not even say what it is.
+    let is_proven = hemolith.store.is_on_proven_disk(own_folder(folder))
+    let own = open_first(folder, options, saves) catch { why => {
+        if !saves.have_failed() || is_proven { fail why }
+        // Nobody else is going to say it, because the program ends now.
+        fail Error.HasToBeCopied { why: "$why" }
+    } }
     errdefer own.close()
-    // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
-    keep_folder(folder)?
     let state = match own.load(USERS)? {
         .Some(bytes) => hemolith.access.State.from_bytes(bytes) catch { e => fail Error.Users { why: e } },
         .None => hemolith.access.State.new() catch { e => fail Error.Users { why: e } },
@@ -154,10 +162,17 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
         making: std.sync.Mutex.new([]), prepared: std.sync.Mutex.new(Vec.new_linear<Prepared>()), coming: std.sync.Mutex.new(0),
         is_unsure: std.sync.Atomic.new(false), is_stopping: std.sync.Atomic.new(false), clear_until: std.sync.Atomic.new(0),
         notes: std.sync.Mutex.new([]), has_more: std.sync.Atomic.new(true), own_trouble: std.sync.Mutex.new(.None),
-        disks: std.sync.Mutex.new(if own_disk is .Some(text) { ["The folder $folder $text"] } else { [] }), own_disk,
+        disks: std.sync.Mutex.new(if own_disk is .Some(text) { ["The folder $folder $text"] } else { [] }), has_unproven: std.sync.Atomic.new(own_disk.is_some()), own_disk,
     }
     e.fit_places()
     e
+}
+
+/// What to tell whoever runs the server if it has to end before [[Engine.close_and_tell]] is done, because a disk doesn't answer. Nobody
+/// knows then whether another disk has failed too.
+pub fn Engine.if_it_cant_close(e: Engine) -> str {
+    if e.has_unproven.load(.Relaxed) { return "On a disk that isn't ext4 or XFS, the next start could lose a whole database now. ${copy_first("the server's whole folder")}." }
+    "Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files."
 }
 
 /// Closes everything. Everyone who was using it has to be done. A server uses [[Engine.close_and_tell]].
@@ -169,20 +184,21 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } { let _ = e.close_and_t
 ///
 /// A database that this program never opened isn't in there. Nobody has saved anything in it, and it's as the last program left it.
 pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs } {
-    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, disks, .. } = move e
+    let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, own_disk, disks, .. } = move e
     let Places { all } = move places
-    let unfinished: Vec<u32> = []
+    let unfinished: Vec<(u32, bool)> = []
     for p in move std.sync.Mutex.into_inner(move all) {
-        let Place { number, open, is_removed, is_unfinished, .. } = move p
+        let Place { number, open, is_removed, is_unfinished, has_to_be_copied, .. } = move p
+        let is_proven = open.len_linear() == 0 || open[0].with { o => o.is_on_proven_disk() }
         let is_told = close_and_tell(move open)
-        if !is_removed && (is_unfinished || !is_told) { unfinished.push(number) }
+        if !is_removed && (is_unfinished || has_to_be_copied || !is_told) { unfinished.push((number, has_to_be_copied || !is_proven)) }
     }
-    unfinished.sort_by { a, b => a.cmp(b) }
-    let folders = ["databases/$n" for n in unfinished]
+    unfinished.sort_by { a, b => a.0.cmp(b.0) }
+    let folders = [("databases/${n.0}", n.1) for n in unfinished]
     // The small database is closed as soon as its disk fails, and it isn't here until it has been opened again.
     let is_own_told = false
     for o in move std.sync.Mutex.into_inner(move own) { is_own_told = o.close_and_tell() }
-    if !is_own_told { folders.push("users") }
+    if !is_own_told { folders.push(("users", own_disk.is_some())) }
     for p in move std.sync.Mutex.into_inner(move prepared) {
         let Prepared { opened, .. } = move p
         close_opened(move opened)
@@ -199,17 +215,22 @@ pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs }
     about_unfinished(folders)
 }
 
-/// `folders` are in the server's own folder.
-priv fn about_unfinished(folders: Vec<str>) -> Option<str> {
+/// `folders` are in the server's own folder, each with whether it has to be copied before anyone opens it again. See [[stays_shut]].
+priv fn about_unfinished(folders: Vec<(str, bool)>) -> Option<str> {
     if folders.is_empty() { return .None }
-    let names = std.text.join(folders, ", ")
+    let names = std.text.join([f.0.clone() for f in folders], ", ")
+    let to_copy = [f.0.clone() for f in folders if f.1]
+    if !to_copy.is_empty() {
+        let these = std.text.join(to_copy, ", ")
+        return .Some("Not closed properly after trouble with the disk: $names. Keep all the files there together, and don't change or remove any of them. The next start could lose everything in $these, because on that kind of file system, nobody has tested what's left now. ${copy_first(these)}.")
+    }
     .Some("Not closed properly after trouble with the disk: $names. Everything that was answered as saved is safe, but some of the latest changes may only be in the log files there. Keep all the files there together, and don't change or remove any of them until the next start has read them. Otherwise the newest changes can be gone without a word.")
 }
 
 /// The name of every database, and why it can't be used if it can't.
 pub fn Engine.databases(e: Engine) -> Vec<(str, Option<str>)> {
     let found: Vec<(str, Option<str>)> = e.places.all.with { mut all =>
-        [(all[i].name.clone(), match all[i].health { .Fine => .None, .Opening => .Some("It's being opened."), .Waiting(why) | .Broken(why) => .Some(why.clone()) })
+        [(all[i].name.clone(), match all[i].health { .Fine => .None, .Opening => .Some("It's being opened."), .Stopped => .Some("It has just stopped, because its disk failed."), .Waiting(why) | .Broken(why) => .Some(why.clone()) })
             for i in 0..all.len_linear() if !all[i].is_removed]
     }
     found.sort_by { a, b => a.0.cmp(b.0) }
@@ -221,7 +242,7 @@ fn Own.load_list(o: Own) -> DatabaseList needs { std.sys.Fs } fails { Error } {
 }
 
 /// Runs `body` with the small database. The caller has the turn. If the disk failed last time, this opens it again first, unless it's too
-/// soon for that. Once it's open again, what's in it is certain.
+/// soon for that, or it has to stay shut. Once it's open again, what's in it is certain.
 fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     let taken = e.own.with { mut o => std.mem.replace(mut o, Vec.new_linear<Own>()) }
     if taken.is_empty_linear() {
@@ -235,7 +256,7 @@ fn Engine.with_own<R>(e: Engine, body: |Own| -> Result<R, Error>) -> R needs { s
         Vec.drain_with(move taken) { move o => o.close() }
         let now = std.sys.Clock.now()
         e.own_tries.with { mut t => t.next = .Some(t.tries.stopped(now)); t.is_down = true }
-        e.note("The server's own small database stopped, because its disk failed. It'll be opened again.")
+        if e.own_disk.is_some() { e.leave_own_shut(stays_shut(DISK_FAILED, "users")) } else { e.note("The server's own small database stopped, because its disk failed. It'll be opened again.") }
         fail Error.MaybeSaved
     }
     let old = e.own.with { mut o => std.mem.replace(mut o, move taken) }
@@ -256,12 +277,31 @@ priv fn Engine.open_own_again(e: Engine) -> Own needs { std.sys.Fs, std.sys.Cloc
         },
         .Err(why) => {
             let can_pass = match why { .Own { why: w } => can_store_pass(w), .MaybeSaved | .InUse => true, _ => false }
-            let again = e.own_tries.with { mut t => t.next = if can_pass { t.tries.not_opened(now) } else { .None }; t.next }
-            let text = "The server's own small database can't be opened: $why. ${if again.is_some() { "It'll be tried again." } else { "Check the disk, then start the server again." }}"
-            e.own_trouble.with { mut now => now = .Some(text.clone()) }
-            fail if again.is_some() { Error.OwnWaiting } else { Error.OwnGivenUp }
+            let again = if can_pass { e.own_tries.with { mut t => t.next = t.tries.not_opened(now); t.next } } else { Option<u64>.None }
+            if again.is_none() {
+                e.leave_own_shut("$why. Check the disk, then start the server again")
+                fail Error.OwnGivenUp
+            }
+            e.own_trouble.with { mut now => now = .Some("$CANT_OPEN_OWN: $why. It'll be tried again.") }
+            fail Error.OwnWaiting
         },
     }
+}
+
+priv const CANT_OPEN_OWN: str = "The server's own small database can't be opened"
+
+/// Nothing opens the small database again until the server is started again. The caller has the turn.
+priv fn Engine.leave_own_shut(e: Engine, why: str) {
+    e.own_tries.with { mut t => t.next = .None }
+    e.own_trouble.with { mut now => now = .Some("$CANT_OPEN_OWN: $why.") }
+    // Nobody is going to find out any more.
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].doubt.is_some() { all[i].doubt = .Some(e.doubt()) } } }
+}
+
+/// Why a database can't be used whose disk failed while it was being made or removed. The caller has the turn.
+priv fn Engine.doubt(e: Engine) -> Health {
+    let why = "the disk failed while it was being made or removed, so nobody knows yet whether it exists"
+    if (e.own_tries.with { mut t => t.next }).is_some() { .Waiting(why) } else { .Broken("$why. The server's log says what to do") }
 }
 
 /// Saves the users and roles. The caller doesn't need the turn.
@@ -309,7 +349,7 @@ fn Engine.fit_places(e: Engine) {
             let at: Option<u64> = .None
             for i in 0..all.len_linear() { if all[i].number == d.number { at = .Some(i) } }
             if at is .Some(i) {
-                if all[i].is_in_doubt { all[i].is_in_doubt = false; all[i].next_look = 0 }
+                if all[i].doubt.is_some() { all[i].doubt = .None; all[i].next_look = 0 }
                 if d.stage == .Ready { all[i].is_removed = false } else { gone(mut all[i]) }
             } else {
                 let p = Place.new(d.number, d.name)
@@ -427,7 +467,7 @@ fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, 
         close_opened(move opened)
         if why is .MaybeSaved {
             let place = Place.new(number, name)
-            place.is_in_doubt = true
+            place.doubt = .Some(e.doubt())
             place.next_look = std.u64.MAX
             e.places.all.with { mut all => all.push_linear(move place) }
         }
@@ -435,15 +475,19 @@ fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, 
         fail why
     }
     // It exists now. But nobody may save a row in it before its folder says so too. Otherwise an older list could still have it deleted.
-    let marked = try is_its_own(e.database_folder(number), id)
+    let folder = e.database_folder(number)
+    let saves = Saves.new()
+    let marked = mark_ready(folder, id, saves)
     let place = Place.new(number, name)
     if marked is .Ok(true) {
         place.health = .Fine
         place.tries.opened(std.sys.Clock.now())
         place.open.push_linear(std.sync.Shared.new(move opened))
     } else {
-        // A keeper tries this again, and says what's wrong if it can't be done.
+        // A keeper tries this again, and says what's wrong if it can't be done. But where nobody tested what's left now, nobody may.
+        let is_proven = opened.is_on_proven_disk()
         close_opened(move opened)
+        if saves.have_failed() && !is_proven { place.leave_shut(DISK_FAILED, true) }
     }
     e.places.all.with { mut all => all.push_linear(move place) }
     e.has_more.store(true, .Release)
@@ -515,7 +559,7 @@ fn Engine.remove_now(e: Engine, list: DatabaseList, number: u32) needs { std.sys
     let saved = try e.save_list(next)
     if saved is .Err(why) {
         // If it was saved after all, the files go. So nobody may be told that a row was saved in it before that's certain.
-        if why is .MaybeSaved { e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_in_doubt = true } } } }
+        if why is .MaybeSaved { e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].doubt = .Some(e.doubt()) } } } }
         fail why
     }
     e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { gone(mut all[i]) } } }

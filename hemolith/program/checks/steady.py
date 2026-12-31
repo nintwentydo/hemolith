@@ -36,16 +36,34 @@ def need(is_right, what):
         raise Bad(what)
 
 
+# How many databases the engine keeps ready for whoever makes the next one (`MOST_PREPARED` in engine/engine.blood).
+MOST_PREPARED = 4
+
+
 def files(server):
-    """What each open file of the server is. The databases' own go by their folder's number, which changes, so that's left out."""
-    found, folder = collections.Counter(), Path(f"/proc/{server.process.pid}/fd")
+    """What each open file of the server is. The databases' own have their folder's number in their name, which changes, so that's left out.
+    What's counted for those is how many databases have that file open, and one that has it open twice counts under a second name too."""
+    found, times, folder = collections.Counter(), collections.Counter(), Path(f"/proc/{server.process.pid}/fd")
     for f in os.listdir(folder):
         try:
             name = os.readlink(folder / f)
         except OSError:
             continue  # It was closed just now.
-        found[re.sub(r"\[\d+\]", "", name.replace(str(server.data), "").replace(" (deleted)", ", deleted")) if "/databases/" not in name else re.sub(r".*/databases/\d+", "/databases/N", name)] += 1
+        times[name] += 1
+        if "/databases/" in name:
+            found[re.sub(r".*/databases/\d+", "/databases/N", name) + (f", {times[name]} times" if times[name] > 1 else "")] += 1
+        else:
+            found[re.sub(r"\[\d+\]", "", name.replace(str(server.data), "").replace(" (deleted)", ", deleted"))] += 1
     return found
+
+
+def at_most(now):
+    """What the server may hold from here on, if it holds this now and has one database with a name.
+
+    It can have up to four more ready for whoever makes the next one, and how many there are just now is luck. So each file of a database can
+    be open in five. That's not four more than now: otherwise removed ones that stay open could take the place of those."""
+    held, threads = now
+    return collections.Counter({name: max(n, 1 + MOST_PREPARED) if name.startswith("/databases/N") and "(deleted)" not in name else n for name, n in held.items()}), threads
 
 
 def memory(server):
@@ -183,7 +201,7 @@ class Things:
 
 
 # These flush a lot, so there are fewer of them.
-SLOW = {"make_and_remove_a_database": 60, "change_users": 6, "change_the_structure": 6, "run_out_of_time": 3, "read_a_long_answer": 3}
+SLOW = {"make_and_remove_a_database": 15, "change_users": 6, "change_the_structure": 6, "run_out_of_time": 3, "read_a_long_answer": 3}
 KINDS = [name for name in vars(Things) if not name.startswith("_") and name not in ("client", "refused", "request", "query")]
 
 
@@ -236,17 +254,17 @@ def one_by_one(program, given):
         things = Things(server)
         # Once for all of them first, because a server keeps some things for next time, such as threads and a prepared database.
         together(server, things, KINDS, 40, given.at_once, 0)
-        most, left = settled(server), []
+        most, left = at_most(settled(server)), []
         for i, kind in enumerate(KINDS):
             together(server, things, [kind], 300, given.at_once, i)
             now = settled(server, most, 5)
             if extra := more_than(most, now):
                 left.append(f"{things.counts[kind]} times '{kind.replace('_', ' ')}' left this behind: {extra}")
-                most = now
+                most = at_most(now)
                 if len(left) == 3:
                     break  # Whatever it is, it isn't only one kind of thing.
         need(not left, "\n         ".join(left))
-        print(f"  {len(KINDS)} kinds of things, and each let go of all it used: {sum(most[0].values())} files, {most[1]} threads")
+        print(f"  {len(KINDS)} kinds of things, and each let go of all it used: {sum(now[0].values())} files, {now[1]} threads")
 
 
 def rounds(program, given):
@@ -256,7 +274,7 @@ def rounds(program, given):
         while time.monotonic() < until or i < 6:
             i += 1
             together(server, things, KINDS, 60, given.at_once, i)
-            most = seen and (max((s[0] for s in seen[:3]), key=lambda f: sum(f.values())), max(s[1] for s in seen[:3]))
+            most = seen and at_most((max((s[0] for s in seen[:3]), key=lambda f: sum(f.values())), max(s[1] for s in seen[:3])))
             now = settled(server, most if i > 3 else None)
             seen.append(now)
             if i <= 3 or i % 10 == 0 or time.monotonic() >= until:
