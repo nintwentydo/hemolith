@@ -11,6 +11,7 @@ import dataclasses
 import json
 import operator
 import random
+import re
 import resource
 import sys
 import time
@@ -903,7 +904,10 @@ def swap(tree, old, new):
 # Checking one case
 
 class Different(Exception):
-    """Two answers that should be the same aren't."""
+    """Two answers that should be the same aren't. `kind` tells apart the problems that one line can raise."""
+    def __init__(self, message, kind=None):
+        super().__init__(message)
+        self.kind = kind
 
 
 @dataclass
@@ -913,6 +917,7 @@ class Asked:
     changed: int = 0
     dump: dict | None = None
     blockers: list | None = None
+    at: int | None = None
 
 
 class Checks:
@@ -933,10 +938,10 @@ class Checks:
             answer, changed = db.ask(text or case.text, case.params)
         except Refused as error:
             if db.dump() != before:
-                raise Different(f"It was refused with {error.code}, and the data still changed.") from None
-            return Asked(error.code, dump=before, blockers=error.blockers)
+                raise Different(f"It was refused with {error.code}, and the data still changed.", error.code) from None
+            return Asked(error.code, dump=before, blockers=error.blockers, at=error.at)
         except Exception as error:      # Nothing a request says should ever get this far.
-            raise Different(f"The reference broke: {error!r}") from None
+            raise Different(f"The reference broke: {error!r}", type(error)) from None
         return Asked(None, answer, changed, db.dump())
 
     def check(self, case):
@@ -957,11 +962,12 @@ class Checks:
         rng = random.Random(len(case.text))
         again = self.ask(case, rows={k: rng.sample(v, len(v)) for k, v in case.rows.items()})
         if bool(asked.code) != bool(again.code):
-            raise Different(f"With its rows stored in another order it gives {again.code or 'an answer'}, not {asked.code or 'an answer'}.")
+            raise Different(f"With its rows stored in another order it gives {again.code or 'an answer'}, not {asked.code or 'an answer'}.",
+                            (asked.code, again.code))
         if asked.answer:
             wrong = difference(columns(asked.answer), loose(asked.answer), reply(again.answer, 0))
             if wrong:
-                raise Different(f"With its rows stored in another order the answer changes. {wrong}")
+                raise Different(f"With its rows stored in another order the answer changes. {wrong}", wrong.kind)
         if saved(asked.dump, case.floats) != saved(again.dump, case.floats):
             raise Different("With its rows stored in another order it saves something else.")
 
@@ -983,11 +989,12 @@ class Checks:
         try:
             refused = self.program.open(case.schema, case.rows)
             if refused:
-                raise Different(f"The program refused the data: {json.dumps(refused)}")
+                raise Different(f"The program refused the data: {json.dumps(refused)}", refused["error"].get("code"))
             got = self.program.ask(case.text, case.params)
             dump = self.program.dump()
         except Trouble as error:
-            raise Different(str(error).splitlines()[0]) from None      # It starts again for the next case.
+            why = str(error).splitlines()[0]
+            raise Different(why, why.split()[:4]) from None      # It starts again for the next case.
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
@@ -996,21 +1003,24 @@ class Checks:
         meanings = self.codes.meanings(code) if code else ()
         if set(meanings) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
-                            "with --codes.")
+                            "with --codes.", code)
         needs_list = len(meanings) > 1
         if needs_list and "delete_blocked" in meanings and asked.code != "delete_blocked":   # Then what's in the way says if it means that one.
             meanings = ("delete_blocked",) if error.get("blockers") else tuple(m for m in meanings if m != "delete_blocked")
         same = asked.code in meanings if code else asked.code is None
         other = set(meanings) - STATIC      # A request can break two rules once it runs, and these are the ones it could be.
         another = bool(code and asked.code and not same and asked.code not in STATIC and other)
+        if not code and asked.code == "number_overflow" and self.might_not_look(case, asked.at):
+            return "skipped because a program doesn't have to look at a pair whose lowest total is too big"
         if not same and not another:
-            raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}")
+            raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {said}", (asked.code, code))
         if another and other == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
             raise Different(f"The rows in the way aren't listed the way format.md shows. The program gives {said}")
         if not another and in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
             raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {said}")
         if saved(dump, case.floats) != saved(asked.dump, case.floats):
-            raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.")
+            raise Different("The program was refused and still saved something." if asked.code else "The program saved something else.",
+                            asked.code is None)
         if asked.code:
             if another:
                 return "refused for another reason" + (f", with {code}, which --codes gives several meanings" if needs_list else "")
@@ -1019,10 +1029,16 @@ class Checks:
             raise Different(f"The last statement was a change, and the program gave columns: {said}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
         if wrong:
-            raise Different(f"{wrong} The program gives {said}")
+            raise Different(f"{wrong} The program gives {said}", wrong.kind)
         if type(got.get("changed")) is not int or got["changed"] != asked.changed:
             raise Different(f"The reference changed {asked.changed} rows, and the program gives {said}")
         return "agreed"
+
+    @staticmethod
+    def might_not_look(case, at):
+        """Whether `cheapest` is what failed here, and `where` or `limit` could spare a program that pair (cost-overflow)."""
+        return any(isinstance(s, t.Select) and s.source.kind == "cheapest" and s.source.at == at and (s.where or s.limit is not None)
+                   for s in t.parse(case.text))
 
     def compare_sql(self, case, asked):
         if asked.code not in (None, "not_one"):
@@ -1038,7 +1054,7 @@ class Checks:
         except Disagree as error:
             if asked.code:
                 return "refused"
-            raise Different(str(error)) from None
+            raise Different(str(error), raised_at(error)) from None
         try:
             data = (case.schema, json.dumps(case.rows))
             if data != self.loaded:
@@ -1069,7 +1085,7 @@ class Checks:
             wrong = self.ties_differ(case, query)
         if wrong:
             raise Different(f"{self.engine.name} gives another answer. Taking the reference's as expected: {wrong}\n"
-                            f"{self.engine.name} gives {json.dumps(rows, ensure_ascii=False)[:600]}")
+                            f"{self.engine.name} gives {json.dumps(rows, ensure_ascii=False)[:600]}", getattr(wrong, "kind", "ties"))
         return "agreed"
 
     def ties_differ(self, case, query):
@@ -1090,7 +1106,8 @@ class Checks:
                              "can't hold": "Postgres can't hold a NUL", "\\u0000": "Postgres can't hold a NUL"}.items():
             if part in why:
                 return f"skipped because {reason}"
-        raise Different(f"{self.engine.name} refused the SQL, so to_sql.py needs a look: {why}")
+        raise Different(f"{self.engine.name} refused the SQL, so to_sql.py needs a look: {why}",
+                        re.sub(r"\"[^\"]*\"|'[^']*'|\d+", "", why).split()[:5])
 
 
 def columns(answer):
@@ -1200,33 +1217,54 @@ def size(case):
     return len(case.text) + len(case.schema) + len(json.dumps(case.rows))
 
 
+def raised_at(error):
+    """The line that raised it. Each has its own problem to report."""
+    at = error.__traceback__
+    while at.tb_next:
+        at = at.tb_next
+    return at.tb_lineno
+
+
+def kind_of(error):
+    return raised_at(error), getattr(error, "kind", None)
+
+
 def problem(case, checks):
-    """Which check finds something wrong with a case, and what. Two times None if none does."""
+    """What kind of thing the checks find wrong with a case, and how they say it. Two times None if nothing's wrong."""
     try:
         checks.check(case)
     except Different as error:
-        at = error.__traceback__
-        while at.tb_next:
-            at = at.tb_next
-        return at.tb_frame.f_code.co_name, str(error)
+        return kind_of(error), str(error)
     except (Refused, Trouble, ValueError, KeyError, IndexError, AssertionError):
         pass        # A cut can leave something that isn't a request, or that the rows don't fit.
     return None, None
 
 
-def shrink(case, checks, seconds=20):
-    """Keeps cutting while the same check still finds a difference. Gives the smallest case it finds, and how they differ."""
-    stop, (which, why) = time.monotonic() + seconds, problem(case, checks)
+def shrink(case, checks, first=None, seconds=20):
+    """Keeps cutting while the checks still find the same kind of problem. Gives the smallest case it finds, and what's wrong
+    with it. `first` is the kind that was found before. If that doesn't happen again, the case stays whole, with None."""
+    stop, (kind, why) = time.monotonic() + seconds, problem(case, checks)
+    if first is not None and kind != first:
+        return case, None
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
         for new in smaller_cases(case):
             if time.monotonic() > stop:
                 break
-            if size(new) < size(case) and (found := problem(new, checks))[1] and which in (None, found[0]):
-                case, (which, why), improved = new, found, True
+            if size(new) < size(case) and (found := problem(new, checks))[1] and kind in (None, found[0]):
+                case, (kind, why), improved = new, found, True
                 break
     return case, why
+
+
+def report(case, small, first, why):
+    """What was wrong, and which request it was first seen in. `why` is None if `shrink` couldn't make it happen again."""
+    if why is None:
+        return f"{first}\nThis is the whole request, because the same problem didn't come back when it was asked again."
+    if small is case:
+        return f"{why}\nThis is the whole request, because it couldn't be cut down."
+    return "\n".join([why, "It was cut down from this, which may have had more rows:", *(f"  {line}" for line in [*case.text.splitlines(), *first.splitlines()])])
 
 
 def as_question(case, why, seed):
@@ -1252,7 +1290,10 @@ def as_question(case, why, seed):
     lines += ["--- ask", case.text]
     if params:
         lines += ["--- params", json.dumps(params, ensure_ascii=False)]
-    asked = Checks(None).ask(case)
+    try:
+        asked = Checks(None).ask(case)
+    except Different as error:
+        return "\n".join([*lines, f"# {error}"])
     lines.append("# What the reference says, which might be wrong")
     if asked.code:
         lines.append(f"--- refuse {asked.code}")
@@ -1400,10 +1441,8 @@ def main(args=None):
                     print(f"Found: {error}")
                     return 1
                 outcomes["differed"] += 1
-                why = str(error)
-                if problem(case, checks)[1]:    # If the checks can't see it, a cut would land on some other problem.
-                    case, why = shrink(case, checks)
-                print(as_question(case, why, options.seed) + "\n")
+                small, why = shrink(case, checks, kind_of(error))
+                print(as_question(small, report(case, small, str(error), why), options.seed) + "\n")
                 if found >= options.stop_after:
                     break
     except Different as error:      # The tables and rows themselves, so there's no question to print.

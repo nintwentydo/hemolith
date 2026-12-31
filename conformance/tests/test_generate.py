@@ -405,7 +405,99 @@ class Noticing(unittest.TestCase):
             self.assertEqual(generate.main(["--count", "1", "--stop-after", "1", "--seed", "3"]), 1)
         self.assertIn("The request follows every rule, and the reference refuses it with syntax.", output.getvalue())
         self.assertIn(f"--- ask\n{whole[0]}\n", output.getvalue())
+        self.assertIn("# This is the whole request", output.getvalue())
         self.assertNotIn("Some other problem", output.getvalue())
+
+    def test_a_missing_row_does_not_become_a_wrong_count(self):
+        class LosesRows:        # It leaves out the last of several rows. With one row or none, it says something changed.
+            def open(self, schema, rows):
+                self.case = schema, rows
+            def ask(self, text, params):
+                asked = Checks(None).ask(case(text, params, *self.case))
+                said = {"error": {"code": asked.code}} if asked.code else generate.reply(asked.answer, asked.changed)
+                if len(said.get("rows", ())) > 1:
+                    return {**said, "rows": said["rows"][:-1]}
+                return said if asked.code else {**said, "changed": 7}
+            def dump(self):
+                db = generate.Database()
+                db.open(*self.case)
+                return db.dump()
+        checks, whole = Checks(None), case("select name, cost + 1 as x from Shop where name != 'q' order by name")
+        checks.program = LosesRows()
+        kind, why = generate.problem(whole, checks)
+        self.assertIn("It should have 3 rows, and it has 2.", why)
+        found, smaller_why = shrink(whole, checks, kind)
+        self.assertLess(len(found.text), len(whole.text) / 2)
+        self.assertRegex(smaller_why, r"It should have \d rows, and it has \d")
+
+    def test_a_failure_that_comes_and_goes_keeps_its_report(self):
+        for times in range(1, 8):
+            seen, output = [], io.StringIO()
+            def check(self, c):
+                seen.append(c.text)
+                if len(seen) <= times:
+                    raise Different("It comes and goes.")
+                return "agreed"
+            with self.subTest(times), mock.patch.object(Checks, "check", check), contextlib.redirect_stdout(output):
+                self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+                said = output.getvalue()
+                self.assertIn("# It comes and goes.", said)
+                self.assertIn(seen[0], said)        # The request it came from, even if a cut failed too.
+                self.assertEqual("because the same problem didn't come back" in said, times == 1)
+                self.assertEqual("because it couldn't be cut down" in said, times == 2)
+                self.assertEqual("# It was cut down from this" in said, times > 2)
+
+    def test_the_first_report_stays_when_only_rows_go(self):
+        whole = case("select name from Shop")
+        fewer = replace(whole, rows={"Shop": whole.rows["Shop"][:1]})
+        said = generate.report(whole, fewer, "Three rows are wrong.", "One row is wrong.")
+        self.assertEqual(said.splitlines()[0], "One row is wrong.")
+        self.assertIn("  select name from Shop\n  Three rows are wrong.", said)
+        self.assertNotIn("whole request", said)
+
+    def test_a_broken_reference_still_gives_a_report(self):
+        output = io.StringIO()
+        with mock.patch.object(generate.Database, "ask", side_effect=RuntimeError("oh no")), contextlib.redirect_stdout(output):
+            self.assertEqual(generate.main(["--count", "1", "--seed", "3"]), 1)
+        self.assertIn("--- ask\n", output.getvalue())
+        self.assertIn("The reference broke: RuntimeError('oh no')", output.getvalue())
+
+    def test_differences_have_kinds(self):
+        columns = [("a", "text"), ("b", "int")]
+        fixed, free = Loose.in_order([["x", 1], ["y", None], ["z", 3]]), Loose.any_order([["x", 1], ["y", None], ["z", 3]])
+        for rows, kind in [([["x", 1], ["y", None]], "too few rows"), ([["x", 1], ["y", None], ["z", 3], ["z", 3]], "too many rows"),
+                           ([["x", 2], ["y", None], ["z", 3]], "another value"), ([["x", 1], ["y", None], ["z", None]], "a value is missing"),
+                           ([["x"], ["y", None], ["z", 3]], "another shape")]:
+            for loose in (fixed, free):
+                self.assertEqual(generate.difference(columns, loose, {"columns": [list(c) for c in columns], "rows": rows}).kind, kind, (rows, loose))
+        swapped = {"columns": [list(c) for c in columns], "rows": [["y", None], ["x", 1], ["z", 3]]}
+        self.assertEqual(generate.difference(columns, fixed, swapped).kind, "another order")
+        self.assertIsNone(generate.difference(columns, free, swapped))
+        one = Loose.in_order([["y", None]])
+        self.assertEqual(generate.difference(columns, one, {"columns": [list(c) for c in columns], "rows": [["y", 0]]}).kind, "a value that should be missing")
+
+    def test_a_program_can_stop_before_a_total_that_is_too_big(self):
+        """Reading cost-overflow. The one way from a to c costs more than an int can hold."""
+        schema = "create table Place (n int); create table Road (a references Place, b references Place, cost int check (cost >= 0), from a to b)"
+        ids = [generate.row_id(n) for n in range(5)]
+        rows = {"Place": [{"id": i, "n": 1} for i in ids[:3]],
+                "Road": [{"id": ids[3], "a": ids[0], "b": ids[1], "cost": "9223372036854775807"}, {"id": ids[4], "a": ids[1], "b": ids[2], "cost": 1}]}
+        checks = Checks(None)
+        checks.program = SimpleNamespace(open=lambda *_: None, dump=lambda: checks.ask(made).dump,
+                                         ask=lambda *_: {"columns": [["hops", "int"]], "rows": [], "changed": 0})
+        fits = {**rows, "Road": [{**road, "cost": 1} for road in rows["Road"]]}
+        for text, data, spared in [("select hops from cheapest(Road, cost) limit 0", rows, True),
+                                   ("select hops from cheapest(Road, cost) where hops = 1", rows, True),
+                                   ("select hops from cheapest(Road, cost)", rows, False), ("select hops from cheapest(Road, cost) offset 1", rows, False),
+                                   ("select hops + 9223372036854775807 as x from cheapest(Road, cost) limit 1", fits, False),
+                                   ("select 9223372036854775807 + n as x from Place limit 0", rows, False)]:
+            made = case(text, None, schema, data)
+            asked = checks.ask(made)
+            self.assertEqual(asked.code, "number_overflow", text)
+            if spared:
+                self.assertIn("skipped because a program doesn't have to look", checks.compare_program(made, asked))
+            else:
+                self.assertRaises(Different, checks.compare_program, made, asked)
 
     def test_a_smaller_insert_keeps_its_id(self):
         """The reference makes up an ID that isn't given, so two runs would save something else."""
@@ -442,9 +534,9 @@ class Noticing(unittest.TestCase):
         which, why = generate.problem(whole, checks)
         self.assertIn("SQLite gives another answer", why)
         self.assertIn('["B", 8]', why)      # 7 + 1, and it should be 4 + 7 + 1 = 12.
-        found, smaller_why = shrink(whole, checks)
+        found, smaller_why = shrink(whole, checks, which)
         self.assertEqual(generate.problem(found, checks), (which, smaller_why))
-        self.assertIn("SQLite gives another answer", smaller_why)
+        self.assertRegex(smaller_why, r"SQLite gives another answer.* (it is|Row \d is) \[?-?\d")     # Not 0 and null, which is another problem.
         self.assertLess(len(found.text), 60)
         self.assertLess(generate.size(found), generate.size(whole))
         self.assertIn("sum(", found.text)

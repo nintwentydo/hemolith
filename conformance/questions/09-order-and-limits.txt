@@ -530,6 +530,29 @@ select list(number from Shipment where cost > 0 and cost < 1000 order by 3500 / 
 {"l": "list(int)"}
 [[3, 1, 2]]
 
+=== Rows that where drops are never grouped
+why: Shipment 7 costs 0, so it has no group to go in. where drops it first. 0 divided by each other cost is 0, so those six rows make one group. Four shipments cost more than 600, and each leaves from its own warehouse. If they were grouped and counted before where, A would have three and B two, and having would drop both.
+--- ask
+select count(*) as n from Shipment where cost > 0 group by 0 / cost
+--- answer
+{"n": "int"}
+[6]
+--- sql
+select count(*) as n from shipment where cost > 0 group by 0 / cost
+--- ask
+select count(*) as n from Shipment group by 0 / cost
+--- refuse divide_by_zero
+--- ask
+select origin.name as o, count(*) as n from Shipment where cost > 600 group by origin.name having count(*) = 1 order by o
+--- answer
+{"o": "text", "n": "int"}
+["A", 1]
+["B", 1]
+["C", 1]
+["D", 1]
+--- sql
+select w.name, count(*) from shipment s join warehouse w on w.id = s.origin where s.cost > 600 group by w.name having count(*) = 1 order by w.name
+
 === Repeats and sorting come after having
 why: C and D have one shipment each. If repeats went before having, one of the first two answers would have no rows. In the last one, B's least cost is 0, so its sort key would fail. The others are 1700 / 500 = 3.4 for A, and 1 for C and D.
 reading: having-first

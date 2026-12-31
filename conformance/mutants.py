@@ -603,9 +603,12 @@ STAGES = '''
             def key(node):
                 return lambda f: (late(f), self.value(node, f))[1]
 
-            for stage in stages:
+            for i, stage in enumerate(stages):
                 flat, seen = [f for g in groups for f in g], set()
-                if stage == "where" and plan.where:
+                if stage == "where" and plan.where and total and "group" in stages[:i]:     # Take rows out of the groups.
+                    left = [(f, [r for r in f.group if self.value(plan.where, r) is True]) for f in flat]
+                    groups = [[Frame(kept[0].rows if kept else {}, kept, f.out) for f, kept in left if kept or not plan.group]]
+                elif stage == "where" and plan.where:
                     groups = only(lambda f: self.value(plan.where, f) is True)
                 elif stage == "group" and total:
                     groups = [self.gather(plan, flat)]
@@ -658,9 +661,8 @@ SAME = {
 
 
 def possible(stages):
-    """Groups are made from the rows that where keeps, and everything that can read a total needs them."""
-    before = stages[:stages.index("group")] if "group" in stages else ()
-    return "group" not in stages or "where" in before and set(before) <= {"where", "offset", "limit"}
+    """Everything that can read a total needs the groups to be there."""
+    return "group" not in stages or set(stages[:stages.index("group")]) <= {"where", "offset", "limit"}
 
 
 def swaps(kind):
