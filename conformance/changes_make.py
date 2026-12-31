@@ -173,8 +173,10 @@ class Maker(generate.Maker):
         if self.piling:
             self.trouble = self.pick(["does_not_fit", "does_not_fit", "does_not_fit", "unique_clash", "check_failed"])
             self.last = self.easy_to_spoil(), None
-        for _ in range(self.pick([4, 5, 6, 7] if self.piling else [1, 1, 2, 2, 3, 4, 5])):
-            planned = way_out or self.next and self.next.pop(0)
+        turns = self.pick([4, 5, 6, 7] if self.piling else [1, 1, 2, 2, 3, 4, 5])
+        while turns > 0 or self.next:
+            turns -= 1
+            planned, way_out = way_out or self.next and self.next.pop(0), None      # Each is only tried once, so this ends.
             new, kind = (planned, kind_of(planned, self.shape)) if planned else self.statement()
             if new is None:
                 continue
@@ -304,14 +306,16 @@ class Maker(generate.Maker):
         puts that right, one field at a time. None if nothing suits it."""
         what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table")
         if what == "missing":
-            missing = self.new_word(TABLES, self.names())
+            missing = self.new_word(TABLES, self.names(), sure=True)
+            if missing in self.names():
+                return None
             f = self.new_field("owner", "references", tuple((x, 0) for x in self.pick([[missing], [missing, *self.model][:2]])), self.chance(0.8),
                                inverse=self.new_way(sure=True) if self.chance(0.5) else None)       # The table is enough of a mistake.
             table, other = self.table(lambda x: "owner" not in {*x.fields, *x.ways}), t.Create(0, 0, missing, 0, (self.scalar_field("size"),), (), (), (), ())
             if table and self.chance(0.5):
                 step, gone = self.edit(table, "add column", value=f), self.edit(table, "drop column", name="owner", sure=self.chance(0.7))
             else:
-                word = self.new_word(TABLES, {*self.names(), missing})
+                word = self.new_word(TABLES, {*self.names(), missing}, sure=True)
                 step = replace(other, table=word, fields=(self.scalar_field("size"), f))
                 gone = self.pick([s.DropTable(0, 0, word, 0, False), s.Alter(0, 0, word, 0, (s.Edit(0, 0, "drop column", name="owner"),))])
             # Only a new table can take the name, and one has to, even if the reference has gone again.
@@ -1016,21 +1020,25 @@ class Maker(generate.Maker):
         return self.add_ends(False)
 
     def make_add_between(self):
-        """Two links between the same rows in opposite orders only clash if there's a unique rule, so this looks for some."""
-        def swapped(table):
+        """Two links between the same rows in opposite orders only clash if there's a unique rule, and Postgres can't show a pair without one
+        at all. So this mostly adds one first."""
+        def pair(table, swapped):
+            """Two references that can be the ends. With `swapped`, two rows have to have them the other way round."""
             ends = [w for w, k in table.fields.items() if k[0] == "row" and len(k[1]) == 1 and w not in table.optional]
             rows = self.rows.get(table.name, ())
-            pairs = [(a, b) for a in ends for b in ends if a < b and table.fields[a] == table.fields[b]
-                     and {(row[a], row[b]) for row in rows if row[a] != row[b]} & {(row[b], row[a]) for row in rows}]
+            pairs = [(a, b) for a in ends for b in ends if a < b and table.fields[a] == table.fields[b] and
+                     (not swapped or {(row[a], row[b]) for row in rows if row[a] != row[b]} & {(row[b], row[a]) for row in rows})]
             return pairs[0] if pairs and not (table.ends and table.ends[2]) else None
-        table = self.chance(0.85) and self.table(swapped)
-        if not table:
-            return self.add_ends(True)
-        steps = [self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))] if table.ends else []
-        steps += [self.edit(table, "drop inverse", name=w) for w in swapped(table) if w in table.back]
-        steps += [self.edit(table, "add unique", names=swapped(table))] if not any(set(names) == set(swapped(table)) for names in table.uniques) else []
-        new, *self.next = *steps, self.edit(table, "add ends", value=t.NewEnds(*swapped(table), True, None, 0, 0))
-        return new
+        for swapped in (True, False):
+            table = self.chance(0.85) and self.table(lambda x: pair(x, swapped))
+            if table:
+                a, b = pair(table, swapped)
+                steps = [self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))] if table.ends else []
+                steps += [self.edit(table, "drop inverse", name=w) for w in (a, b) if w in table.back]
+                steps += [self.edit(table, "add unique", names=(a, b))] if not any(set(names) == {a, b} for names in table.uniques) else []
+                new, *self.next = *steps, self.edit(table, "add ends", value=t.NewEnds(a, b, True, None, 0, 0))
+                return new
+        return self.add_ends(True)
 
     def drop_ends(self, both):
         table = self.table(lambda x: x.ends and x.ends[2] == both)

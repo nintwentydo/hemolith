@@ -98,6 +98,15 @@ class Making(unittest.TestCase):
                 first[ask(maker.db, request, maker.params).misfits["table"] == request[0].table] += 1
         self.assertTrue(first[True] and first[False], first)
 
+    def test_some_pairs_have_a_unique_rule_at_the_end(self):
+        """That's all Postgres can show of a link that goes both ways, so without one nobody could compare the change with it."""
+        maker, found = Maker(6, simple=True), 0
+        for _ in range(250):
+            made = maker.case().made
+            found += any("add between" in one.kinds and not one.culprit for one in made) and any(
+                x.ends and x.ends[2] and any({*x.ends[:2]} <= {*names} for names in x.uniques) for x in maker.model.values())
+        self.assertGreater(found, 2)
+
     def test_some_lists_leave_nothing_for_a_while(self):
         maker, found = Maker(4), Counter()
         for _ in range(150):
