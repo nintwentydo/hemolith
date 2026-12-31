@@ -203,8 +203,8 @@ MISTAKES = [
     ("a row with something pointing at it is refused, even if that's mended later", ROWS,
      (FINISH, "find_users(m, plan, mut d, i, row, cutoff) { x => in_the_way[i].add(x.number); true }?", "find_users(m, plan, mut d, i, row, cutoff) { x => in_the_way[i].add(x.number); true }?\n            if in_the_way[i].count == 0 { in_the_way[i].count = 1 }")),
     ("a row that waits for one that's gone isn't looked at", ROWS, (FINISH, "                if plan.index_at(each.index) is .Some(i) { late[i].push(each.row) }\n", "")),
-    ("after a structure change, only the rows that a delete noted are looked at", ROWS,
-     (FINISH, "        if !d.work.is_restructured && !(d.work.gone.get_cloned(row) ?? true) { continue }\n", "        if !(d.work.gone.get_cloned(row) ?? true) { continue }\n")),
+    ("after a structure change, the rows that a delete noted aren't looked at", ROWS,
+     (FINISH, "        if !(d.work.gone.get_cloned(row) ?? true) { continue }\n", "        if d.work.is_restructured || !(d.work.gone.get_cloned(row) ?? true) { continue }\n")),
 
     # Requests that are told to give up
     ("a write that's cut short goes on record", ROWS,

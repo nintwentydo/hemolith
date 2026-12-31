@@ -151,7 +151,7 @@ priv fn check_references(m: Here, plan: Plan, mut d: Desk, cutoff: hemolith.run.
     let lost: Vec<u32> = []
     for row in d.work.gone.keys_view() {
         cutoff.check()?
-        if !d.work.is_restructured && !(d.work.gone.get_cloned(row) ?? true) { continue }
+        if !(d.work.gone.get_cloned(row) ?? true) { continue }
         used.push(row)
         if !lost.contains(row.table) { lost.push(row.table) }
     }

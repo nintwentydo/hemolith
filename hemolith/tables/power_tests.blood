@@ -463,6 +463,9 @@ priv fn refusal_name(e: hemolith.run.ChangeError) -> str {
     }
 }
 
+/// How many tables the first request of a day makes.
+priv const DAY_TABLES: u64 = 4
+
 /// What a request does. The same day, request and rows always give the same thing. The first one makes the tables.
 priv fn work(schema: hemolith.schema.Schema, day: u64, i: u64) -> str needs { hemolith.run.Rows, hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let now = schema.clone()
@@ -900,7 +903,7 @@ test "power: the made-up day does enough" (seed: u64) {
         let yes = q.heard.count({ h => h is .Yes(_) })
         let no = q.heard.count({ h => h is .No(_) })
         let _ = dbg("day $seed: $yes done, $no refused, ${q.done.edges} writes and flushes, ${q.used} bytes")
-        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 2
+        assert yes + no == DAY_REQUESTS && yes > DAY_REQUESTS / 3 && no > 5
         assert q.done.edges > DAY_REQUESTS * 2
         assert q.heard.count({ h => if h is .Yes(said) { said == "a badge moved on" } else { false } }) == 3
         assert q.heard.count({ h => if h is .No(said) { said.starts_with("no, delete_blocked") } else { false } }) >= 3
@@ -1242,7 +1245,7 @@ priv fn one_behind(what: Second, fails: bool, mix: u64) needs { std.sys.Fs, std.
         check_database(db)?
         let (name, tables, writes) = what_is_there(db)?
         let has_first = writes[0] == "${Heard.Again("first")}"
-        if has_first != (name != "") || what == .OldStructure && has_first != (tables == 4) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
+        if has_first != (name != "") || what == .OldStructure && has_first != (tables == DAY_TABLES + 1) { fail wrong("the first request is partly there: $name, $tables tables, ${writes[0]}") }
         if !fails && !has_first { fail wrong("the first request was told it was saved, and it's gone") }
         let has_second = !writes[1].contains("new") || !writes[2].contains("new")
         if has_second && !has_first { fail wrong("the second request is there without the first: $writes") }
@@ -1268,7 +1271,7 @@ priv fn check_answers(db: Database, what: Second, fails: bool, first: Heard, sec
     if !is_right_answer(what, second) { fail wrong("the second request heard $second") }
     // Whoever was told about it has to be able to see it.
     let (name, tables, _) = what_is_there(db)?
-    if name == "" || what == .OldStructure && tables != 4 { fail wrong("a new request doesn't see what the first one did") }
+    if name == "" || what == .OldStructure && tables != DAY_TABLES + 1 { fail wrong("a new request doesn't see what the first one did") }
 }
 
 /// Whether this is what the second request should hear once the first one is safe.
