@@ -491,6 +491,7 @@ test "drop: opening needs no more room than there was" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { log_limit: 1 << 40, step: 4096, ..small() }
         create("/db", options)?
+        let live: u64 = 0
         {
             let db = open<Error>("/db", options, big_step_again)?
             defer db.close()
@@ -501,6 +502,7 @@ test "drop: opening needs no more room than there was" {
             save_step(s, 2)?
             // All of it is still only in the log, and the power goes before a tidy-up.
             assert db.stats().tidied == tidied
+            live = db.stats().live
             Drive.set_faults(Faults { power: 1 })
         }
         Drive.cut(0)
@@ -509,7 +511,8 @@ test "drop: opening needs no more room than there was" {
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        assert step_now(s)? == 2
+        // Every part took the same pages off the same tree as the first time.
+        assert db.stats().live == live && step_now(s)? == 2
         is_healthy(s)?
     }
 }
