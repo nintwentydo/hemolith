@@ -58,9 +58,9 @@ priv fn end_walk(mut b: RouteBatch) {
     b.walk_bytes = 0
 }
 
-/// What the walk and the routes in hand take. Each route has its links and rows, and five numbers.
+/// What the walk, its tests and the routes in hand take. Each route has its links and rows, and five numbers.
 @inline
-priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 }
+priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 + b.tests.len() * std.mem.size_of<EndTest>() }
 
 /// Works out where routes can start and end, and sets out from there.
 priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
@@ -72,7 +72,10 @@ priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Row
     r.other_bytes = held
     let most = most_hops(p, mut r, l, found)?
     r.routes.more = most > 0
-    r.routes.whole = !r.shortcuts || r.reads_steps || found.ask is .Cheapest
+    r.routes.whole = !r.batches || r.allowed is .Carefully | .OnlyPlainly || r.reads_steps || found.ask is .Cheapest || l.rest.len() > MOST_END_TESTS
+    // Reading more links at once and looking up rows for the tests first can take a little more than one route at a time, before a filter would
+    // have ended the search. See [[next_try]].
+    if !r.routes.whole { take_extra(mut r) }
     find_end_tests(p, mut r, l, found)?
     if most == 0 { return }
     r.routes.highest = if found.start.table == found.end.table { Rows.highest(found.start.table) catch { e => fail read_failed(mut r, e) } } else { .None }
@@ -135,11 +138,13 @@ priv fn numbers_found(p: Plan, mut r: Runner, n: u32) -> Vec<u64> needs { Rows, 
     numbers
 }
 
+/// Every one of these is looked up before the walk sets out, so it can't be any number. This many take about a millisecond.
+priv const MOST_END_TESTS: u64 = 1_024
+
 /// Finds the filters that a whole batch of routes can be held against at once. The rest are left to [[passes]], and so is everything after the
 /// first one of those, because they have to be tried in order.
 priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
-    // After a change the row could be gone, and then its number isn't known.
-    if r.routes.whole || r.changed { return }
+    if r.routes.whole { return }
     for i in 0..l.rest.len() {
         let .Compare { op, left, right } = p.nodes[l.rest[i].to_u64()].op else { return }
         // One that wants a certain row there isn't left for this, because the walk only goes from that row or to it. See [[pin_ends]].
@@ -149,9 +154,11 @@ priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { R
         let .Ref(to) = p.constants.items[at.to_u64()] else { return }
         let of_start = part is .Start
         let table = if of_start { found.start.table } else { found.end.table }
+        check_time(mut r, 1)?
         // No row has the number 0.
         let number = if to.table == table { noted_number(mut r, to)? } else { 0 }
         r.routes.tests.push(EndTest { of_start, number })
+        check_memory(mut r)?
     }
 }
 
@@ -196,7 +203,7 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
     while r.routes.more {
         clear_routes(mut r.routes)
         let before = work_of(r.routes)
-        let result = try pull(mut r.routes, found, cost, r.cutoff, r.changed)
+        let result = try pull(mut r.routes, found, cost, r.cutoff, r.may_miss)
         match move result {
             .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
             .Err(e) => fail walk_failed(mut r, e, found.at),
@@ -218,12 +225,12 @@ priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.s
 priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk[0].left().work } }
 
 /// Gives false if a total doesn't fit an int.
-priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
+priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, may_miss: bool) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.Error } {
     let count = ReadCount { reads: std.cell.Cell.new(0u64), skipped: std.cell.Cell.new(0u64), most_skipped: work_of(b) }
     let room = b.room
     let highest = b.highest
     b.room = std.num.min(room * 4, MOST_ROWS)
-    provide { hemolith.graph.Links.FromRows(found, cost, cutoff, changed, count, highest) } {
+    provide { hemolith.graph.Links.FromRows(found, cost, cutoff, may_miss, count, highest) } {
         while b.count < room {
             if b.whole {
                 if !b.walk[0].next()? {
@@ -303,13 +310,13 @@ priv struct ReadCount {
 
 /// The links of a walk, read through [[Rows]]. A walk can read a lot before it finds its next route, so
 /// this sees whether the request has to give up as well.
-priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool, count: view ReadCount, highest: Option<u64>): hemolith.graph.Links needs { Rows, std.sys.Clock } {
+priv layer hemolith.graph.Links.FromRows(found: view Routes, cost: Option<LinkCost>, cutoff: Cutoff, may_miss: bool, count: view ReadCount, highest: Option<u64>): hemolith.graph.Links needs { Rows, std.sys.Clock } {
     fn both_ways() -> bool { found.both_ways }
 
     fn highest_row() -> Option<u64> { highest }
 
     fn links(row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool fails { hemolith.graph.SourceError } {
-        read_links(found, cost, cutoff, changed, count, row, way, after, mut batch)?
+        read_links(found, cost, cutoff, may_miss, count, row, way, after, mut batch)?
     }
 
     fn rows(way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.RowBatch) -> bool fails { hemolith.graph.SourceError } {
@@ -340,7 +347,7 @@ priv fn near_end(found: Routes, way: hemolith.graph.Way) -> LinkEnd { if way is 
 /// A step before this one can have deleted the row at the other end. A route never goes through such a
 /// link, whichever way the walk goes. That can't make an answer wrong: if the link is still there when the
 /// request ends, the request is refused.
-priv fn read_links(found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, changed: bool, count: ReadCount, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.SourceError } {
+priv fn read_links(found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, may_miss: bool, count: ReadCount, row: u64, way: hemolith.graph.Way, after: Option<u64>, mut batch: hemolith.graph.LinkBatch) -> bool needs { Rows, std.sys.Clock } fails { hemolith.graph.SourceError } {
     let near = near_end(found, way)
     let numbers = NumberBatch.new()
     let from = after
@@ -353,7 +360,7 @@ priv fn read_links(found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, change
         if others.len() != links.len() || more && links.is_empty() { fail hemolith.graph.SourceError { code: "broken_storage", at: row, detail: "A link came without its other end." } }
         let gone: u64 = 0
         for i in 0..others.len() { if others[i] == 0 { gone += 1 } }
-        if gone > 0 && !changed { fail cut_short(row, NO_OTHER_END) }
+        if gone > 0 && !may_miss { fail cut_short(row, NO_OTHER_END) }
         count.skipped.set(count.skipped.get() + gone)
         if count.skipped.get() > count.most_skipped { fail cut_short(row, TOO_MUCH) }
         if cost is .Some(place) && batch.wants_cost() {

@@ -37,9 +37,9 @@ from talk import Crashed, Program
 
 # What each layer promises beyond the services.
 LAYERS = {
-    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "slow_changes": True, "gives_up": False,
+    "memory": {"tags": False, "expiry": "saved", "key_limit": False, "reads_after_undo": True, "files": False, "gives_up": False,
                "knows_highest": False, "reads_after_failure": True},
-    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "slow_changes": False, "gives_up": True,
+    "stored": {"tags": True, "expiry": "made", "key_limit": True, "reads_after_undo": True, "files": True, "gives_up": True,
                "knows_highest": True, "reads_after_failure": False},
 }
 
@@ -47,7 +47,7 @@ LAYERS = {
 # What has to come up at least once in every run, on top of what each story raises by itself.
 REQUIRED = {"answered by the reference too", "looks in the middle of a request", "a delete that cleared something", "opened again", "tidied",
             "the clock went back", "requests left open", *(f"refused: {code}" for code in (
-                "delete_blocked", "id_taken", "missing_row", "not_empty", "too_many_rows", "unique_clash")),
+                "delete_blocked", "does_not_fit", "id_taken", "missing_row", "not_empty", "saved_rows_clash", "too_many_rows", "unique_clash")),
             *(f"mixed: {what}" for what in (
                 "rows, then structure", "structure, then rows", "rows on both sides of a structure change", "two structure changes or more",
                 "ended with everything saved", "ended with unique_clash", "ended with delete_blocked", "ended with missing_row")),
@@ -86,8 +86,7 @@ def attempt(options, seed, events=None, requests=0, shrinking=False, blind=False
             runner.counts.update({f"random histories: {what}": runner.counts[what] for what in WENT_BACK})
         else:
             for event in events:
-                could = not runner.counts["refused: change_needs_every_row"]
-                if not runner.do(event) and not shrinking and could and (runner.request or event[0] not in INSIDE | {"kill"}):
+                if not runner.do(event) and not shrinking and (runner.request or event[0] not in INSIDE | {"kill"}):
                     raise Wrong(f"this can't happen here, so the history is wrong: {event}")
         return runner.counts, runner.events, None
     except (Wrong, Crashed) as error:
@@ -194,7 +193,7 @@ def main():
         return replay(options)
     counts, faults = Counter(), 0
     layer = LAYERS[options.layer]
-    stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or (not layer[needs[4:]] if needs.startswith("not ") else layer[needs])]
+    stories = [name for name, (_, needs, _, _) in STORIES.items() if needs is None or layer[needs]]
     if layer["files"]:
         stories += SCRIPTS
     if options.stories is not None:
@@ -217,7 +216,7 @@ def main():
     for name, n in sorted(counts.items()):
         print(f"{n:8} {name}")
     print(f"{len(seeds)} histories, {faults} with a difference")
-    required = REQUIRED | SLOW[layer["slow_changes"]] | (GIVES_UP if layer["gives_up"] else set())
+    required = REQUIRED | (GIVES_UP if layer["gives_up"] else set())
     if not layer["reads_after_failure"]:
         required |= {"nothing could be read between a failure and the undo"}
     never = sorted(required - {name for name, n in counts.items() if n}) if options.stories is None else []

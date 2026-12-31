@@ -138,11 +138,15 @@ test "many answers at a time are the same ones in the same order" (seed: u64) {
     }
 }
 
-/// Long enough routes keep the links they've used in a table. Going through every link of five rows that are all linked takes ten steps.
-test "many answers at a time are the same ones when a route has used a lot of links" {
+/// Five rows that are all linked. Going through every link takes ten steps, and a route that long keeps the links it has used in a table.
+priv fn all_linked() -> SortedLinks {
     let links: Vec<Link> = []
     for a in 1..=5u64 { for b in a + 1..=5 { links.push(Link { link: links.len() + 1, start: a, end: b, cost: 1 }) } }
-    let source = SortedLinks.new(links, true)
+    SortedLinks.new(links, true)
+}
+
+test "many answers at a time are the same ones when a route has used a lot of links" {
+    let source = all_linked()
     for steps in [8u64, 9, 10] {
         let (walk, many) = (Walk.new(.Paths { steps }, .Rows([1]), .Any, PLENTY)?, Walk.new(.Paths { steps }, .Rows([1]), .Any, PLENTY)?)
         let (ends, found): (Vec<u64>, EndPoints) = ([], EndPoints.new())
@@ -166,23 +170,41 @@ priv fn ends_within(source: SortedLinks, steps: u64, work: u64) -> (EndPoints, b
     }
 }
 
-/// It can run out of work when it knows where some routes end, and hasn't said yet where they start.
+/// Stops a walk after more and more work, and checks that what it had found by then is the first part of all of it.
+priv fn check_stops(source: SortedLinks, steps: u64, more: u64 -> u64) fails { Error } {
+    let (all, _) = ends_within(source, steps, PLENTY.work)?
+    let work: u64 = 0
+    while true {
+        let (found, enough) = ends_within(source, steps, work)?
+        let count = found.hops.len()
+        assert found.starts.len() == count && found.ends.len() == count && count <= all.hops.len()
+        assert found.starts[..] == all.starts[..count] && found.ends[..] == all.ends[..count] && found.hops[..] == all.hops[..count]
+        if enough { break }
+        work += more(work)
+    }
+}
+
 test "a walk that stops part way gives whole answers up to there" (seed: u64) {
     for two_way in [false, true] {
         let source = SortedLinks.new(random_graph(seed, two_way), two_way)
-        for steps in 1..=3u64 {
-            let (all, _) = ends_within(source, steps, PLENTY.work)?
-            let work: u64 = 0
-            while true {
-                let (found, enough) = ends_within(source, steps, work)?
-                let count = found.hops.len()
-                assert found.starts.len() == count && found.ends.len() == count && count <= all.hops.len()
-                assert found.starts[..] == all.starts[..count] && found.ends[..] == all.ends[..count] && found.hops[..] == all.hops[..count]
-                if enough { break }
-                work += 1 + work / 16
-            }
-        }
+        for steps in 1..=3u64 { check_stops(source, steps, { work => 1 + work / 16 })? }
     }
+}
+
+/// A walk can also run out while it goes through the last row's links, when it knows where some routes end and hasn't said yet where they start.
+/// That only takes work if a lot of used links are next to each other in their table, so these have numbers that go in the same place.
+test "a walk that stops part way through a long route's last links gives whole answers" {
+    let table = new_row_table()
+    let numbers: Vec<u64> = []
+    for n in 1u64..100_000 { if slot_of(table, n) == (if numbers.is_empty() { 40 } else { 0 }) { numbers.push(n) } }
+    // Once around 19 rows and back to the first, where one link has been used and two haven't. Only the second of those is slow to look up.
+    let links: Vec<Link> = [Link { link: numbers[0], start: 1, end: 30, cost: 1 }]
+    for i in 1..=19u64 { links.push(Link { link: numbers[i], start: i, end: if i == 19 { 1 } else { i + 1 }, cost: 1 }) }
+    links.push(Link { link: numbers[20], start: 1, end: 31, cost: 1 })
+    let source = SortedLinks.new(links, false)
+    let (all, _) = ends_within(source, 20, PLENTY.work)?
+    assert all.ends == [30, 31] && all.starts == [1, 1]
+    check_stops(source, 20, { _ => 1 })?
 }
 
 /// One row half the time, and up to 12 otherwise.

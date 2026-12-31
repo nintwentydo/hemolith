@@ -14,7 +14,14 @@
 // memory. Then the whole request starts over, and this time every loop goes the plain way. That run says whether it's refused. So a shortcut can never
 // get a request refused, and it never makes one do more than twice the work it's allowed. See [[ran_short]].
 //
+// A step after a change can have a second plan, and that can cost more than it saves too. If a request that took one falls short, it starts over
+// without them before anything else. A request that changes nothing has no second plans, but it can have extra shortcuts: so far that's taking routes
+// in batches. They go in the same way, all at once. So however many there are, a request never does more than three times the work it's allowed. See
+// [[take_extra]] and [[next_try]].
+//
 // The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
+//
+// **Time isn't like that.** However often a request starts over, it has the one deadline, and it can be stopped at any point.
 //
 // **A turn that's lost leaves nothing half done.** What it was working on is dropped. What it found out is kept if it's just as true for the other way,
 // such as what a small table says that's the same for every row.
@@ -26,8 +33,10 @@ priv enum Going { ByLead, Plainly }
 
 /// Which ways a loop may go. A test can hold it to one, to see what each costs. Or it can cut the first turn off after some work and leave the
 /// rest to the other way, to see that a turn can be lost at any point.
+///
+/// With `Carefully`, no step takes its second plan, and there are no extra shortcuts. See [[planned]] and [[take_extra]].
 @derive(Copy, Eq, Show)
-priv enum Allowed { Both, OnlyByLead, OnlyPlainly, LeadCutAt(u64), PlainCutAt(u64) }
+priv enum Allowed { Both, Carefully, OnlyByLead, OnlyPlainly, LeadCutAt(u64), PlainCutAt(u64) }
 
 /// The work that a quick look gets. A small table is read in one, and so are the first few rows of an index if they're the ones wanted. The
 /// other table needs more, because it leads to rows that have to be read too.
@@ -88,8 +97,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
     t.is_likely = is_likely
     t.outer = r.look
     r.states[i].declined = false
-    if r.changed || r.allowed is .OnlyPlainly | .OnlyByLead {
-        r.states[i].going = if r.changed || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
+    if r.may_miss || r.allowed is .OnlyPlainly | .OnlyByLead {
+        r.states[i].going = if r.may_miss || r.allowed is .OnlyPlainly { .Plainly } else { .ByLead }
         t.has_choice = false
         return
     }
@@ -218,4 +227,18 @@ priv fn end_turn(p: Plan, mut r: Runner, mut t: Turns, failed: bool) -> bool {
 /// A change that drops data is refused if there's no work left to look for any, and that's running short too.
 priv fn ran_short(r: Runner) -> bool {
     r.took_a_chance && if r.problem is .Some(why) { why.kind is .WorkLimit | .MemoryLimit || why.kind is .LosesData && r.work_left == 0 } else { false }
+}
+
+/// Notes that the request takes a shortcut that `Carefully` leaves out. All of those are given up together, before the ones that every request had
+/// already. **Only for a request that changes nothing.** One that does would need another try for them, before it gives up its second plans.
+priv fn take_extra(mut r: Runner) {
+    r.took_a_chance = true
+    r.took_extra = true
+}
+
+/// How a request starts over, if it ran short. First it goes without second plans and extra shortcuts, because any of them can take more than it
+/// saves. That leaves exactly what there'd be without those. So it can start over once more, the plain way.
+priv fn next_try(r: Runner) -> Option<Allowed> {
+    if r.allowed is .OnlyPlainly || !ran_short(r) { return .None }
+    .Some(if (r.took_second_plan || r.took_extra) && !(r.allowed is .Carefully) { .Carefully } else { .OnlyPlainly })
 }

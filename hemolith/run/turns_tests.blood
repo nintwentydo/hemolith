@@ -25,10 +25,11 @@ priv fn turns_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fai
 
 priv fn turns_person(i: u64) -> str { crowd_id(PLACES + 1 + i) }
 
-/// What came of a request's first run, and the work it took. If it ran short, that isn't what the request says in the end. See [[ran_short]].
-priv struct Went { priv said: str, priv paid: u64 }
+/// What came of one run of a request, and the work it took. If it ran short, that isn't what the request says in the end, and `again` is how it
+/// starts over. See [[next_try]].
+priv struct Went { priv said: str, priv paid: u64, priv in_batches: bool, priv again: Option<Allowed> }
 
-/// Runs a request that only reads.
+/// Runs a request that only reads, once.
 priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
     let known = Structure.unknown()
@@ -41,7 +42,7 @@ priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed
             .Ok(answer) => answer_text(answer),
             .Err(_) => if r.problem is .Some(why) { why.code() } else { "refused, and nothing says why" },
         }
-        Went { said, paid: limits.work - r.work_left }
+        Went { said, paid: limits.work - r.work_left, in_batches: r.took_extra, again: next_try(r) }
     }
 }
 

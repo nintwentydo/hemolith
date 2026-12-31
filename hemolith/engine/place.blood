@@ -34,9 +34,9 @@ pub fn Engine.more_files(e: Engine) -> u64 {
     FILES_BESIDES + FILES_EACH * (shut + FILES_FOR_NEW)
 }
 
-/// Whether the caches of all the databases could take more memory than there is. It's said after the start and after each new database,
-/// and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
-fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+/// Whether the caches of all the databases could take more memory than there is. It's said once at the start and once after each new
+/// database, and only a program that serves asks for it. The commands don't know which `cache_mb` the server will get.
+pub fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
     if !e.has_more.swap(false, .AcqRel) { return .None }
     let .Some(memory) = hemolith.store.memory_here() else { return .None }
     let count: u64 = e.places.all.with { mut all =>
@@ -51,7 +51,7 @@ fn too_much_cache(count: u64, each: u64, memory: u64) -> Option<str> {
     let most = count.saturating_mul(each)
     if most <= memory { return .None }
     let databases = if count == 1 { "1 database" } else { "$count databases" }
-    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it once they're busy.")
+    .Some("$databases with cache_mb=${each / MB} can take ${most / MB} MB of memory for busy pages, and there's ${memory / MB} MB here. Start the server with a lower cache_mb, or Linux may stop it.")
 }
 
 priv const MB: u64 = 1_048_576
@@ -93,13 +93,24 @@ linear struct Place {
     /// Its own files have been deleted, and this is why its folder is still there.
     why_it_stays: Option<str>,
     is_claimed: bool,
+    /// Whether a keeper has cleared its log, or tried, since the server was told to stop.
+    is_cleared: bool,
+    /// It was closed after its disk failed, and hasn't been opened since. So its last saves may only be in its log.
+    is_unfinished: bool,
+    /// When it was claimed last, on the same clock as `next_look`.
+    claimed_at: u64,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
     tries: Tries,
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+}
+
+fn Place.claim(mut p: Place, now: u64) {
+    p.is_claimed = true
+    p.claimed_at = now
 }
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
@@ -161,6 +172,19 @@ priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
     std.sync.Shared.release(std.sync.Mutex.into_inner(move tables))
     let _ = std.sync.Mutex.into_inner(move spare)
     db.close()
+}
+
+/// Closes what a place had open, once nobody else is using it. False means that its last saves may only be in its log. See
+/// [[hemolith.store.Store.tell_end]].
+priv fn close_and_tell(move open: Vec<std.sync.Shared<Opened>>) -> bool needs { std.sys.Fs } {
+    let is_told = true
+    for o in move open {
+        std.sync.Shared.release_with(move o) { move x =>
+            if !x.db.tell_end() { is_told = false }
+            close_opened(move x)
+        }
+    }
+    is_told
 }
 
 /// Opens the database in `folder`, and makes again everything that was saved but isn't in its data file yet.

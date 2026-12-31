@@ -273,3 +273,216 @@ test "shortcuts: the memory limit counts the groups that routes are counted by, 
         }
     }
 }
+
+/// Links only go one way here. 1 leads to 2 and then to 3. From 4 there are 80 links to 5, and one from there to 6.
+priv fn chain_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = ["create table Stop (n int); create table Track (a references Stop, b references Stop, from a to b)"]
+    for i in 1..=6u64 { parts.push("insert into Stop set id = ${crowd_id(i)}, n = $i") }
+    for (a, b) in [(1u64, 2u64), (2, 3), (5, 6)] { parts.push("insert into Track set a = ${crowd_id(a)}, b = ${crowd_id(b)}") }
+    for _ in 0..80u64 { parts.push("insert into Track set a = ${crowd_id(4)}, b = ${crowd_id(5)}") }
+    store_with(std.text.join(parts, "; "))?
+}
+
+/// Taking routes in batches means looking up every row that's left out before the walk starts, and reading more links at once. So it can run out
+/// where one route at a time has just enough, and then the request has to start over.
+test "shortcuts: a limit that's enough to go through routes one by one is enough to count them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = chain_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let nobody = leave_out(1_000, 20)
+        let (short_of_work, short_of_memory) = (0u64, 0u64)
+        for (text, wanted) in [
+            // The only route of two steps from 1 ends at 3. So this looks up all of the others for nothing.
+            ("select count(*) as n from paths(Track, 2) where start.id = ${crowd_id(1)} and end.id != ${crowd_id(3)} and $nobody group by end", "n"),
+            ("select hops from paths(Track, 2) where start.id = ${crowd_id(1)} and end.id != ${crowd_id(3)} and $nobody", "hops"),
+            ("select count(*) as n from paths(Track, 2) group by end order by n", "n | 1 | 80"),
+            ("select hops, end.n as e from paths(Track, 2) order by hops, e", "hops, e | 2, 3${" | 2, 6".repeat(80)}"),
+            ("select end.n as e, count(*) as n from paths(Track, 2) where start.id = ${crowd_id(4)} group by end order by n desc, e", "e, n | 6, 80"),
+        ] {
+            // Otherwise this compares something with itself.
+            assert went(store, watch, text, .Both, PLENTY)?.in_batches && !went(store, watch, text, .OnlyPlainly, PLENTY)?.in_batches
+            let plain = going(store, watch, text, .OnlyPlainly, PLENTY).0
+            if plain != wanted { dbg("$text: $plain") }
+            assert plain == wanted
+            let work = enough_plainly(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            for limits in [Limits { work, ..PLENTY }, Limits { memory, ..PLENTY }, Limits { work, memory, ..PLENTY }] {
+                let said = going(store, watch, text, .Both, limits).0
+                if said != plain { dbg("$text with ${limits.work} units and ${limits.memory} bytes: $said, not $plain") }
+                assert said == plain
+            }
+            if went(store, watch, text, .Both, Limits { work, ..PLENTY })?.said == "work_limit" { short_of_work += 1 }
+            if went(store, watch, text, .Both, Limits { memory, ..PLENTY })?.said == "memory_limit" { short_of_memory += 1 }
+        }
+        // Otherwise this proves nothing.
+        if short_of_work < 2 || short_of_memory < 2 { dbg("$short_of_work ran out of work first, and $short_of_memory ran out of memory") }
+        assert short_of_work >= 2 && short_of_memory >= 2
+    }
+}
+
+/// Filters that leave out this many rows. They aren't there, so all of them have to be looked up and none makes a difference.
+priv fn leave_out(first: u64, count: u64) -> str { std.text.join(["end.id != ${crowd_id(first + i)}" for i in 0..count], " and ") }
+
+test "shortcuts: routes only come in batches when nothing needs to see each one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = star_store(30)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let text = "select count(*) as n from paths(Link, 1) group by end"
+        for (filters, wanted) in [(1u64, true), (MOST_END_TESTS, true), (MOST_END_TESTS + 1, false)] {
+            let one = went(store, watch, "select end.n as e from paths(Link, 1) where start.id = ${crowd_id(1)} and ${leave_out(5_000, filters)} order by e", .Both, PLENTY)?
+            if one.in_batches != wanted { dbg("$filters filters: ${one.in_batches}, ${one.said}") }
+            assert one.in_batches == wanted && one.said.starts_with("e | 2 | 3 | 4 ")
+        }
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let .Read(step) = ready.steps[0] else { assert false; return }
+            // Only a tally fills `counts`.
+            for (allowed, tallied) in [(Allowed.Both, 29u64), (.OnlyByLead, 29), (.Carefully, 0), (.OnlyPlainly, 0)] {
+                ready.allowed = allowed
+                let r = new_runner(ready, PLENTY, .None)?
+                assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_extra == (tallied > 0)
+            }
+            // A request that also changes something has other things to give up, so it never does this.
+            for more in ["update Person set n = n where n = 1; $text", "$text; update Person set n = n where n = 1"] {
+                let changing = check(hemolith.query.parse(more)?, more, known, Params.new(), 0, anything)?
+                assert !new_runner(changing, PLENTY, .None)?.batches
+            }
+        }
+    }
+}
+
+/// Something for a request to do last. The only route from this person is left out by the first filter. So it takes next to no work without batches,
+/// and with them every row that's left out has to be looked up first.
+priv fn afterwards() -> str {
+    "select count(*) as n from paths(Link, 1) where start.id = ${turns_person(14)} and end.id != ${turns_person(0)} and ${leave_out(5_000, 60)} group by end"
+}
+
+/// Without batches, a request goes exactly as it did before there were any. So with any limit that was enough then, it has to say the same now.
+test "shortcuts: a request that runs short gives up one thing at a time" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = turns_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // How many requests took one run, two or three.
+        let runs = [0u64, 0, 0]
+        let saved_by_lead: u64 = 0
+        for first in ["select at from Post where author.name = 'p7' order by at", "select n from Person where n < 3 order by n",
+            // These two lose their first turn, so they cost more than they do plainly.
+            "select at from Post where author.name >= 'p' order by at", "select body, at from Post where author.town.name = 't3' order by at desc limit 3"] {
+            let text = "$first; ${afterwards()}"
+            let whole = going(store, watch, text, .OnlyPlainly, PLENTY).0
+            let most = std.num.max(went(store, watch, text, .Both, PLENTY)?.paid, went(store, watch, text, .OnlyPlainly, PLENTY)?.paid) + 2
+            for work in 0..most {
+                let limits = Limits { work, ..PLENTY }
+                let (one, two) = (went(store, watch, text, .Both, limits)?, went(store, watch, text, .Carefully, limits)?)
+                let three = went(store, watch, text, .OnlyPlainly, limits)?
+                let before = if two.again is .None { two.said } else { three.said }
+                let now = going(store, watch, text, .Both, limits).0
+                if before != "work_limit" && now != before { dbg("$first, then routes, with $work: $now, not $before") }
+                assert before == "work_limit" || now == before
+                assert now == whole || now == "work_limit"
+                if one.said == "work_limit" { assert one.in_batches == (one.again == .Some(Allowed.Carefully)) }
+                if now != whole { continue }
+                let i: u64 = if one.said == whole { 0 } else if !one.in_batches || two.said == whole { 1 } else { 2 }
+                runs[i] += 1
+                // Going plainly at once would have refused it.
+                if i == 1 && three.said != whole { saved_by_lead += 1 }
+            }
+        }
+        // Otherwise this proves nothing.
+        if runs.any({ n => n < 5 }) || saved_by_lead < 5 { dbg("runs ${runs[0]}, ${runs[1]}, ${runs[2]}, and $saved_by_lead needed the other table") }
+        assert !runs.any({ n => n < 5 }) && saved_by_lead >= 5
+    }
+}
+
+/// There's one time limit for a request and one way to stop it, however often it starts over.
+test "shortcuts: a request that starts over has no more time than before, and can still be stopped" {
+    provide { std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_every_run(watch)?
+    }
+}
+
+priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadError, Error } {
+    provide { WatchClock(watch) } {
+        let store = turns_store()?
+        defer MemoryStore.release(move store)
+        // This loses its first turn. The limit is only just enough for that and for finding both ends of the walk after it, and more than enough for
+        // all of it the plain way.
+        let first = "select at from Post where author.name >= 'p' order by at"
+        let text = "$first; ${afterwards()}"
+        let limits = Limits { work: went(store, watch, first, .Both, until_late())?.paid + 2, ..until_late() }
+        // So it takes three runs.
+        assert went(store, watch, text, .Both, limits)?.again == .Some(Allowed.Carefully)
+        assert went(store, watch, text, .Carefully, limits)?.again == .Some(Allowed.OnlyPlainly)
+        reset_watch(watch)
+        let whole = went(store, watch, text, .OnlyPlainly, limits)?.said
+        let in_last = [calls_of(watch, op) for op in EVERY_OP]
+        reset_watch(watch)
+        assert going(store, watch, text, .Both, limits).0 == whole
+        let counts = [calls_of(watch, op) for op in EVERY_OP]
+        let in_time: u64 = 0
+        for i in 0..EVERY_OP.len() {
+            let op = EVERY_OP[i]
+            for nth in 1..=counts[i] {
+                reset_watch(watch)
+                cut_short_at(watch, op, nth, .Stopped)
+                let said = send_cut_within(store, watch, text, .None, Params.new(), limits)
+                let order = order_of(watch)
+                let more = order.len() - place_of(order, op, nth) - 1
+                // Nothing asks any more after the very last call.
+                let is_done = more == 0 && said == whole
+                if said != "nothing changed: stopped" && !is_done || more > 3 { dbg("$op $nth: $said, after $more more calls") }
+                assert (said == "nothing changed: stopped" || is_done) && more <= 3
+                reset_watch(watch)
+                cut_short_at(watch, op, nth, .OutOfTime)
+                let late = send_cut_within(store, watch, text, .None, Params.new(), limits)
+                // Each run looks at the clock as it begins, and the last one can be done before it looks again.
+                if late == whole && op != .Structure && nth > counts[i] - in_last[i] { continue }
+                if late != "nothing changed: time_limit" { dbg("$op $nth of ${counts[i]}, ${in_last[i]} in the last run: $late") }
+                assert late == "nothing changed: time_limit"
+                in_time += 1
+            }
+        }
+        if in_time < 50 { dbg("It was only late $in_time times, for ${std.text.join(["$n" for n in counts], ", ")} calls") }
+        assert in_time >= 50
+    }
+}
+
+/// Room for the numbers of the rows that are left out has to come out of the request's own memory, for as long as they're held.
+test "shortcuts: the rows that a walk leaves out count as memory" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // There are enough people that going through them takes more memory than the list of filters does by itself.
+        let store = star_store(400)?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for (columns, rest) in [("count(*) as n", " group by end limit 1"), ("hops", "")] {
+            let (few, many) = (least_memory_in_batches(store, watch, "select $columns from paths(Link, 1) where start.id = ${crowd_id(1)} and ${leave_out(5_000, 1)}$rest")?,
+                least_memory_in_batches(store, watch, "select $columns from paths(Link, 1) where start.id = ${crowd_id(1)} and ${leave_out(5_000, 400)}$rest")?)
+            if few <= 2 * 6_400 || many - few < 399 * std.mem.size_of<EndTest>() { dbg("$columns: $few bytes, and $many with 399 more filters") }
+            assert few > 2 * 6_400 && many - few >= 399 * std.mem.size_of<EndTest>()
+        }
+    }
+}
+
+/// The least memory that's enough for the first run of a request that takes routes in batches.
+priv fn least_memory_in_batches(store: MemoryStore, watch: TablesWatch, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let (low, high) = (0u64, 4_000_000u64)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        let run = went(store, watch, text, .Both, Limits { memory: middle, ..PLENTY })?
+        if run.said == "memory_limit" { low = middle } else { high = middle }
+    }
+    assert went(store, watch, text, .Both, Limits { memory: high, ..PLENTY })?.in_batches
+    high
+}

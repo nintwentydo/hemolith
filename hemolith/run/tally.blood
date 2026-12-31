@@ -60,9 +60,9 @@ priv fn grow_tally(mut t: Tally) {
     }
 }
 
-/// Which end of its routes a statement counts by, if that's all it does with them.
+/// Which end of its routes a statement counts by, if that's all it does with them. The loop has been started, and its routes come in batches.
 priv fn end_counted(p: Plan, r: Runner, s: ReadStep) -> Option<RoutePart> {
-    if !r.shortcuts || r.changed || s.group.len() != 1 || s.end_total == s.first_total { return .None }
+    if r.routes.whole || s.group.len() != 1 || s.end_total == s.first_total { return .None }
     if !(p.loops[s.body.to_u64()].source is .Routes(_)) { return .None }
     let .Part { level: 0, part } = p.nodes[s.group[0].to_u64()].op else { return .None }
     if !(part is .Start | .End) { return .None }
@@ -80,7 +80,10 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     // All the routes of a group pass a test of the end it's named after, or none do. So if each test only leaves out one row, the groups can
     // be tested instead, once they've been counted.
     let left_out: Vec<EndTest> = []
-    if r.routes.tests.all({ x => x.of_start == by_start }) { left_out = std.mem.take(mut r.routes.tests) }
+    if r.routes.tests.all({ x => x.of_start == by_start }) {
+        left_out = std.mem.take(mut r.routes.tests)
+        hold_other(mut r, left_out.len() * std.mem.size_of<EndTest>())?
+    }
     while more_routes(p, mut r, l)? {
         let before = t.found.len()
         if by_start {
@@ -110,7 +113,7 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     }
     check_memory(mut r)?
     // From here on, only the keys and the counts are left, and [[bytes_held]] sees those.
-    let_go(mut r, t.found.len() * TALLIED_BYTES)
+    let_go(mut r, t.found.len() * TALLIED_BYTES + left_out.len() * std.mem.size_of<EndTest>())
     .Some(groups)
 }
 

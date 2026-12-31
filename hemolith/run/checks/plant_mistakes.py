@@ -13,6 +13,7 @@ It fails if a mistake's code isn't there any more, or the broken code doesn't co
 import argparse
 import os
 import queue
+import re
 import shutil
 import subprocess
 import sys
@@ -51,18 +52,8 @@ MISTAKES = [
      "if o is .Greater { return if i < leading { .Past } else { .Unwanted } }", "if !(o is .Less) { return if i < leading { .Past } else { .Unwanted } }"),
     ("the best row so far is taken for the worst", "keeper.blood",
      "{ .Some(k.best[k.best.len() - 1].to_u64()) }", "{ .Some(k.best[0].to_u64()) }"),
-    ("a new row takes nobody's place until there are as many again", "keeper.blood",
-     "k.count - k.placed <= k.most / MOST_MOVED { return }", "k.count - k.placed <= k.most && !k.best.is_empty() { return }"),
-    ("a row that ties goes before the ones that came first", "keeper.blood",
-     "is .Greater { high = middle } else { low = middle + 1 }", "is .Greater { high = middle } else if k.best[middle] < row && middle == low { high = middle } else { low = middle + 1 }"),
-    ("a new row is put in the place of another", "keeper.blood",
-     "                k.best[end + i] = k.best[end]\n", "                if i == 1 { k.best[end + i] = k.best[end] }\n"),
-    ("the best rows keep their old numbers once they're packed", "keeper.blood",
-     "    for i in 0..k.count { k.best[i] = i.to_u32() }\n", ""),
-    ("rows that have lost their place still count", "keeper.blood",
-     "    k.best.truncate(k.most)\n", ""),
     ("a column that can be refused is left for later", "choose.blood",
-     "    for i in 0..columns.len() { if !is_safe(p, columns[i], changed) { return false } }\n    for i in 0..order.len() {\n        let node = order[i].value\n",
+     "    for i in 0..columns.len() { if !safe_here(mut c, columns[i]) { return false } }\n    for i in 0..order.len() {\n        let node = order[i].value\n",
      "    for i in 0..order.len() {\n        let node = order[i].value\n"),
     ("an index is trusted for one key more than it gives", "choose.blood",
      "            way.leading = leading\n            way.backwards = backwards\n            score += ONE_FIELD / 8", "            way.leading = leading + 1\n            way.backwards = backwards\n            score += ONE_FIELD / 8"),
@@ -83,7 +74,9 @@ MISTAKES = [
     ("links between two rows cost nothing", "between.blood",
      "        r.states[i].numbers.reset(0)\n        pay_for(mut r, got)?\n", "        r.states[i].numbers.reset(0)\n"),
     ("the links that are kept cost nothing", "between.blood",
-     "            count_buffers(mut r, n)?\n            pay_for(mut r, got)?\n", "            count_buffers(mut r, n)?\n"),
+     "            r.states[n.to_u64()].numbers.reset(0)\n            pay_for(mut r, got)?\n", "            r.states[n.to_u64()].numbers.reset(0)\n"),
+    ("the links of two rows aren't counted as memory", "between.blood",
+     "        count_buffers(mut r, n)?\n        r.states[i].numbers.reset(0)\n", "        r.states[i].numbers.reset(0)\n"),
     ("a limit of 0 ends it though a later row can refuse", "keeper.blood",
      "    if k.most == 0 { return .Unwanted }", "    if k.most == 0 { return .Past }"),
     ("an order is planned though a later row can refuse", "choose.blood",
@@ -98,16 +91,76 @@ MISTAKES = [
      "r.took_a_chance && if r.problem", "r.took_a_chance && r.states.is_empty() && if r.problem"),
     ("only running out of work makes a request start over", "turns.blood",
      "why.kind is .WorkLimit | .MemoryLimit ||", "why.kind is .WorkLimit ||"),
-    ("a read that starts over tries both ways again", "run.blood",
-     "    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?", "    read_once(ready, limits, stop, ready.allowed, mut is_short)?"),
-    ("a change that starts over tries both ways again", "run.blood",
-     "    change_as(ready, limits, stop, encode, .OnlyPlainly, mut is_short)?", "    change_as(ready, limits, stop, encode, ready.allowed, mut is_short)?"),
+    ("an insert that points at a missing row isn't noted", "change.blood",
+     "    mark_changed(mut r, targets.all_there)\n    if !r.first_new", "    mark_changed(mut r, look)\n    if !r.first_new"),
+    ("an update that points at a missing row isn't noted", "change.blood",
+     "if !numbers.is_empty() { mark_changed(mut r, targets.all_there) }", "if !numbers.is_empty() { mark_changed(mut r, look) }"),
+    ("a delete that leaves something pointing at the rows isn't noted", "change.blood",
+     "mark_changed(mut r, look && !s.leaves_links)", "mark_changed(mut r, look)"),
+    ("only links to the table itself count, and not to one that a delete goes on to", "writes.blood",
+     ".Restrict => leaves_links = true,", ".Restrict => if next == 0 { leaves_links = true },"),
+    ("a second delete from the same table forgets that it leaves links", "writes.blood",
+     "return (c.reached[i].cleared.clone(), c.reached[i].leaves_links)", "return (c.reached[i].cleared.clone(), false)"),
+    ("a step runs as if every row was there, though one may not be", "change.blood",
+     "match step_at(ready, i, careful) {", "match step_at(ready, i, r.allowed is .Carefully | .OnlyPlainly) {"),
+    ("a later step that's fine takes the note back", "change.blood",
+     "        let careful = r.may_miss ||", "        if ready.steps[i] is .Insert(_) { r.may_miss = false }\n        let careful = r.may_miss ||"),
+    ("only the last row that a step points at counts", "change.blood",
+     "if !t.all_there || t.last == Option.Some(to) { return }", "if t.last == Option.Some(to) { return }"),
+    ("whether a hidden row is there shows in the work", "change.blood",
+     "    if has_number(r.unseen, to.table) {\n        t.all_there = false\n        return\n    }\n", ""),
+    ("a request can be refused for the work of looking for a row", "change.blood",
+     "    take_second_plan(mut r)\n    pay_for(mut r, 1)?\n    let number", "    pay_for(mut r, 1)?\n    let number"),
+    ("looking for a row isn't counted as work", "change.blood",
+     "    take_second_plan(mut r)\n    pay_for(mut r, 1)?\n    let number", "    take_second_plan(mut r)\n    let number"),
+    ("a request that starts over looks for rows again", "change.blood",
+     "let look = !careful && !ready", "let look = !r.may_miss && !ready"),
+    ("a request that starts over takes the same chance again", "change.blood",
+     "let careful = r.may_miss || r.allowed is .Carefully | .OnlyPlainly\n", "let careful = r.may_miss\n"),
+    ("the last change before a read doesn't look for its rows", "change.blood",
+     "&& i < ready.quicker[ready.quicker.len() - 1].at", "&& i + 1 < ready.quicker[ready.quicker.len() - 1].at"),
+    ("a second plan that takes too much gets the request refused", "ready.blood",
+     "if why.kind is .TimeLimit | .Stopped { fail e } }", "if why.kind is .TimeLimit | .Stopped | .WorkLimit { fail e } }"),
+    ("a statement can still see the columns of a second plan that was given up", "ready.blood",
+     "    c.headings.clear()\n    c.sees_headings = false\n    c.leads = 0\n", "    c.leads = 0\n"),
+    ("a second plan comes out of what the first one can take", "ready.blood",
+     "    c.second_left = std.mem.replace(mut c.effort_left, left)\n", "    c.second_left = left\n"),
+    ("planning a second time isn't counted", "ready.blood",
+     "    effort += MOST_EFFORT - c.effort_left + (SECOND_EFFORT - c.second_left)\n", "    effort += MOST_EFFORT - c.effort_left\n"),
+    ("a reference counts as a row that was found", "checker.blood",
+     "        .Small(s) => p.smalls[s.to_u64()].work is .One,\n", "        .Small(s) => p.smalls[s.to_u64()].work is .One,\n        .Own { .. } => true,\n"),
+    ("a row that was found counts as one that could be missing", "checker.blood",
+     "    if !is_found(c.plan, node) { c.lost_shortcut = true }\n", "    c.lost_shortcut = true\n"),
+    ("the plan that's left if the other takes too much counts on a row that was found", "checker.blood",
+     "if !c.may_miss || c.plan.nodes[node.to_u64()].op is .Row(_) { return false }", "if !c.may_miss || is_found(c.plan, node) { return false }"),
+    ("nothing notes that an exists could have been a way in", "lead.blood",
+     "if asks_exists(c.plan, filters[i]) { c.lost_shortcut = true }", "if asks_exists(c.plan, filters[i]) { c.lost_shortcut = c.lost_shortcut }"),
+    ("a pair with a unique rule between them is only counted up to the first few", "between.blood",
+     "        count += got\n        room = ", "        count += got\n        more = false\n        room = "),
+    ("the links between two rows are read as if every link had both its ends", "loops.blood",
+     "if way is .ById(value) && !r.may_miss { if start_between", "if way is .ById(value) { if start_between"),
+    ("nothing is found that points at a missing row", "loops.blood",
+     "if number is .None && (!r.shortcuts || r.may_miss) {", "if number is .None && !r.shortcuts {"),
+    ("a request that runs short with the quick plans doesn't try without", "change.blood",
+     "quicker_for(ready, i).is_some() { take_second_plan(mut r) }", "quicker_for(ready, i).is_some() { r.took_a_chance = r.took_a_chance }"),
+    ("nothing notes that a loop runs slower after a change", "choose.blood",
+     "if c.may_miss && runs_slower(c.plan, source, way) {", "if false && runs_slower(c.plan, source, way) {"),
+    ("nothing notes what a row that was found would have allowed", "choose.blood",
+     "    if c.may_miss && is_safe(c.plan, id, false) { c.lost_shortcut = true }\n", ""),
+    ("a batch from a unique rule isn't counted as memory", "between.blood",
+     "        count_buffers(mut r, n)?\n        r.states[n.to_u64()].numbers.reset(0)\n", "        r.states[n.to_u64()].numbers.reset(0)\n"),
+    ("a step looks for rows though the shortcuts have ended", "change.blood",
+     "let look = !careful && !ready", "let look = !(r.allowed is .Carefully | .OnlyPlainly) && !ready"),
+    ("a change that starts over without second plans can't go the plain way after that", "turns.blood",
+     "    if r.allowed is .OnlyPlainly || !ran_short(r)", "    if r.allowed is .Carefully | .OnlyPlainly || !ran_short(r)"),
+    ("a second plan that falls short costs the steps before it their shortcuts", "turns.blood",
+     "{ .Carefully } else { .OnlyPlainly })", "{ .OnlyPlainly } else { .OnlyPlainly })"),
     ("a change that runs short is refused", "run.blood",
-     "            is_short = ran_out\n", ""),
+     "            give_up(false)?\n            again = next\n", "            give_up(false)?\n"),
     ("a write with an ID that runs short is refused for good", "run.blood",
-     "            if ran_out {\n", "            if ran_out && key.fingerprint.len() == 0 {\n"),
+     "            if next.is_some() {\n", "            if next.is_some() && key.fingerprint.len() == 0 {\n"),
     ("a write with an ID keeps the changes of the run that fell short", "run.blood",
-     "            if ran_out {\n                give_up(true)?\n", "            if ran_out {\n"),
+     "            if next.is_some() {\n                give_up(true)?\n", "            if next.is_some() {\n"),
     ("a turn that's lost isn't paid for", "turns.blood",
      "    r.work_left = t.left - (t.given - std.num.min(t.given, r.work_left))\n", "    r.work_left = t.left\n"),
     ("a turn that runs out ends the request", "turns.blood",
@@ -146,6 +199,18 @@ MISTAKES = [
      "!has_number(c.readable, target)", "hides(q, target)"),
     ("walking along the links that two rows share costs nothing", "between.blood",
      "            pay_for_bytes(mut r, times.saturating_mul(8))?\n", ""),
+    ("planning a shortcut counts toward what checking can take", "choose.blood",
+     "    if c.leads > 0 {\n        take_lead(mut c, units)?\n        return\n    }\n", ""),
+    ("planning a shortcut goes through any number of indexes", "choose.blood",
+     "        take_lead(mut c, units)?\n        return\n", "        return\n"),
+    ("planning a shortcut goes through any number of filters", "lead.blood",
+     "c.lead_effort = c.lead_effort.saturating_add(units)", "c.lead_effort = std.num.min(c.lead_effort + units, MOST_LEAD_EFFORT - 1)"),
+    ("a read that runs short is refused", "run.blood",
+     "            again = next_try(r)\n            fail reason(move r)\n        },\n    }\n}\n\npriv fn run_reads", "            fail reason(move r)\n        },\n    }\n}\n\npriv fn run_reads"),
+    ("a read that starts over has no time limit any more", "run.blood",
+     "try read_once(ready, limits, stop, allowed, mut again)", "try read_once(ready, if allowed is .Carefully | .OnlyPlainly { Limits { until: .None, ..limits } } else { limits }, stop, allowed, mut again)"),
+    ("a read that starts over can't be stopped any more", "run.blood",
+     "try read_once(ready, limits, stop, allowed, mut again)", "try read_once(ready, limits, if allowed is .Carefully | .OnlyPlainly { .None } else { stop }, allowed, mut again)"),
     ("two rows whose numbers land on the same slot are counted as one", "tally.blood",
      "        if t.found[i].row == row {", "        if t.found[i].row == row || t.found.len() > 40 {"),
     ("the first row is lost when there's no more room to count", "tally.blood",
@@ -161,7 +226,7 @@ MISTAKES = [
     ("a group that comes too late can't refuse the request in having", "select.blood",
      "s.gathers && (s.having is .None || s.safe_having)", "s.gathers"),
     ("having is asked late even if it can refuse", "reads.blood",
-     "{ is_safe(c.plan, wish, c.changed) } else { false }", "{ true } else { false }"),
+     "{ is_safe(c.plan, wish, c.may_miss) } else { false }", "{ true } else { false }"),
     ("a filter that can't be checked by number is passed over, and the ones after it go first", "walks.blood",
      "let .Compare { op, left, right } = p.nodes[l.rest[i].to_u64()].op else { return }", "let .Compare { op, left, right } = p.nodes[l.rest[i].to_u64()].op else { continue }"),
     ("a route that's kept gets another one's number of steps", "walks.blood",
@@ -188,9 +253,27 @@ MISTAKES = [
     ("leaving out groups by their numbers costs nothing", "tally.blood",
      "            pay_for_bytes(mut r, BYTES_PER_PART)?\n            is_out", "            is_out"),
     ("what counting took stays counted as memory", "tally.blood",
-     "    let_go(mut r, t.found.len() * TALLIED_BYTES)\n", ""),
+     "    let_go(mut r, t.found.len() * TALLIED_BYTES + left_out.len() * std.mem.size_of<EndTest>())\n", ""),
     ("how many routes each group has isn't counted as memory", "runner.blood",
      " + r.counts.len() * std.mem.size_of<u64>()", ""),
+    ("a request that counts routes doesn't start over when that ran out of something", "walks.blood",
+     "    if !r.routes.whole { take_extra(mut r) }\n", ""),
+    ("starting over doesn't go through routes one by one", "walks.blood",
+     "r.allowed is .Carefully | .OnlyPlainly || r.reads_steps", "r.reads_steps"),
+    ("routes are counted though they come one by one", "tally.blood",
+     "    if r.routes.whole ||", "    if !r.shortcuts ||"),
+    ("a request that changes something takes routes in batches too", "runner.blood",
+     "batches: r.shortcuts && !r.changes,", "batches: r.shortcuts,"),
+    ("any number of rows is looked up before a walk", "walks.blood",
+     " || l.rest.len() > MOST_END_TESTS", ""),
+    ("nothing can stop the looking up before a walk", "walks.blood",
+     "        check_time(mut r, 1)?\n        // No row", "        // No row"),
+    ("a route that leads to a row again counts twice", "tally.blood",
+     "            t.found[i].count += 1", "            t.found[i].count += 2"),
+    ("the rows that a walk leaves out are free", "walks.blood",
+     " + b.tests.len() * std.mem.size_of<EndTest>() }", " }"),
+    ("the rows that a count leaves out are free", "tally.blood",
+     "        hold_other(mut r, left_out.len() * std.mem.size_of<EndTest>())?\n", ""),
     ("a walk that stops part way leaves ends without starts", "../graph/graph.blood",
      "            into.starts.truncate(into.hops.len())\n            into.ends.truncate(into.hops.len())\n", ""),
     ("a filter on the other end of a route is tried on the groups", "tally.blood",
@@ -201,12 +284,16 @@ MISTAKES = [
      "        if !points_one_way(c.plan, field) || !has_number(c.readable, target) { continue }", "        if !has_number(c.readable, target) { continue }"),
     ("the tables that a login can't read aren't put in order", "ready.blood",
      "    r.unseen.sort()\n", ""),
-    ("planning a shortcut counts toward what checking can take", "choose.blood",
-     "    if c.leads > 0 {\n        take_lead(mut c, units)?\n        return\n    }\n", ""),
-    ("planning a shortcut goes through any number of indexes", "choose.blood",
-     "        take_lead(mut c, units)?\n        return\n", "        return\n"),
-    ("planning a shortcut goes through any number of filters", "lead.blood",
-     "c.lead_effort = c.lead_effort.saturating_add(units)", "c.lead_effort = std.num.min(c.lead_effort + units, MOST_LEAD_EFFORT - 1)"),
+    ("a new row takes nobody's place until there are as many again", "keeper.blood",
+     "k.count - k.placed <= k.most / MOST_MOVED { return }", "k.count - k.placed <= k.most && !k.best.is_empty() { return }"),
+    ("a row that ties goes before the ones that came first", "keeper.blood",
+     "is .Greater { high = middle } else { low = middle + 1 }", "is .Greater { high = middle } else if k.best[middle] < row && middle == low { high = middle } else { low = middle + 1 }"),
+    ("a new row is put in the place of another", "keeper.blood",
+     "                k.best[end + i] = k.best[end]\n", "                if i == 1 { k.best[end + i] = k.best[end] }\n"),
+    ("the best rows keep their old numbers once they're packed", "keeper.blood",
+     "    for i in 0..k.count { k.best[i] = i.to_u32() }\n", ""),
+    ("rows that have lost their place still count", "keeper.blood",
+     "    k.best.truncate(k.most)\n", ""),
     ("finding a row's place can't be cut short", "keeper.blood",
      "    let cost = new_sort_cost(r)\n    new.sort_unstable_by", "    let cost = SortCost { most: std.u64.MAX, cutoff: Cutoff {}, ..new_sort_cost(r) }\n    new.sort_unstable_by"),
     ("a search that leads to few rows loses its quick look", "turns.blood",
@@ -218,6 +305,7 @@ MISTAKES = [
     ("a look inside another one ends the outer one", "turns.blood",
      "    r.look = t.outer\n", ""),
 ]
+
 
 # The tests that have to notice. Most mistakes show in what a request says.
 # A mistake can make a test go on for ever. Stopping at the first one that fails keeps that to one time limit.
@@ -238,6 +326,21 @@ def fresh_copy(folder):
     shutil.copytree(WORKSPACE, folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", ".blood", "__pycache__", ".planning"))
 
 
+def ask_at_random(folder, *until):
+    """How many random requests it asked, whether one differed from the reference, and what went wrong if they couldn't be asked. They're the same
+    ones each time."""
+    code, said = run(folder, 240, "blood", "build", "hemolith.conform.main", "--release", "-o", "./planted")
+    if code != 0:
+        return 0, False, "it doesn't build"
+    code, said = run(folder, 200, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", *until, "--quick", "--stop-after", "1", "--seed", "7")
+    asked = re.search(r"^(\d+) requests in ", said, re.M)
+    if code is None or not asked:
+        return 0, False, "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
+    # Only a difference counts. If the check itself broke, that proves nothing.
+    differs = "\nFirst: " in "\n" + said
+    return int(asked[1]), differs, "" if differs or code == 0 else f"the random requests broke: {said[-300:]}"
+
+
 def try_one(folder, mistake, always_random):
     what, name, now, broken = mistake
     path = folder / PACKAGE / name
@@ -250,7 +353,7 @@ def try_one(folder, mistake, always_random):
     path.write_text(changed)
     try:
         by = []
-        code, said = run(folder, 400, *TESTS)
+        code, said = run(folder, 900, *TESTS)
         if code is None:
             return False, "the tests took too long"
         if "executed=" not in said or "executed=0" in said:
@@ -259,16 +362,16 @@ def try_one(folder, mistake, always_random):
             failed = [line.split(" (depth")[0].split("shortcuts: ")[-1] for line, after in zip(said.splitlines(), said.splitlines()[1:]) if after.startswith("  fail")]
             by.append("the test “" + "” and “".join(failed) + "”" if failed else "a test")
         if not by or always_random:
-            code, said = run(folder, 240, "blood", "build", "hemolith.conform.main", "--release", "-o", "./planted")
-            if code != 0:
-                return False, "it doesn't build"
-            code, said = run(folder, 100, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", "--seconds", "50",
-                             "--quick", "--stop-after", "1", "--seed", "7")
-            # Only a difference counts. If the check itself broke or never ended, that proves nothing.
-            if code == 1 and "\nFirst: " in "\n" + said:
+            asked, differs, why = ask_at_random(folder, "--seconds", "50")
+            if why:
+                return False, why
+            if differs:
+                # If the same requests differ without the mistake, they didn't notice it.
+                path.write_text(text)
+                _, differs, why = ask_at_random(folder, "--count", str(asked))
+                if differs or why:
+                    return False, why or "the random requests differ without the mistake too"
                 by.append("the random requests")
-            elif code != 0:
-                return False, "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
         return bool(by), " and ".join(by) or "nothing noticed"
     finally:
         path.write_text(text)
@@ -291,7 +394,7 @@ def main():
         free.put(folder)
 
     # If the tests fail anyway, a mistake that they notice proves nothing.
-    code, said = run(top / "copy0", 400, *TESTS)
+    code, said = run(top / "copy0", 900, *TESTS)
     if code != 0:
         print("The tests fail, or took too long, before anything is broken:\n" + said[-3000:])
         return 1

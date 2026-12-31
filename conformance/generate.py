@@ -1255,7 +1255,7 @@ def smaller_cases(case):
             yield replace(case, rows=case.rows | {name: rows[:i] + rows[i + 1:]})
     for i, table in enumerate(case.tables):
         for new in smaller(table):
-            if not isinstance(new, type(table)) or not new.fields:
+            if not isinstance(new, type(table)) or not getattr(new, "fields", True):
                 continue
             rows = case.rows
             if isinstance(new, t.Create):
@@ -1297,7 +1297,7 @@ def problem(case, checks):
     return None, None
 
 
-def shrink(case, checks, first=None, seconds=20):
+def shrink(case, checks, first=None, seconds=20, cuts=smaller_cases):
     """Keeps cutting while the checks still find the same kind of problem. Gives the smallest case it finds, and what's wrong
     with it. `first` is the kind that was found before. If that doesn't happen again, the case stays whole, with None."""
     stop, (kind, why) = time.monotonic() + seconds, problem(case, checks)
@@ -1306,7 +1306,7 @@ def shrink(case, checks, first=None, seconds=20):
     improved = True
     while improved and time.monotonic() < stop:
         improved = False
-        for new in smaller_cases(case):
+        for new in cuts(case):
             if time.monotonic() > stop:
                 break
             if size(new) < size(case) and (found := problem(new, checks))[1] and found[0] == kind:
@@ -1461,7 +1461,7 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
                         "Without it, only the checks on the reference itself run.")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")

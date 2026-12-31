@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
@@ -28,25 +29,38 @@ func init() {
 	register(Spec{
 		Name: "hemolith", Label: "Hemolith", IsDatabase: true,
 		Image:   "debian@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979",
-		Program: "hemolith.program.main", PasswordFile: "password",
+		Program: "hemolith.program.main", PasswordFile: "password", StartClearsLog: true,
 		// `setup` makes up the admin's password and prints it once.
 		Prepare: []Step{{Entrypoint: "sh", Args: []string{"-c",
 			"/program setup /data/server bench > /data/password && /program create-database /data/server bench"}}},
 		Entrypoint: "/program",
 		// 2 GB of the 3 GB for pages, as Hemolith keeps its own instead of leaving it to Linux. The other limits only make room for adding
 		// everything up after a run, which goes through every row in one request.
-		Args:      []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "work=1000000000", "memory_mb=512", "rows=100000000"},
-		LoadFiles: []string{"schema.txt"},
+		//
+		// Why 256 MB of log is in the notes below. A bigger log doesn't help, because after about 600 MB the 2 GB of memory is full of changed
+		// pages. It does make a start after a crash slower: that goes through all of the log, at about 15 seconds of processor time for each 100 MB.
+		Args: []string{"serve", "/data/server", "port=" + hemolithPort, "cache_mb=2048", "log_mb=256", "work=1000000000", "memory_mb=512", "rows=100000000"},
+		// Files here, and not folders as in the others. The server keeps its users in a database of its own.
+		LogDirs:   []string{"server/databases/*/log?", "server/users/log?"},
 		Cannot:    map[string]string{"filtered_route": "a search can't leave out links yet"},
 		Isolation: "serialisable (the only one it has)",
-		Notes:     []string{"Each request goes over HTTP, as JSON, with a password.", "It has no way to turn saving off, so the safety check can't be shown one that does."},
+		Notes: []string{"Each request goes over HTTP, as JSON, with a password.",
+			"It clears its log at 256 MB (`log_mb`). **That isn't its default, which is 64.** Postgres has 8 GB here (`max_wal_size`). We loaded further from a " +
+				"copy with 18.5 million rows, two servers side by side for five minutes: 64 MB saved 0.73 million rows and 1,024 MB saved 2.30 million. " +
+				"In a second pair, 256 MB saved 3.39 million and 4,096 MB saved 3.34 million. The disk was much busier during the first pair, so the " +
+				"two pairs can't be compared with each other.",
+			"It has no way to turn saving off, so the safety check can't be shown one that does.",
+			"`friend_feed` is one request that gives the 10 posts. Until 31 December 2026 it asked for the 10 newest of each friend, and the client picked from " +
+				"those. So older figures for it can't be compared with newer ones."},
 	}, openHemolith)
 }
 
 type hemolithDB struct {
-	cfg     Config
-	queries map[string]string
-	login   string
+	cfg       Config
+	queries   map[string]string
+	login     string
+	loadBatch int
+	loadStops []Stop
 }
 
 func openHemolith(_ context.Context, c Config) (DB, error) {
@@ -58,13 +72,19 @@ func openHemolith(_ context.Context, c Config) (DB, error) {
 		q[fmt.Sprintf("place_order_%d", items)] = placeOrderText(items)
 	}
 	switch c.Options["feed"] {
-	case "", "client": // the driver does the last step
-	case "plain":
-		q["friend_feed"] = q["friend_feed_plain"]
+	case "", "plain":
+	case "client": // the driver does the last step
+		q["friend_feed"] = q["friend_feed_each"]
 	default:
-		return nil, fmt.Errorf("feed is client or plain, not %q", c.Options["feed"])
+		return nil, fmt.Errorf("feed is plain or client, not %q", c.Options["feed"])
 	}
-	return &hemolithDB{cfg: c, queries: q, login: "Basic " + base64.StdEncoding.EncodeToString([]byte("bench:"+os.Getenv("BENCH_PASSWORD")))}, nil
+	batch := usualLoadBatch
+	if text, given := c.Options["batch"]; given {
+		if batch, err = strconv.Atoi(text); err != nil || batch < 1 {
+			return nil, fmt.Errorf("batch is how many rows go in each request, not %q", text)
+		}
+	}
+	return &hemolithDB{cfg: c, queries: q, loadBatch: batch, login: "Basic " + base64.StdEncoding.EncodeToString([]byte("bench:"+os.Getenv("BENCH_PASSWORD")))}, nil
 }
 
 // placeOrderText is one request, so all of it happens or none of it does. `update one` refuses if the product is short.
@@ -164,23 +184,92 @@ func (d *hemolithDB) client() *hemolithClient {
 
 type values = map[string]any
 
-// ask sends one request. If it's a write and the answer never comes, the error is errUnknown.
-func (c *hemolithClient) ask(ctx context.Context, r hemolithRequest) (hemolithAnswer, error) {
-	var a hemolithAnswer
+func (c *hemolithClient) send(ctx context.Context, r hemolithRequest) (*http.Response, error) {
 	r.Database = hemolithDatabase
 	body, err := json.Marshal(r)
 	if err != nil {
-		return a, err
+		return nil, err
 	}
 	req, err := http.NewRequestWithContext(ctx, "POST", "http://127.0.0.1:"+hemolithPort+"/query", bytes.NewReader(body))
 	if err != nil {
-		return a, err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", c.db.login)
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return a, fmt.Errorf("%w: %w", errUnknown, err)
+		return nil, fmt.Errorf("%w: %w", errUnknown, err)
+	}
+	return resp, nil
+}
+
+// eachRowOf hands over one row at a time, because an answer with 15 million of them doesn't fit in memory at once. It only counts as an answer
+// if the end says that it's whole.
+func (c *hemolithClient) eachRowOf(ctx context.Context, r hemolithRequest, row func(hemolithRow) error) error {
+	resp, err := c.send(ctx, r)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	return readRows(resp.Body, resp.StatusCode, row)
+}
+
+func readRows(from io.Reader, status int, row func(hemolithRow) error) error {
+	d := json.NewDecoder(bufio.NewReaderSize(from, 1<<20))
+	if t, err := d.Token(); err != nil || t != json.Delim('{') {
+		return fmt.Errorf("status %d, and an answer that isn't an object: %v %v", status, t, err)
+	}
+	var end hemolithAnswer // everything but the rows
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return err
+		}
+		switch key {
+		case "rows":
+			if t, err := d.Token(); err != nil || t != json.Delim('[') {
+				return fmt.Errorf("rows aren't a list: %v %v", t, err)
+			}
+			for d.More() {
+				var one hemolithRow
+				if err := d.Decode(&one); err != nil {
+					return err
+				}
+				if err := row(one); err != nil {
+					return err
+				}
+			}
+			_, err = d.Token() // the end of the list
+		case "complete":
+			err = d.Decode(&end.Complete)
+		case "error":
+			err = d.Decode(&end.Error)
+		default:
+			var other json.RawMessage
+			err = d.Decode(&other)
+		}
+		if err != nil {
+			return err
+		}
+	}
+	if _, err := d.Token(); err != nil {
+		return err
+	}
+	switch {
+	case end.Error != nil:
+		return end.Error
+	case status != http.StatusOK || !end.Complete:
+		return fmt.Errorf("status %d, and the answer wasn't whole", status)
+	}
+	return nil
+}
+
+// ask sends one request. If it's a write and the answer never comes, the error is errUnknown.
+func (c *hemolithClient) ask(ctx context.Context, r hemolithRequest) (hemolithAnswer, error) {
+	var a hemolithAnswer
+	resp, err := c.send(ctx, r)
+	if err != nil {
+		return a, err
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(resp.Body)
@@ -231,11 +320,21 @@ func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return map[string]string{"saves writes": "always, before it answers"}, nil
+	// A workload's name here says in which way it was asked. bench.py only compares figures for it if that's the same.
+	feed := "one request that gives the 10 posts"
+	if d.cfg.Options["feed"] == "client" {
+		feed = "the client picks from the 10 newest of each friend"
+	}
+	return map[string]string{"saves writes": "always, before it answers", "friend_feed": feed}, nil
 }
 
-// Rows go in with ordinary requests, because Hemolith has no faster way yet. This many are in each.
-const loadBatch = 250
+// Rows go in with ordinary requests, because Hemolith has no faster way yet. This many are in each, unless `--opt batch=` says otherwise.
+// It loads 1.6 times as fast as with 250. A request can have 10,000 parameters at most, so 4,000 rows don't fit.
+const usualLoadBatch = 1000
+
+// Loading and adding everything up may take the longest that the server allows for one request, in milliseconds. Its usual 30 seconds
+// wasn't enough: while its log was being cleared on a busy disk, no write finished for 41 seconds. What gets timed keeps the usual limit.
+const longestRequest = 600_000
 
 type hemolithTable struct {
 	file, insert string
@@ -267,26 +366,48 @@ func (d *hemolithDB) Load(ctx context.Context, csvDir string) error {
 	if _, err := c.ask(ctx, hemolithRequest{Query: string(schema)}); err != nil {
 		return err
 	}
+	const most = 3 // tables in a group
+	beats := make([]beat, most*loadersEach)
+	stops := watchForStops(d.cfg.Disk, beats, func(s Stop) { fmt.Fprintf(os.Stderr, "  STOP: %s\n", s) })
+	defer func() { d.loadStops = stops() }()
 	for _, group := range hemolithTables {
-		var wg sync.WaitGroup
-		errs := make(chan error, len(group))
-		for _, t := range group {
-			wg.Go(func() { errs <- d.loadTable(ctx, csvDir, t) })
+		jobs := make([]func(context.Context) error, len(group))
+		for i, t := range group {
+			jobs[i] = func(ctx context.Context) error {
+				return d.loadTable(ctx, csvDir, t, beats[i*loadersEach:][:loadersEach])
+			}
 		}
-		wg.Wait()
-		close(errs)
-		var all []error
-		for e := range errs {
-			all = append(all, e)
-		}
-		if err := errors.Join(all...); err != nil {
+		if err := untilOneFails(ctx, jobs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTable) error {
+// loadersEach is how many connections load one table.
+const loadersEach = 4
+
+// LoadStops says when no table got a row in for a second or more.
+func (d *hemolithDB) LoadStops() []Stop { return append([]Stop{}, d.loadStops...) }
+
+// untilOneFails does all of these side by side, stops the rest as soon as one fails, and returns why that one did. On the large data
+// the others can have an hour to go, and what they load by then is no use to anyone.
+func untilOneFails(ctx context.Context, jobs []func(context.Context) error) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Go(func() {
+			if err := job(ctx); err != nil {
+				stop(err) // only the first one counts
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTable, beats []beat) error {
 	began := time.Now()
 	parts := strings.Split(t.insert, "$")
 	width := len(parts) - 1
@@ -305,6 +426,7 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 		}
 		return s.String()
 	}
+	loadBatch := d.loadBatch
 	whole := text(loadBatch)
 	names := make([]string, loadBatch*width)
 	for i := range names {
@@ -312,11 +434,13 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 	}
 
 	batches := make(chan values, 8)
-	errs := make(chan error, 5)
+	errs := make(chan error, len(beats)+1)
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var wg sync.WaitGroup
-	for range 4 {
+	var heard answers
+	defer heard.watch("loading " + t.file)()
+	for i := range beats {
 		wg.Go(func() {
 			c := d.client()
 			defer c.Close()
@@ -325,17 +449,26 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 				if len(v) < len(names) {
 					q = text(len(v) / width)
 				}
-				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v}); err != nil {
+				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v, TimeLimit: longestRequest}); err != nil {
 					errs <- fmt.Errorf("%s: %w", t.file, err)
 					stop()
 					return
 				}
+				heard.came()
+				beats[i].now(time.Now())
 			}
 		})
 	}
 	isText := textColumns[t.file]
 	v, rows := values{}, 0
+	// The large data takes hours, so say each minute how it's going. A load that gets slower and slower shows here.
+	lastSaid, lastRows := began, 0
 	send := func() error {
+		if since := time.Since(lastSaid); since >= time.Minute {
+			fmt.Fprintf(os.Stderr, "  %s %s: %d rows so far, %.0f a second in the last %.0f s\n",
+				time.Now().UTC().Format("15:04:05"), t.file, rows, float64(rows-lastRows)/since.Seconds(), since.Seconds())
+			lastSaid, lastRows = time.Now(), rows
+		}
 		select {
 		case batches <- v:
 			v = values{}
@@ -401,13 +534,7 @@ func (d *hemolithDB) count(ctx context.Context, changes bool) (map[string]int64,
 		if failed != nil {
 			return
 		}
-		a, err := c.ask(ctx, hemolithRequest{Query: query, TimeLimit: 600_000})
-		for _, r := range a.Rows {
-			if err == nil {
-				err = row(r)
-			}
-		}
-		if err != nil {
+		if err := c.eachRowOf(ctx, hemolithRequest{Query: query, TimeLimit: longestRequest}, row); err != nil {
 			failed = fmt.Errorf("%s: %w", query, err)
 		}
 	}
@@ -584,6 +711,15 @@ func (c *hemolithClient) DeleteOrder(ctx context.Context, id int64) (bool, error
 	return a.Changed > 0, err
 }
 
+// loseLines is a mistake that plant.go makes on purpose.
+func (c *hemolithClient) loseLines(ctx context.Context, order int64) error {
+	a, err := c.ask(ctx, hemolithRequest{Query: "delete from Line where order.id = $id", Parameters: values{"id": hemolithID(order)}})
+	if err == nil && a.Changed == 0 {
+		return errors.New("there were no lines to lose")
+	}
+	return err
+}
+
 func (c *hemolithClient) FriendsOfFriends(ctx context.Context, person int64) ([]Suggestion, error) {
 	a, err := c.named(ctx, "friends_of_friends", values{"id": hemolithID(person)})
 	var out []Suggestion
@@ -629,7 +765,7 @@ func (c *hemolithClient) FilteredRoute(context.Context, int64, int64, int64) ([]
 func (c *hemolithClient) FriendFeed(ctx context.Context, person int64) ([]FeedItem, error) {
 	a, err := c.named(ctx, "friend_feed", values{"id": hemolithID(person)})
 	var out []FeedItem
-	if c.db.cfg.Options["feed"] == "plain" {
+	if c.db.cfg.Options["feed"] != "client" {
 		for _, r := range a.Rows {
 			var f FeedItem
 			if err == nil {
@@ -654,8 +790,11 @@ func (c *hemolithClient) FriendFeed(ctx context.Context, person int64) ([]FeedIt
 			out = append(out, f)
 		}
 	}
-	slices.SortFunc(out, func(a, b FeedItem) int {
-		return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(b.Post, a.Post))
-	})
+	slices.SortFunc(out, hemolithNewer)
 	return out[:min(len(out), 10)], err
+}
+
+// hemolithNewer puts the newest post first, and the highest ID first if times tie.
+var hemolithNewer = func(a, b FeedItem) int {
+	return cmp.Or(cmp.Compare(b.CreatedAt, a.CreatedAt), cmp.Compare(b.Post, a.Post))
 }
