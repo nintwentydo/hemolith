@@ -65,6 +65,7 @@ priv layer Nobody: Database {
     fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { .None }
     fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
     fn upkeep() fails { UpkeepError } { }
+    fn is_whole() -> bool { true }
 }
 
 test "a request waits before it reads if the connection has had an answer, and only then" {
