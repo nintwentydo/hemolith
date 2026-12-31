@@ -868,7 +868,7 @@ priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
     let has_turn = false
     provide { Tables.Stored(m) } {
         scope {
-            let stuck = fork { go_first(db, false) }
+            let stuck = fork { go_first(db, false, 0) }
             Disk.wait_for_hold()
             has_turn = (try begin_now()).is_ok()
             cut_at_look(w, 0, false)
