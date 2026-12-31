@@ -68,8 +68,9 @@ def fill(client, name, made=lambda: None):
     client.ask(";".join(f"insert into T set n = {n}" for n in numbers_in(name)), database=name)
 
 
-def whole(client, name):
-    return client.ask("select n from T order by n", database=name)["rows"] == [[n] for n in numbers_in(name)]
+def whole(client, name, like=None):
+    """Whether it has its own rows, or the ones of the database that it was made from."""
+    return client.ask("select n from T order by n", database=name)["rows"] == [[n] for n in numbers_in(like or name)]
 
 
 def template(program, folder, names):
@@ -150,10 +151,10 @@ def setting_up(program, case, first, finished):
 
 
 def works(client, name, state):
-    """Whether a database is as it should be: `full` has every row, `new` never had a table, `filling` can have one or not, and `made` has
+    """Whether a database is as it should be: `full` has every row, `like old` has every row of `old`, `new` never had a table, `filling` can have one or not, and `made` has
     its table. The rows are all there or none of them are."""
-    if state == "full":
-        need(whole(client, name), f"{name} lost rows")
+    if state in ("full", "like old"):
+        need(whole(client, name, "old" if state == "like old" else None), f"{name} lost rows, or has other ones")
         return
     try:
         (n,), = client.ask("select count(*) as n from T", database=name)["rows"]
@@ -256,8 +257,8 @@ def one(program, library, base, kind, given, stop, seed):
             if kind == "making" and finished:
                 sure["new"] = "new"
             if kind == "loading" and finished:
-                sure["new"] = "full"
-            maybe = {} if finished else {"making": {"new": "new"}, "loading": {"new": "full"}, "removing": {"gone": "full"}}.get(kind, {})
+                sure["new"] = "like old"
+            maybe = {} if finished else {"making": {"new": "new"}, "loading": {"new": "like old"}, "removing": {"gone": "full"}}.get(kind, {})
         if data.exists():
             data.rename(case / "killed")
         left = []
