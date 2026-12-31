@@ -3,7 +3,7 @@
 // `hemolith.run` does it, with the same code as when a request saves a row.
 namespace hemolith.export
 
-fn rules_of(known: view hemolith.run.Structure, t: hemolith.schema.Table) -> hemolith.run.TableRules from { known } fails { Error } {
+fn rules_of(known: view hemolith.run.Structure, t: hemolith.schema.Table) -> hemolith.run.TableRules from { known } needs { std.sys.Clock } fails { Error } {
     hemolith.run.table_rules(known, t.number) catch { e => fail refused(STRUCTURE, 0, "A rule of ${t.name} can't be used. ${e.message}") }
 }
 

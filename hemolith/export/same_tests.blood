@@ -12,7 +12,7 @@ create table M (up references A inverse downs optional on delete set null, any r
 priv fn structure_of(text: str) -> hemolith.schema.Schema fails { Error } {
     let bytes = std.bytes.of_str(text)
     let request = hemolith.query.parse_structure(bytes) catch { e => fail refused(STRUCTURE, e.line, e.message) }
-    make_schema(request, bytes)?
+    provide { std.sys.Clock.Fixed } { make_schema(request, bytes)? }
 }
 
 test "same: every part of a structure counts" {
@@ -38,6 +38,11 @@ test "same: every part of a structure counts" {
         }
     }
     assert is_fine
+}
+
+test "same: texts with spaces in them don't run together" {
+    let one = structure_of("create table T (a enum ('x y', 'z'))")?
+    assert what_differs(one, structure_of("create table T (a enum ('x', 'y z'))")?) == .Some("'a' in T")
 }
 
 test "same: the order of rules doesn't count, and the place that differs is named" {

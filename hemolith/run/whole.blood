@@ -5,7 +5,7 @@ namespace hemolith.run
 
 /// [[check]], for the commands that make a whole structure. There's no login to refuse, and no limit on how much there is to check. A
 /// request has one, and a structure that was made by many requests can be past it. So this is only for a command on the machine.
-pub fn check_whole(request: hemolith.query.Request, text: [u8], known: view Structure) -> Ready from { known } fails { Error } {
+pub fn check_whole(request: hemolith.query.Request, text: [u8], known: view Structure) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let params = Params.new()
     let c = new_checker(false)
     c.effort_left = std.u64.MAX
@@ -17,7 +17,7 @@ pub fn check_whole(request: hemolith.query.Request, text: [u8], known: view Stru
 pub struct TableRules { priv ready: Ready, priv has_any: bool }
 
 /// Works out how to check the rows of a table. `known` has to have a table with this number.
-pub fn table_rules(known: view Structure, table: u32) -> TableRules from { known } fails { Error } {
+pub fn table_rules(known: view Structure, table: u32) -> TableRules from { known } needs { std.sys.Clock } fails { Error } {
     let .Some(t) = known.schema.table(table) else { fail refusal(.UnknownTable, .None, "There's no table with the number $table.") }
     let request = hemolith.query.parse_structure([]) catch { e => fail refusal(.Unsupported, .None, e.message) }
     let params = Params.new()

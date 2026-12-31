@@ -154,7 +154,7 @@ fn write_files(m: hemolith.tables.Moment, mut at: Place, floor: std.Uuid) -> Man
     made
 }
 
-priv fn write_structure(schema: hemolith.schema.Schema, mut at: Place) -> Sums needs { std.sys.Fs } fails { Error } {
+priv fn write_structure(schema: hemolith.schema.Schema, mut at: Place) -> Sums needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     let text = structure_text(schema)?
     let o = open_out(mut at, STRUCTURE)?
     o.waiting.push_str(text)
@@ -170,7 +170,7 @@ priv fn write_rows(m: hemolith.tables.Moment, schema: hemolith.schema.Schema, t:
     o.finish()?
 }
 
-priv fn add_rows(mut o: Out, schema: hemolith.schema.Schema, t: hemolith.schema.Table) needs { hemolith.run.Rows, std.sys.Fs } fails { Error } {
+priv fn add_rows(mut o: Out, schema: hemolith.schema.Schema, t: hemolith.schema.Table) needs { std.sys.Clock, hemolith.run.Rows, std.sys.Fs } fails { Error } {
     let columns = Columns.of(t)
     let batch = hemolith.run.RowBatch.new()
     let after: Option<u64> = .None

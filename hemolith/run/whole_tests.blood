@@ -52,7 +52,7 @@ test "whole: it says which of the rows is the first to break a rule, and one tha
     }
 }
 
-priv fn is_refused(request: hemolith.query.Request, text: [u8], known: Structure) -> bool {
+priv fn is_refused(request: hemolith.query.Request, text: [u8], known: Structure) -> bool needs { std.sys.Clock } {
     let _ = check(request, text, known, Params.new(), 0, anything) catch { _ => return true }
     false
 }

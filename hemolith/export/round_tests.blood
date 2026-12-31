@@ -292,3 +292,14 @@ test "round trip: rows from before a field was added, renamed or dropped" {
         assert full_check("/out", "/work", small(), MEMORY)?.rows == 2
     }
 }
+
+test "round trip: writes from before the export are too old for the copy, unless the database had a later limit already" {
+    let now: i64 = 1_800_000_000_123_456
+    let last = std.Uuid.v7_from(1_800_000_000_123, 0xfff, std.uuid.LOW_BITS)
+    assert later_floor(.None, now) == last
+    // The usual one: an export of a database that came from an export itself.
+    assert later_floor(.Some(std.Uuid.v7_from(1_700_000_000_000, 5, 6)), now) == last
+    assert later_floor(.Some(std.Uuid.v7_from(1_800_000_000_123, 0xffe, std.uuid.LOW_BITS)), now) == last
+    let later = std.Uuid.v7_from(1_800_000_000_124, 0, 0)
+    assert later_floor(.Some(later), now) == later
+}

@@ -50,7 +50,7 @@ fn database_files(folder: str) -> Vec<Made> needs { std.sys.Fs } {
 }
 
 /// The structure, once it's certain that `export.json` says the same about it.
-fn schema_in(folder: str, m: Manifest) -> hemolith.schema.Schema needs { std.sys.Fs } fails { Error } {
+fn schema_in(folder: str, m: Manifest) -> hemolith.schema.Schema needs { std.sys.Clock, std.sys.Fs } fails { Error } {
     if m.structure.bytes > hemolith.query.MAX_STRUCTURE_BYTES { fail refused(STRUCTURE, 0, "It's too long.") }
     let bytes = read_small(folder, STRUCTURE, m.structure.sums())?
     let text = bytes.into_str() catch { _ => fail refused(STRUCTURE, 0, "It isn't UTF-8 text.") }

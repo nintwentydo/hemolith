@@ -4,7 +4,7 @@ namespace hemolith.export
 priv fn schema_of(text: str) -> hemolith.schema.Schema fails { Error } {
     let bytes = std.bytes.of_str(text)
     let request = hemolith.query.parse_structure(bytes) catch { e => fail refused(STRUCTURE, e.line, e.message) }
-    make_schema(request, bytes)?
+    provide { std.sys.Clock.Fixed } { make_schema(request, bytes)? }
 }
 
 /// A value, and how it has to be written.

@@ -278,7 +278,7 @@ def read_files(folder):
 
 
 def read_server(client, targets, database="shop"):
-    """Everything over HTTP. `targets` are the rows that `any` can point at, because a query can't read which one it is yet."""
+    """Everything over HTTP. `targets` are the rows that `any` points at. Each has to be found by way of its index too."""
     tables = {}
     for table, fields in FIELDS.items():
         if table == "Knows":
@@ -287,13 +287,12 @@ def read_server(client, targets, database="shop"):
             check(len(answer["rows"]) == 2 * len({row[0] for row in answer["rows"]}), "Knows: a link doesn't go both ways")
             tables[table] = {row[0]: {"ends": {row[1], row[2]}, "since": exact("date?", row[3], False)} for row in answer["rows"]}
             continue
-        asked = [f"{name}.id as {name}" if kind == "ref" or kind == "ref?" else f"{name} is null as {name}" if kind == "any?" else name for name, kind in fields.items()]
+        asked = [f"{name}.id as {name}" if kind == "ref" or kind == "ref?" else name for name, kind in fields.items()]
         answer = client.ask(f"select id, {', '.join(asked)} from {table}", database=database, time_limit_ms=120_000)
-        tables[table] = {row[0]: {name: (None if v else "not found") if kind == "any?" else exact(kind, v, False) for (name, kind), v in zip(fields.items(), row[1:])} for row in answer["rows"]}
+        tables[table] = {row[0]: {name: exact(kind, v, False) for (name, kind), v in zip(fields.items(), row[1:])} for row in answer["rows"]}
     for table, target in targets:
-        for (mine,) in client.ask(f"select id from Kinds where any = one({table} where id = $i)", {"i": {"id": target}}, database=database)["rows"]:
-            check(tables["Kinds"][mine]["any"] == "not found", f"{mine} points at two rows")
-            tables["Kinds"][mine]["any"] = (table, target)
+        found = client.ask(f"select id from Kinds where any = one({table} where id = $i)", {"i": {"id": target}}, database=database)["rows"]
+        check(sorted(mine for (mine,) in found) == sorted(mine for mine, row in tables["Kinds"].items() if row["any"] == (table, target)), f"looking for what points at {target} in {table} gives other rows")
     return tables
 
 

@@ -104,6 +104,21 @@ priv fn break_a_rule(folder: str) needs { std.sys.Fs } fails { std.sys.IoError, 
 
 priv fn sum_of(text: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(text))) }
 
+// Blood's own disk for tests keeps the name of a file that was flushed, even if its folder wasn't. Real disks don't promise that.
+test "the names of a loaded database's files are flushed, and the name of its folder" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        let _ = e.export_database("first", "/export")?
+        std.sys.Fs.write("/flushed", [])?
+        let _ = provide { Noting() } { e.load_database("second", "/export")? }
+        let flushed = std.sys.Fs.read_text("/flushed")?.split("\n")
+        let number = folders_in("/server")?[1].clone()
+        for each in ["/server/databases/$number", "/server/databases"] { if !flushed.contains(each) { let _ = dbg((each.clone(), flushed.clone())); assert false } }
+    }
+}
+
 test "a load that fails leaves no database and no files, and the rest of the server as it was" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio } {
         let temp = std.r#test.TempDir.new()?

@@ -34,7 +34,7 @@ test "check: a changed byte in a server's files is noticed, or it makes no diffe
         assert before.len() == 2
         let files = files_under("/server")?
         // How many kept the server from starting, how many the check found, and how many made no difference.
-        let (refused, found_some, same): (u64, u64, u64) = (0, 0, 0)
+        let (refused, found_some, same, in_pages): (u64, u64, u64, u64) = (0, 0, 0, 0)
         let n: u64 = 0
         for (path, bytes) in files {
             // One byte in each block that's in use, but not in more than 40 of them.
@@ -52,6 +52,7 @@ test "check: a changed byte in a server's files is noticed, or it makes no diffe
                         defer e.close()
                         let found = e.check_databases(.None)?
                         assert found.len() == 2
+                        for p in found[1].problems { if p.starts_with("The data file: ") { in_pages += 1; break } }
                         if !found[0].problems.is_empty() || !found[1].problems.is_empty() { found_some += 1 } else {
                             same += 1
                             if rows_of(e, "/after")? != before { let _ = dbg((path.clone(), at)); assert false }
@@ -61,7 +62,10 @@ test "check: a changed byte in a server's files is noticed, or it makes no diffe
             }
         }
         let _ = dbg((n, refused, found_some, same))
+        let _ = dbg(in_pages)
         assert refused > 0 && found_some > 5
+        // The pages of a database are looked at by themselves too, and not only by way of the rows.
+        assert in_pages > 0
     }
 }
 
@@ -128,5 +132,29 @@ test "check: it goes through the tables and their indexes too, and not only the 
         assert found[2].problems[0].contains("In T, row 1")
         assert e.check_databases(.Some("other"))?.len() == 1 && e.check_databases(.Some("shop"))?[0].problems.len() > 0
         assert (try e.check_databases(.Some("shops"))) is .Err(.UnknownDatabase { .. })
+    }
+}
+
+/// A disk that opens every file and can't read any.
+priv layer Unreadable(): std.sys.Fs needs { std.sys.Fs } {
+    fn read_at(_fd: std.os.Fd, _at: u64, _len: u64, mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { fail std.sys.io(.Other { code: 5 }, "read") }
+    ..
+}
+
+test "check: files that can't be read any more are never called sound" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("shop")?
+        let made = a_shop()
+        for each in made.split(";") { if !each.trim().is_empty() { tell_it(e, "shop", each)? } }
+        // It's open already, and all that's safe in the log has moved to the data file.
+        for c in e.check_databases(.None)? { assert c.problems.is_empty() }
+        let found = provide { Unreadable() } { e.check_databases(.None)? }
+        let _ = dbg([c.problems.clone() for c in found])
+        assert found.len() == 2 && !found[0].problems.is_empty() && !found[1].problems.is_empty()
+        assert found[1].problems[found[1].problems.len() - 1].starts_with("It can't be read: ")
+        // The disk works again, and nothing was wrong with the files.
+        for c in e.check_databases(.None)? { assert c.problems.is_empty() }
     }
 }
