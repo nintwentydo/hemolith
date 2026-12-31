@@ -516,7 +516,7 @@ test "numbers run out instead of starting again" {
     assert code_of(choice_more) == "numbers_ran_out"
 }
 
-test "a reference means the table that has the name at that point, or else at the end" {
+test "a reference means the table that has the name at that point, or else one that comes later" {
     let bin = table("Bin", [field("home", .Reference(["Warehouse"]))])
     let depot = table("Depot", [field("x", .Int)])
     // The table keeps its number when it's renamed, and the reference goes with it.
@@ -526,6 +526,51 @@ test "a reference means the table that has the name at that point, or else at th
     let both = table("Bin", [field("home", .Reference(["Depot", "Warehouse"]))])
     let later = apply(shop()?, [both, .RenameTable { table: "Warehouse", to: "Old" }, table("Warehouse", [field("y", .Int)]), depot], 0)?.schema
     assert print(later)?.contains("home references Depot | Old")
+}
+
+test "a reference that waits means the first table that's made with the name" {
+    let bin = table("Bin", [field("home", .Reference(["Yard"]))])
+    let (first, second) = (table("Yard", [field("x", .Int)]), table("Yard", [field("y", .Int)]))
+    let named: Change = .RenameTable { table: "Yard", to: "Old" }
+    // This is what it'd mean one change at a time. The table that has the name at the end is another one.
+    let after = apply(shop()?, [bin.clone(), first.clone(), named.clone(), second.clone()], 0)?.schema
+    assert print(after)?.contains("home references Old")
+    // Dropping what pointed at it doesn't hide a name that never came.
+    let never: Vec<Vec<Change>> = [[bin.clone()], [bin.clone(), .DropField { table: "Bin", field: "home" }], [bin.clone(), .DropTable("Bin")]]
+    for i in 0..never.len() { assert code_of(try apply(shop()?, never[i], 0)) == "unknown_table" }
+    // Another table can't take the name first, whether it's still waited for in this list or was expected in an earlier one.
+    let taken: Change = .RenameTable { table: "Warehouse", to: "Yard" }
+    assert code_of(try apply(shop()?, [bin.clone(), taken.clone(), named, second.clone()], 0)) == "table_taken"
+    let waits = apply(shop()?, [bin.clone(), .ExpectTable("Yard")], 0)?.schema
+    assert code_of(try apply(waits, [taken.clone()], 0)) == "table_taken"
+    // Neither can an enum type. One that had the name already is in the way until it's gone, and nothing waits for that.
+    let kind: Change = .CreateType { name: "Yard", choices: ["a"] }
+    let (gone, moved): (Change, Change) = (.DropType("Yard"), .RenameType { name: "Status", to: "Yard" })
+    assert code_of(try apply(shop()?, [bin.clone(), kind.clone(), gone.clone(), second.clone()], 0)) == "table_taken"
+    assert code_of(try apply(waits, [kind.clone()], 0)) == "table_taken"
+    // This is all of the list, because making the table would be refused as well if the type got its name.
+    assert code_of(try apply(shop()?, [bin.clone(), moved], 0)) == "table_taken"
+    assert code_of(try apply(shop()?, [kind.clone(), bin.clone(), gone.clone(), second.clone()], 0)) == "unknown_table"
+    assert apply(shop()?, [kind, gone, bin.clone(), second.clone()], 0)?.schema.table_named("Yard").is_some()
+    // Once it's made and has another name, the old one is free.
+    assert apply(shop()?, [bin.clone(), first.clone(), .RenameTable { table: "Yard", to: "Old" }, taken], 0)?.schema.table_named("Yard").is_some()
+    assert code_of(try apply(shop()?, [bin.clone(), first, .DropTable("Yard"), second], 0)) == "table_in_use"
+    // Nothing prints a table that's still to be made, because no command could make it like that.
+    assert (try print(apply(shop()?, [bin, .ExpectTable("Yard")], 0)?.schema)).is_err()
+}
+
+test "dropping many choices that many tables use compares each step with only a few" {
+    // Comparing all 600,000 steps with each other would take hours.
+    let choices: Vec<str> = ["c$i" for i in 0..601u64]
+    let changes: Vec<Change> = [.CreateType { name: "Kind", choices }]
+    for i in 0..1_000u64 { changes.push(table("T$i", [field("k", .Enum("Kind"))])) }
+    let old = apply(Schema.new(), changes, 0)?.schema
+    let applied = apply(old, [.DropChoice { of: .Named("Kind"), choice: "c$i" } for i in 0..600u64], 0)?
+    assert applied.steps.len() == 600 * 1_000
+    for i in 0..applied.steps.len() {
+        let step = applied.steps[i]
+        assert step.change == i / 1_000 && step.table == old.tables[i % 1_000].number && step.work is .CheckRows
+    }
 }
 
 /// What a list of changes to the shop needs doing to its rows.
@@ -551,6 +596,97 @@ priv fn work_name(work: Work) -> str {
         .NeedsNoRows => "needs no rows",
         .Rewrite { .. } => "rewrite",
     }
+}
+
+test "a table can be expected in one list and made in a later one" {
+    let link = table("Trip", [field("to", .Reference(["Stop"]))])
+    // It isn't there yet, and nothing makes it in this list.
+    assert code_of(try apply(Schema.new(), [link.clone()], 0)) == "unknown_table"
+    let waiting = apply(Schema.new(), [.ExpectTable("Stop"), link.clone()], 0)?
+    assert waiting.steps.is_empty()
+    let stop: view Table = waiting.schema.tables[0]
+    assert stop.name == "Stop" && stop.version == 0 && stop.fields.is_empty()
+    // Another list can come first, and the number stays the same.
+    let between = apply(waiting.schema, [table("Bus", [field("seats", .Int)])], 0)?.schema
+    let made = apply(between, [table("Stop", [field("name", .Text)])], 0)?
+    assert made.steps.is_empty() && made.schema.tables[0].version == 1 && made.schema.tables[0].number == stop.number
+    assert print(made.schema)?.contains("create table Stop")
+    assert load(save(made.schema)?)?.tables.len() == 3
+    // A new table has nothing to lose or to rewrite, whatever else is in the list that makes it.
+    let stop_with: Vec<Change> = [table("Stop", [field("name", .Text), field("n", .Int)]), .CreateIndex { table: "Stop", index: index(["n"]) }, .AddUnique { table: "Stop", unique: unique(["name"]) }, .AddField { table: "Stop", field: field("m", .Int) }]
+    assert apply(between, stop_with, 0)?.steps.is_empty()
+    assert apply(between, [table("Stop", [field("name", .Text)]), .DropTable("Trip"), .DropTable("Stop")], 0)?.steps.len() == 1
+    // In one list with everything else, it makes no difference.
+    let (at_once, plain) = (apply(Schema.new(), [.ExpectTable("Stop"), table("Stop", [field("name", .Text)]), link.clone()], 0)?, apply(Schema.new(), [table("Stop", [field("name", .Text)]), link], 0)?)
+    assert save(at_once.schema)? == save(plain.schema)?
+}
+
+test "a table that's only expected can be saved and loaded, but not used" {
+    let link = table("Trip", [field("to", .Reference(["Stop"]))])
+    let waiting = apply(Schema.new(), [link, .ExpectTable("Stop")], 0)?.schema
+    let uses: Vec<(Change, str)> = [
+        (.RenameTable { table: "Stop", to: "Halt" }, "unknown_table"), (.DropTable("Stop"), "unknown_table"), (.AddField { table: "Stop", field: field("n", .Int) }, "unknown_table"),
+        (.AddCheck { table: "Stop", check: check("1 = 1") }, "unknown_table"), (.AddUnique { table: "Stop", unique: unique(["to"]) }, "unknown_table"), (.CreateIndex { table: "Stop", index: index(["to"]) }, "unknown_table"),
+        // The name is taken for anything else.
+        (.RenameTable { table: "Trip", to: "Stop" }, "table_taken"), (.CreateType { name: "Stop", choices: ["a"] }, "table_taken"), (.ExpectTable("Stop"), "table_taken"), (.ExpectTable("Trip"), "table_taken"),
+        (.ExpectTable("select"), "reserved_name"),
+    ]
+    for i in 0..uses.len() {
+        let said = code_of(try apply(waiting, [uses[i].0.clone()], 0))
+        if said != uses[i].1 { dbg("Use $i: $said") }
+        assert said == uses[i].1
+    }
+    // It isn't suggested either.
+    let .Err(e) = try apply(waiting, [.DropTable("Stopp")], 0) else { assert false; return }
+    assert !e.message().contains("'Stop'") && !e.message().contains("Stop,")
+    // A log can hold the structure from the middle of a request, and it comes back the same.
+    let bytes = save(waiting)?
+    let back = load(bytes)?
+    assert save(back)? == bytes && back.tables[1].name == "Stop" && back.tables[1].version == 0 && back.tables[1].number == waiting.tables[1].number
+    let made = table("Stop", [field("name", .Text)])
+    assert save(apply(back, [made.clone()], 0)?.schema)? == save(apply(waiting, [made], 0)?.schema)?
+    // One that has anything in it was never made by a list of changes.
+    let full = apply(Schema.new(), [table("Stop", [field("n", .Int)])], 0)?.schema
+    let with_rules = apply(full, [.AddUnique { table: "Stop", unique: unique(["n"]) }, .CreateIndex { table: "Stop", index: index(["n"]) }], 0)?.schema
+    for part in ["field and slot", "field", "slot", "check", "unique rule", "index", "ends", "name", "version"] {
+        let odd = full.clone()
+        if part != "version" { odd.tables[0].version = 0 }
+        if part != "field and slot" && part != "slot" { odd.tables[0].next_slot = 0 }
+        if part != "field and slot" && part != "field" { odd.tables[0].fields = [] }
+        match part {
+            "check" => odd.tables[0].checks = [check("1 = 1")],
+            "unique rule" => odd.tables[0].uniques = with_rules.tables[0].uniques.clone(),
+            "index" => odd.tables[0].indexes = with_rules.tables[0].indexes.clone(),
+            "ends" => odd.tables[0].ends = .Some(.From { start: 0, end: 0 }),
+            "name" => odd.tables[0].named_by = .Some(0),
+            _ => {},
+        }
+        let said = try load(save(odd)?)
+        if !(said is .Err(.Refused(_))) { dbg("One with a $part was loaded") }
+        assert said is .Err(.Refused(_))
+    }
+    // Its name follows the same rules as any other.
+    for (name, wanted) in [("Trip", "table_taken Trip"), ("select", "reserved_name select"), ("9", "bad_name 9")] {
+        let odd = waiting.clone()
+        odd.tables[1].name = name.clone()
+        assert why_not_loaded(odd)? == wanted
+    }
+    // So does its number.
+    for number in [0u32, waiting.tables[0].number, waiting.next_number] {
+        let odd = waiting.clone()
+        odd.tables[1].number = number
+        // What points at it goes along, or that would be refused instead.
+        odd.tables[0].fields[0].kind = .Reference([number])
+        assert why_not_loaded(odd)?.starts_with("impossible ")
+    }
+    let odd = waiting.clone()
+    odd.tables[1].number = waiting.next_number
+    odd.tables[0].fields[0].kind = .Reference([waiting.next_number])
+    assert why_not_loaded(odd)? == "impossible a table or index number"
+    // The way back is taken as soon as it's named, so the new table can't have a field with that name.
+    let back = NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }
+    let named = apply(Schema.new(), [.ExpectTable("Stop"), table("Trip", [back])], 0)?.schema
+    assert code_of(try apply(named, [table("Stop", [field("trips", .Int)])], 0)) == code_of(try apply(Schema.new(), [table("Stop", [field("trips", .Int)]), table("Trip", [NewField { name: "to", kind: .Reference(["Stop"]), inverse: .Some("trips") }])], 0))
 }
 
 test "each change says what it needs doing to saved rows" {

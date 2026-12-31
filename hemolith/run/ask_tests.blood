@@ -51,6 +51,7 @@ priv fn value_text(a: Answer, v: Shown) -> str {
         .Time(x) => "time $x",
         .Timestamp(x) => "moment $x",
         .Id(id) => id.text(),
+        .TableAndId { table, id } => "${if table is .Some(name) { std.text.from_utf8_lossy(name) } else { "?" }}:${id.text()}",
         .List(list) => {
             let items: Vec<str> = []
             for i in 0..list.count { items.push(std.text.join([value_text(a, a.item(list, i, part)) for part in 0..list.width], "/")) }
