@@ -110,7 +110,7 @@ MISTAKES = [
     # A failed flush.
     ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
     ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
-    ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    // Not after', '    if done.is_none() { return }\n    // Not after')]),
+    ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, 'mark, log_sizes)? }\n    if done.is_none() { store.stop(); fail Error.Stopped }\n', 'mark, log_sizes)? }\n    if done.is_none() { return }\n')]),
     ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
 
     ("opening only flushes the last root again", 'errors: a root', '', [(TIDY, SECURE, '    if slots.len() > 0 { store.flush()?; return }\n' + SECURE)]),
