@@ -119,7 +119,7 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
 @inline
 priv fn count_too_far(k: Keeper, r: Runner, by_count: Option<bool>) -> bool {
     let .Some(descending) = by_count else { return false }
-    let .Some(last) = k.last else { return false }
+    let .Some(last) = last_wanted(k) else { return false }
     let .Int(least) = k.cells[last * k.stride + k.width] else { return false }
     let count = r.counts[r.group].to_i64()
     if descending { count < least } else { count > least }

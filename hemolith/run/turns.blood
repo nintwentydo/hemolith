@@ -4,9 +4,9 @@
 // nobody can tell without looking. For the newest posts by people in Perth, it's quick to go through the newest posts if a lot of people live
 // there, and quick to start from the people if only a few do.
 //
-// So the two ways take turns. Each turn has a limited amount of work, starts from nothing, and gives the whole answer if it finishes. First each
-// way has a quick look. After that they get as much as each other, the likelier way goes first, and each round has four times as much as the one
-// before. So the better way soon has enough. The way that goes first never costs more than about four times what it needs by itself, and the
+// So the two ways take turns. Each turn has a limited amount of work, starts from nothing, and gives the whole answer if it finishes. If neither
+// is likely to be better, each has a quick look first. After that they get as much as each other, the likelier way goes first, and each round has
+// four times as much as the one before. So the better way soon has enough. The way that goes first never costs more than about four times what it needs by itself, and the
 // other never more than about eight times.
 //
 // **Everything comes out of the request's own limits,** whichever way did it. So what the wrong way tried can leave the request short of work, or of
@@ -84,6 +84,8 @@ priv fn choose_first(p: Plan, mut r: Runner, mut t: Turns) {
     t.followed = r.followed.rows.len()
     t.round = if r.wary { 4 } else if is_likely { LIKELY_ROUND } else { FIRST_ROUND }
     let way: Going = if is_likely { .ByLead } else { .Plainly }
+    // What's likely to be better mostly needs more than a quick look, and then that look was for nothing.
+    if is_likely && !r.wary { t.looking = false }
     if r.states[i].last_best is .Some(best) {
         // The same loop has run before, for another row. What was quicker then most likely is again.
         way = best

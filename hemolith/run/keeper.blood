@@ -9,20 +9,31 @@ priv struct Keeper {
     /// How many could be wanted: `offset` and `limit` together.
     priv most: u64,
     priv count: u64,
-    /// Once there have been enough rows, the last one that's still wanted. Anything after it isn't.
-    priv last: Option<u64>,
+    /// Once there have been enough rows, the numbers of the best `most`, in order. Anything after the last of them isn't wanted. See
+    /// [[place_rows]].
+    priv best: Vec<u32>,
+    /// How many rows have been placed among the best, or lost to them.
+    priv placed: u64,
 }
+
+/// A new row is placed at once, so that the next one has to beat the best rows so far. That moves up to this many numbers. If even more rows
+/// are wanted, a few new ones wait for each other.
+priv const MOST_MOVED: u64 = 4_096
 
 priv fn new_keeper(width: u64, keys: u64, limit: Option<u64>, offset: u64) -> Keeper {
     let most: u64 = if limit is .Some(n) { n.saturating_add(offset) } else { std.u64.MAX }
-    Keeper { cells: [], width, stride: width + keys, most, count: 0, last: .None }
+    Keeper { cells: [], width, stride: width + keys, most, count: 0, best: [], placed: 0 }
 }
+
+/// Once there have been enough rows, the last one that's still wanted. Anything after it isn't.
+@inline
+priv fn last_wanted(k: Keeper) -> Option<u64> { if k.best.is_empty() { .None } else { .Some(k.best[k.best.len() - 1].to_u64()) } }
 
 /// Whether a row with these values could be in the answer. `row` has its sort keys after its values.
 priv fn is_wanted(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell]) -> bool needs { std.sys.Clock } fails { Stop } {
     if order.is_empty() { return k.count < k.most }
     if k.most == 0 { return false }
-    let .Some(last) = k.last else { return true }
+    let .Some(last) = last_wanted(k) else { return true }
     let there = last * k.stride + k.width
     for i in 0..order.len() {
         let a = row[k.width + i]
@@ -58,7 +69,7 @@ priv fn rank(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], columns: [u32]
         done.push(false)
     }
     if k.most == 0 { return .Unwanted }
-    let is_better = k.last is .None
+    let is_better = k.best.is_empty()
     for i in 0..order.len() {
         let cell: Cell = .Missing
         if p.nodes[order[i].value.to_u64()].op is .Heading(at) {
@@ -71,7 +82,7 @@ priv fn rank(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], columns: [u32]
         } else { cell = eval(p, mut r, order[i].value)? }
         row.push(cell)
         if is_better { continue }
-        let .Some(last) = k.last else { continue }
+        let .Some(last) = last_wanted(k) else { continue }
         let compared: u64 = 0
         let best = k.cells[last * k.stride + k.width + i]
         let o = order_way(order_long(p, r, cell, best, mut compared), cell, best, order[i].descending)
@@ -107,7 +118,7 @@ priv fn order_way(o: Ordering, a: Cell, b: Cell, descending: bool) -> Ordering {
     }
 }
 
-/// Adds a row, and copies whatever it needs. Every so often it drops the rows that are out of the running.
+/// Adds a row that's wanted, and copies whatever it needs. Every so often it drops the rows that are out of the running.
 priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cell], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     for i in 0..k.stride {
         let cell = row[i]
@@ -121,34 +132,63 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
     }
     k.count += 1
     hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
-    if order.is_empty() || k.most == std.u64.MAX { return }
-    if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
-    // From here on, a row has to be better than one of these.
-    if k.count == k.most && k.last is .None { k.last = .Some(worst_row(k, p, mut r, order)?) }
+    // Until there are enough, all of them are wanted. From then on, a row has to be better than one of these.
+    if order.is_empty() || k.count < k.most || k.count - k.placed <= k.most / MOST_MOVED { return }
+    place_rows(mut k, p, mut r, order)?
+    if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { pack_best(mut k, p, mut r, order, place, from)? }
 }
 
-priv fn worst_row(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> u64 needs { std.sys.Clock } fails { Stop } {
-    let worst: u32 = 0
+/// Finds the places of the rows that are new, and forgets those that aren't among the best `most` any more.
+///
+/// Rows that tie stay in the order they came. Placing a row takes about as many looks at others as its share of a sort does. So this costs no
+/// more than sorting everything at the end, and it spares the rows that would only have been dropped then.
+priv fn place_rows(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) needs { std.sys.Clock } fails { Stop } {
+    let new: Vec<u32> = Vec.with_capacity(k.count - k.placed)
+    for i in k.placed..k.count { new.push(i.to_u32()) }
+    spend(mut r, new.len())?
     let cost = new_sort_cost(r)
-    for i in 1..k.count {
-        let o = compare_rows(k, p, r, order, i.to_u32(), worst, mut cost) catch { e => fail end_sort(mut r, e) }
-        if o is .Greater { worst = i.to_u32() }
+    new.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b, mut cost)? } catch { e => fail end_sort(mut r, e) }
+    k.placed = k.count
+    if k.best.is_empty() {
+        k.best = move new
+    } else {
+        // From the last one on, so that those already there only move once.
+        let end = k.best.len()
+        for _ in 0..new.len() { k.best.push(0) }
+        let i = new.len()
+        while i > 0 {
+            let at = place_among(k, p, r, order, new[i - 1], end, mut cost) catch { e => fail end_sort(mut r, e) }
+            while end > at {
+                end -= 1
+                k.best[end + i] = k.best[end]
+            }
+            i -= 1
+            k.best[at + i] = new[i]
+        }
     }
+    k.best.truncate(k.most)
     pay_for_bytes(mut r, cost.long)?
-    pay_for(mut r, k.count / 16)?
-    worst.to_u64()
 }
 
-/// The numbers of the rows in order, best first. Rows that tie stay in the order they came.
-priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<u32> needs { std.sys.Clock } fails { Stop } {
-    let rows: Vec<u32> = Vec.with_capacity(k.count)
-    for i in 0..k.count { rows.push(i.to_u32()) }
-    if order.is_empty() { return rows }
-    spend(mut r, k.count)?
-    let cost = new_sort_cost(r)
-    rows.sort_unstable_by { a, b => compare_rows(k, p, r, order, a, b, mut cost)? } catch { e => fail end_sort(mut r, e) }
-    pay_for_bytes(mut r, cost.long)?
-    rows
+/// How many of the first `end` of the best rows come before this one.
+priv fn place_among(k: Keeper, p: Plan, r: Runner, order: [SortKey], row: u32, end: u64, mut cost: SortCost) -> u64 needs { std.sys.Clock } fails { SortEnd } {
+    let (low, high) = (0u64, end)
+    while low < high {
+        let middle = low + (high - low) / 2
+        if compare_rows(k, p, r, order, k.best[middle], row, mut cost)? is .Greater { high = middle } else { low = middle + 1 }
+    }
+    low
+}
+
+/// The numbers of the rows that are wanted in order, best first.
+priv fn sorted_rows(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<u32> needs { std.sys.Clock } fails { Stop } {
+    if order.is_empty() {
+        let rows: Vec<u32> = Vec.with_capacity(k.count)
+        for i in 0..k.count { rows.push(i.to_u32()) }
+        return rows
+    }
+    place_rows(mut k, p, mut r, order)?
+    std.mem.take(mut k.best)
 }
 
 /// What a sort has read. It's paid for at the end, but the sort stops as soon as it's more than there's work left for.
@@ -204,15 +244,13 @@ priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b:
     a.cmp(b)
 }
 
-/// Keeps the best `most` rows, and packs together what they hold.
-priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
-    let rows = sorted_rows(k, p, mut r, order)?
-    rows.truncate(k.most)
+/// Keeps only the best rows, and packs together what they hold.
+priv fn pack_best(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     // Taken out while it's packed. It goes back even if that's refused, because it also holds what came before this list, and the request can
     // carry on another way. See `turns.blood`.
     let h = take_held(mut r, place)
     let packed = new_held(h.number)
-    let result = try pack_rows(k, p, mut r, order, rows, h, from, mut packed)
+    let result = try pack_rows(k, p, mut r, order, k.best, h, from, mut packed)
     if result.is_ok() {
         h.bytes.truncate(from.bytes)
         h.bytes.push_bytes(packed.bytes)
@@ -221,10 +259,11 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
     }
     put_held(mut r, place, move h)
     let cells = result?
-    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
-    k.count = rows.len()
+    let_go(mut r, (k.count - k.best.len()) * k.stride * std.mem.size_of<Cell>())
+    k.count = k.best.len()
+    k.placed = k.count
     k.cells = move cells
-    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+    for i in 0..k.count { k.best[i] = i.to_u32() }
 }
 
 /// Copies what some rows hold out of `h`, and gives their cells.

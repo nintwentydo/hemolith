@@ -118,7 +118,7 @@ priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Kee
     raise(mut r, move why)?
     let_go(mut r, seen_weight(seen))
     release(mut r, start_of_row)
-    let rows = sorted_rows(k, p, mut r, order)?
+    let rows = sorted_rows(mut k, p, mut r, order)?
     if rows.len() > k.most { rows.truncate(k.most) }
     if rows.len() > s.offset && rows.len() - s.offset > most_rows { fail too_many_rows(mut r, most_rows) }
     (k, rows)

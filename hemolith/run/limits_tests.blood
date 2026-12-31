@@ -326,6 +326,56 @@ test "the best few of many rows are the first of all of them sorted" {
     }
 }
 
+test "the best thousands of many rows are the first of all of them sorted" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, a int)")?
+        defer MemoryStore.release(move store)
+        let s = store.schema()
+        // Each is better than most of those before it, so nearly all of them are kept for a while. Every value of `a` is there about seven times.
+        let rows: Vec<(i64, u32)> = []
+        provide { Tables.InMemory(store) } {
+            begin_now()?
+            for i in 0..20_000u64 {
+                let a = 3_000 - (i / 7 + i * 7_919 % 50).to_i64()
+                rows.push((a, i.to_u32()))
+                let _ = Changes.insert(number_of_table(s, "T"), .None, row_of(s, "T", [("n", .Int(i.to_i64())), ("a", .Int(a))])?)?
+            }
+            Changes.finish(.None, Cutoff {})?
+        }
+        rows.sort()
+        for (limit, offset) in [(4_095u64, 0u64), (4_096, 0), (8_190, 5), (100, 8_192)] {
+            let said = say(store, "select n from T order by a, n limit $limit offset $offset", Params.new(), anything)
+            let wanted: Vec<str> = ["changed 0 n"]
+            for i in offset..offset + limit { wanted.push("${rows[i].1}") }
+            if said != std.text.join(wanted, " | ") { dbg("limit $limit offset $offset is wrong") }
+            assert said == std.text.join(wanted, " | ")
+        }
+    }
+}
+
+test "a row is only worked out if it's better than the best so far" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); create table Some (n int); create table One (x int); insert into One set x = 1")?
+        defer MemoryStore.release(move store)
+        // The ten worst come first, then the ten best, and then the hundred in between, which aren't wanted.
+        let order: Vec<u64> = [n for n in 110..120u64]
+        for n in 0..10u64 { order.push(n) }
+        for n in 10..110u64 { order.push(n) }
+        assert say(store, std.text.join(["insert into T set n = $n" for n in order], "; "), Params.new(), anything) == "changed 120 "
+        assert say(store, std.text.join(["insert into Some set n = $n" for n in 0..500u64], "; "), Params.new(), anything) == "changed 500 "
+        // This has to read all of `Some` for each row that it's worked out for.
+        let dear = "count(Some where n != t.n)"
+        for (with, without) in [
+            ("select n, $dear as c from T as t order by n limit 10", "select n, 1 as c from T as t order by n limit 10"),
+            ("select list(n, $dear as c from T as t order by n limit 10) as l from One", "select list(n, 1 as c from T as t order by n limit 10) as l from One"),
+        ] {
+            let more = least_work(store, with) - least_work(store, without)
+            if more < 20 * 500 || more >= 21 * 500 { dbg("$with: $more units more") }
+            assert more >= 20 * 500 && more < 21 * 500
+        }
+    }
+}
+
 /// How often a request looks at the clock.
 priv fn looks_of(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let before = std.sys.Clock.now()

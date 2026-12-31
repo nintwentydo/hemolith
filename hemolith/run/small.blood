@@ -201,7 +201,7 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
     }
     raise(mut r, move why)?
     let_go(mut r, seen_weight(seen))
-    let rows = sorted_rows(k, p, mut r, order)?
+    let rows = sorted_rows(mut k, p, mut r, order)?
     let first = r.short.items.len()
     let end = std.num.min(rows.len(), k.most)
     let count: u64 = 0
