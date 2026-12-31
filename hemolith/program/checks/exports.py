@@ -48,7 +48,7 @@ from decimal import Decimal
 from pathlib import Path
 
 import plug
-from real import WORKSPACE, Real, Refused, build, uuid7
+from real import WORKSPACE, Digits, Real, Refused, build, uuid7
 
 STRUCTURE = """
 create type Size as enum ('small', 'it''s "big"', 'café');
@@ -265,10 +265,10 @@ def exact(kind, v, is_file):
         assert type(v) is str and len(v.partition(".")[2]) == int(kind[7:]), f"{v!r} is written the wrong way"
         return Decimal(v)
     if kind == "float":
-        assert type(v) is (float if is_file else str) or type(v) is int, f"{v!r} is written the wrong way"
+        assert type(v) in (float if is_file else Digits, int), f"{v!r} is written the wrong way"
         return float(v)
     if kind.startswith("vector"):
-        assert type(v) is list and len(v) == int(kind[6:]) and all(type(x) in (float if is_file else str, int) for x in v), f"{v!r:.200} is written the wrong way"
+        assert type(v) is list and len(v) == int(kind[6:]) and all(type(x) in (float if is_file else Digits, int) for x in v), f"{v!r:.200} is written the wrong way"
         return tuple(narrow(float(x)) for x in v)
     if kind == "json":
         return json.loads(v) if is_file else v

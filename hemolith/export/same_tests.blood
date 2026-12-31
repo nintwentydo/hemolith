@@ -33,6 +33,7 @@ test "same: every part of a structure counts" {
         ("vector(3)", "vector(4)"), ("vector(3)", "vector(3, dot)"), ("vector(2, euclidean)", "vector(2)"), ("vector(2, euclidean)", "vector(2, dot)"), ("vector(3)", "vector(3) optional"),
         ("create text index words on A (note);", ""), ("text index words on", "text index on"), ("text index words on", "text index other on"), ("create text index on A (name);", ""),
         ("text index words on A (note)", "index words on A (note)"),
+        ("words on A (note);\ncreate text index on A (name)", "words on A (name);\ncreate text index on A (note)"),
     ]
     let is_fine = true
     for (from, to) in changes {
