@@ -119,7 +119,8 @@ pub service Rows {
 /// **Waiting before an answer.** `begin` can start from changes that aren't safely saved yet. `finish`
 /// and `keep_refusal` wait for those as well as their own. Any other way to end has to call
 /// [[Changes.settle]] before it tells anyone anything: a repeat that gets its first reply, a refusal
-/// with no key, and a request that changed nothing.
+/// with no key, and a request that changed nothing. Only a request that gave up while it waited for a turn, in `begin` or
+/// `keep_refusal`, needn't do that, because what it says doesn't come from anything it read.
 ///
 /// **Giving up.** A request holds everyone else up while it's open. So each call that can take long gets a
 /// [[Cutoff]], and has to look at it at least every 100 ms, with [[Cutoff.check]]. That goes for the wait
