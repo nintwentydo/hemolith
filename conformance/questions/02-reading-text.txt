@@ -656,6 +656,62 @@ select number from Shipment where number = $n
 {"number": "int"}
 [1]
 
+=== What a dot can follow
+why: A dot reads a field of one row. Numbers, text, parameters, totals and sums are never rows, so the text is wrong whatever the tables are. A field could be a row, so there it depends on the field.
+reading: dot-follows
+--- ask
+select (origin).name as a, ((origin)).name as b, (one(Warehouse where name = 'E')).name as c from Shipment where number = 1
+--- answer
+{"a": "text", "b": "text", "c": "text"}
+["A", "A", "E"]
+--- ask
+select (number).name as x from Shipment
+--- refuse unknown_field
+--- ask
+select 1.5.name as x from Shipment
+--- refuse syntax
+--- ask
+select 2.name as x from Shipment
+--- refuse syntax
+--- ask
+select 2 .name as x from Shipment
+--- refuse syntax
+--- ask
+select 1e3.name as x from Shipment
+--- refuse syntax
+--- ask
+select (1.5).name as x from Shipment
+--- refuse syntax
+--- ask
+select -1.5.name as x from Shipment
+--- refuse syntax
+--- ask
+select 'A'.name as x from Shipment
+--- refuse syntax
+--- ask
+select $n.name as x from Shipment
+--- params
+{"n": 1}
+--- refuse syntax
+--- ask
+select true.name as x from Shipment
+--- refuse syntax
+--- ask
+select null.name as x from Shipment
+--- refuse syntax
+--- ask
+select (number + 1).name as x from Shipment
+--- refuse syntax
+--- ask
+select (origin = destination).name as x from Shipment
+--- refuse syntax
+--- ask
+select count(*).name as x from Shipment
+--- refuse syntax
+--- ask
+select list(name from Warehouse).name as x from Shipment
+--- refuse syntax
+
 === Two equals signs are refused
 why: The design has one equals sign, and refusing the other keeps one way to write it.
 --- ask
