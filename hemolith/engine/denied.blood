@@ -1,0 +1,33 @@
+// Naming the file that this program isn't allowed to use. Linux only says "Permission denied", and that leaves someone to look through
+// all of them.
+namespace hemolith.engine
+
+/// The files of each database, and of the small one.
+priv const FILES: [str; 4] = ["lock", "data", "log0", "log1"]
+
+/// The first thing in a server's folder that has to be right for it to start and that this program may not use. `.None` if it may use all
+/// of those.
+pub fn first_denied(folder: str) -> Option<str> needs { std.sys.Fs } {
+    if is_folder_denied(folder) { return .Some(folder.clone()) }
+    if is_file_denied("$folder/lock") { return .Some("$folder/lock") }
+    denied_in(own_folder(folder))
+}
+
+/// The same for the folder of one database.
+fn denied_in(folder: str) -> Option<str> needs { std.sys.Fs } {
+    if is_folder_denied(folder) { return .Some(folder.clone()) }
+    for name in FILES { if is_file_denied("$folder/$name") { return .Some("$folder/$name") } }
+    .None
+}
+
+priv fn is_folder_denied(folder: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.list(folder)) is .Err(std.sys.IoError { kind: .Denied, .. }) }
+
+priv fn is_file_denied(path: str) -> bool needs { std.sys.Fs } {
+    match move (try std.sys.Fs.open(path, .ReadWrite)) {
+        .Ok(file) => { std.sys.Fs.close_quiet(move file); false },
+        .Err(e) => e.kind is .Denied,
+    }
+}
+
+/// What to add to a message about a disk error, once it's known which file it's about.
+pub fn say_denied(path: str) -> str { ". The user that runs this has to be able to read and write $path" }

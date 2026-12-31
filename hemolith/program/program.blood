@@ -81,7 +81,11 @@ priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.St
 priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
     let e = hemolith.engine.open(folder, options) catch {
         hemolith.engine.Error.NotSetUp => fail Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
-        why => fail Failed { text: "Can't open $folder: $why." },
+        why => {
+            let is_denied = why is .Disk { kind: .Denied } || why is .Own { why: .Disk { kind: .Denied } }
+            let more = if is_denied { match hemolith.engine.first_denied(folder) { .Some(path) => hemolith.engine.say_denied(path), .None => "" } } else { "" }
+            fail Failed { text: "Can't open $folder: $why$more." }
+        },
     }
     say_unknown(folder, e)
     e
@@ -95,7 +99,7 @@ priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, 
             let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
             std.sys.Stdio.eprintln("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
         },
-        .Err(why) => std.sys.Stdio.eprintln("Can't look for folders that don't belong to any database: $why."),
+        .Err(why) => std.sys.Stdio.eprintln("Can't look in $folder/databases for folders that don't belong to any database: $why."),
     }
 }
 

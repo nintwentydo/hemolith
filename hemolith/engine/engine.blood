@@ -33,6 +33,7 @@
 /// | `folders.blood` | the folder of each database, and when it may be deleted |
 /// | `own.blood` | the small database |
 /// | `error.blood` | what can go wrong with the folder |
+/// | `denied.blood` | naming the file that this program isn't allowed to use |
 namespace hemolith.engine
 
 pub struct Options {

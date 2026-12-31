@@ -218,7 +218,13 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     if !is_right {
         fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     }
-    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why", can_pass: can_pass(why) } }
+    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why${denied_too(folder, why)}", can_pass: can_pass(why) } }
+}
+
+/// Which file it is, if this program may not use one of them.
+priv fn denied_too(folder: str, why: hemolith.tables.Error) -> str needs { std.sys.Fs } {
+    if !(why is .Store { error: .Disk { kind: .Denied } }) { return "" }
+    match denied_in(folder) { .Some(path) => say_denied(path), .None => "" }
 }
 
 /// What the list says about a database.

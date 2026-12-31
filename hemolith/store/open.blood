@@ -102,15 +102,34 @@ priv fn within_reason(o: Options) -> Options {
     }
 }
 
-/// How much memory this program can have, if the system says. A container can have less than the computer does.
+/// How much memory this program can have, if the system says. A container can have less than the computer does, and so can a service with
+/// a limit in systemd.
+///
+/// Linux keeps such limits on groups of programs, and a group is in another group, up to the one that has everything. Each of them can
+/// have a limit, and whichever is reached first counts. A container only sees the groups that are its own, and to it the top one is the
+/// container.
 pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
-    let computer = number_in("/proc/meminfo", "MemTotal:")
-    let container = number_in("/sys/fs/cgroup/memory.max", "")
-    match (computer, container) {
-        (.Some(kb), .Some(bytes)) => .Some(std.num.min(kb.saturating_mul(1024), bytes)),
-        (.Some(kb), .None) => .Some(kb.saturating_mul(1024)),
-        (.None, bytes) => bytes,
+    let least = std.u64.MAX
+    if number_in("/proc/meminfo", "MemTotal:") is .Some(kb) { least = kb.saturating_mul(1024) }
+    let group = group_here()
+    loop {
+        if number_in("/sys/fs/cgroup$group/memory.max", "") is .Some(bytes) { least = std.num.min(least, bytes) }
+        let parent = group.rfind("/") ?? { break }
+        group = group[0..parent].clone()
     }
+    if least == std.u64.MAX { .None } else { .Some(least) }
+}
+
+/// The group that this program is in, such as `/system.slice/hemolith.service`. Empty for the top one, or if Linux doesn't say.
+priv fn group_here() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/self/cgroup") ?? { return "" }
+    for line in text.lines() {
+        // Lines with another number are from the older kind of groups, which work in another way.
+        if !line.starts_with("0::/") { continue }
+        let group = line[3..line.len()].trim()
+        return if group == "/" { "" } else { group.clone() }
+    }
+    ""
 }
 
 /// The number that comes after `label` in one of Linux's own files. Nothing if there's no such file or number.
