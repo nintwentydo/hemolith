@@ -10,7 +10,14 @@ pub const FILES: [str; 5] = ["log0", "log1", "data", "data.new", "lock"]
 ///
 /// A data file has the ID in its first bytes. A log only says that it's some store's, so look at the data file beside it as well. A file with
 /// nothing in it can be a store's too, because a power cut can leave one.
-pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } {
+pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } { is_own(folder, name, id, true)? }
+
+/// The same for a data file, but this one has to have the ID in it. A store has that on the disk before it makes a log, so a data file with
+/// nothing in it can't say that the logs beside it are the store's.
+pub fn is_surely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.sys.Fs } fails { Error } { is_own(folder, name, id, false)? }
+
+/// `if_blank` is the answer for a file with nothing in it.
+priv fn is_own(folder: str, name: str, id: std.Uuid, if_blank: bool) -> bool needs { std.sys.Fs } fails { Error } {
     let path = "$folder/$name"
     let there = std.sys.Fs.stat(path) catch { std.sys.IoError { kind: .NotFound, .. } => { return false }, e => fail disk_error(e) }
     // A store only makes plain files. A link can lead to anything.
@@ -26,7 +33,7 @@ pub fn is_likely_own(folder: str, name: str, id: std.Uuid) -> bool needs { std.s
     while true {
         bytes.clear()
         let had = std.sys.Fs.read_at(file, at, AT_ONCE, mut bytes) catch { e => fail disk_error(e) }
-        if had == 0 { return true }
+        if had == 0 { return if_blank }
         let b = bytes.view_of()
         // Two of the log's blocks are as long as a page, so this finds the start of either.
         for i in 0..b.len { if b[i] != 0 { return starts_as_own(b[i / LOG_BLOCK * LOG_BLOCK..], name, id) } }

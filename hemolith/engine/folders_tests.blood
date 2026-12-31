@@ -203,7 +203,9 @@ test "folders: a removal that was cut off never takes what someone has put there
 
 // Nothing in a log says whose it is. Only the data file beside it can.
 test "folders: once a removal has got as far as the data file, any log in there is someone's" {
-    for had_name in [true, false] {
+    // Someone can also have a data file there with nothing in it, such as one that was wiped. That says nothing about the logs.
+    let cases: Vec<(bool, Option<u64>)> = [(true, .None), (true, .Some(0)), (true, .Some(8192)), (false, .None), (false, .Some(0)), (false, .Some(8192))]
+    for (had_name, blank) in cases {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let folder = "/server/databases/1"
             if had_name {
@@ -221,6 +223,7 @@ test "folders: once a removal has got as far as the data file, any log in there 
             // The logs of a real server.
             let logs = [std.sys.Fs.read("/server/users/$name")? for name in ["log0", "log1"]]
             for i in 0u64..2 { std.sys.Fs.write("$folder/log$i", logs[i])? }
+            if blank is .Some(size) { std.sys.Fs.write("$folder/${if had_name { "data" } else { "data.new" }}", Vec.filled<u8>(size, 0))? }
             let e = open("/server", small())?
             defer e.close()
             e.finish_removals()
