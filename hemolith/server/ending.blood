@@ -15,7 +15,7 @@ priv const GIVE_UP_MS: i64 = 5_000
 priv const LAST_LINES_MS: i64 = 2_000
 
 /// Waits until the server has stopped. If that takes too long, this ends the program.
-priv fn see_it_end(shared: Shared) needs { std.sys.Clock, std.sys.Process } {
+priv fn see_it_end(shared: Shared) needs { std.sys.Process } {
     let _ = shared.started.fetch_add(1, .AcqRel)
     shared.stopping.acquire(1)
     if shared.stopped.acquire_timeout(1, std.time.millis(SAY_WHAT_MS)) { return }

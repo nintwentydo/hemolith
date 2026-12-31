@@ -222,6 +222,9 @@ test "a gate that's opened for someone who's looking already is shut again befor
     }
 }
 
+/// These tests are about real threads that take real time, so a clock that only pretends would show nothing.
+priv fn rest(ns: u64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.nanos(ns)) }
+
 test "threads that wait, run and give up leave every turn free and every gate shut" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let t = new_turns(5, 16)
@@ -237,7 +240,7 @@ test "threads that wait, run and give up leave every turn free and every gate sh
                         // Some give up almost at once, just when they could be given a turn.
                         if !t.take(database, std.sys.Clock.now() + rng.below(200_000), { => SERVING }) { continue }
                         assert running.fetch_add(1, .AcqRel) < 5
-                        std.sys.Clock.sleep(std.time.nanos(rng.below(60_000)))
+                        rest(rng.below(60_000))
                         running.fetch_sub(1, .AcqRel)
                         went.fetch_add(1, .AcqRel)
                         t.give_back(database)
@@ -281,7 +284,7 @@ test "someone who waits is woken when a turn comes back, and doesn't have to fin
                 }
                 // If they never get in line, they never get a turn either, and this fails below rather than waiting for ever.
                 let until = std.sys.Clock.now() + 30_000 * MS
-                while (t.line.with { mut line => line.waiting.is_empty() }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
+                while (t.line.with { mut line => line.waiting.is_empty() }) && std.sys.Clock.now() < until { rest(MS) }
                 let back = std.sys.Clock.now()
                 t.give_back(1)
                 std.tasks.Task.join_ok(move waits)
