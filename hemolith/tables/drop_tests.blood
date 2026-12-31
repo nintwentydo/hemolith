@@ -1,0 +1,55 @@
+/// Dropping a big table. Its pages go afterwards, a part at a time, and nobody may take what's left of it for anything else.
+namespace hemolith.tables
+
+/// `count` more rows for Big, each of them about 1 KB. An index can't take much more.
+priv fn more_rows(count: u64, letter: str) -> str {
+    let text: Vec<u8> = []
+    for i in 0u64..count { text.push_bytes(std.bytes.of_str("insert into Big set n = $i, t = '${letter.repeat(900)}$i';")) }
+    std.text.from_utf8_lossy(text)
+}
+
+priv const BIG: str = "create table Big (n int, t text); create index on Big (t); create index on Big (n)"
+
+test "drop: what's left of dropped tables is no damage, and their name can be used again at once" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let last: Vec<(u64, u64, u64)> = []
+        let alone: u64 = 0
+        {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // Somebody calls `upkeep`, so the writes don't do its work.
+            s.upkeep()?
+            for letter in ["a", "b", "c"] {
+                assert send_whole(mut s, BIG, true)?.starts_with("changed")
+                for _ in 0u64..8 { assert send_whole(mut s, more_rows(125, letter), true)? == "changed 125" }
+                if letter == "c" { break }
+                let full = db.stats().live
+                if letter == "a" { alone = full }
+                assert send_whole(mut s, "drop table Big with data", true)?.starts_with("changed")
+                // A lot of it is still there, though nobody can see it.
+                assert db.stats().live + 80 > full
+                check_database(db)?
+            }
+            // Two are still going, beside the new one.
+            assert db.stats().live > alone + 100
+            last = fingerprint(mut s)?
+        }
+        let db = open("/db", small())?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let before = db.stats().live
+        for _ in 0u64..200 { s.upkeep()? }
+        assert db.stats().live + 90 < before && db.stats().live < alone + 10
+        assert fingerprint(mut s)? == last
+        check_database(db)?
+        assert send_whole(mut s, "drop table Big with data", true)?.starts_with("changed")
+        for _ in 0u64..200 { s.upkeep()? }
+        check_database(db)?
+        // Only the settings and the structure are left.
+        assert db.stats().live < 10
+    }
+}

@@ -212,22 +212,46 @@ test "a page that's put together wrong never leaves a load" {
     }
 }
 
-test "a load isn't lost if the tree it replaces can't be read" {
+test "a load isn't lost if the write that takes it fails" {
     provide { std.sys.MemFs } {
         let file = no_file()?
         defer std.sys.Fs.close_quiet(move file)
         for sealing in [false, true] {
             let toy = one_tree(leaf(5, [1u8]), 0, 1)
-            toy.shelf[12] = .None
+            // Taking it means looking up the tree that it replaces, and the names can't be read. The old tree itself never is.
+            let names = toy.names.at.page
+            toy.shelf[names.to_u64()] = .None
             let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
             let pages: Vec<NewPage> = []
             let loaded = small_load(w, mut toy.space, mut pages)?
             let free = toy.space.free()
-            assert (try w.adopt(1, move loaded)) == .Err(Error.Damaged { page: 12, what: .Missing })
+            assert (try w.adopt(1, move loaded)) == .Err(Error.Damaged { page: names, what: .Missing })
             // A write that has failed is still one that has failed after it's been put down.
             w = w.put_down().pick_up(OnShelf { shelf: toy.shelf, file })
             if sealing { assert (try w.seal(mut toy.space)) is .Err(.WriteStopped) } else { w.abandon(mut toy.space) }
             assert pages.len() > 2 && toy.space.free() == free + pages.len()
+        }
+    }
+}
+
+test "a load can take the place of a tree that can't be read" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = one_tree(leaf(5, [1u8]), 0, 1)
+        toy.shelf[12] = .None
+        let pages: Vec<NewPage> = []
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 6)
+        let loaded = small_load(w, mut toy.space, mut pages)?
+        w.adopt(1, move loaded)?
+        let sealed = w.seal(mut toy.space)?
+        toy.shelve(move pages)
+        toy.accept(move sealed)
+        assert find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 1)?.entries == 200
+        // The old one stays where it is, and says why every time.
+        for _ in 0u64..2 {
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 7)
+            assert (try w.drop_newest(9)) == .Err(Error.Damaged { page: 12, what: .Missing })
         }
     }
 }
