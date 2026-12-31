@@ -66,8 +66,8 @@ type Measurement struct {
 	Wrong        int64    `json:"wrong"`
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
-	// When no client got an answer for a second or more, in the repeats that count and while settling.
-	Stops         []Stop `json:"stops,omitempty"`
+	// When no client got an answer for a second or more, in the repeats that count and while settling. An empty list says that we looked.
+	Stops         []Stop `json:"stops"`
 	SettlingStops []Stop `json:"settling_stops,omitempty"`
 	ClientLimit   int    `json:"client_cores_allowed"`
 	PoolBytes     int64  `json:"client_pool_bytes"` // the client's own memory, before it asked anything
@@ -475,7 +475,7 @@ func level(s []Stretch) bool {
 }
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
-	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
+	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Stops: []Stop{}}
 	warming, err := b.burst(ctx, workload, n, warm)
 	if err != nil {
 		return nil, err

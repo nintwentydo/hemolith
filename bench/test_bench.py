@@ -16,6 +16,7 @@ import threading
 import time
 import unittest
 import unittest.mock
+import warnings
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import again  # noqa: E402
@@ -769,6 +770,17 @@ class Failures(unittest.TestCase):
             self.assertFalse(b.ask_and_mark(b.spec["databases"][0], None, self.dir, self.dir))
         self.assertTrue(bench.read_json(os.path.join(self.dir, "small", "check-a.json"))["wrong"])
 
+    def test_a_second_configuration_needs_proof_of_its_own(self):
+        usual, other = self.bench(), self.bench(tag="+other", opt=["feed=plain"])
+        db = self.loaded(usual).spec["databases"][0]
+        for step in ("check", "safety"):
+            usual.mark(step, db, result={"ok": True})
+            self.assertEqual((usual.changed(step, db), other.changed(step, db)), ([], None))
+            other.mark(step, db, result={"ok": True})
+            self.assertEqual((usual.changed(step, db), other.changed(step, db)), ([], []))
+            self.assertEqual(sorted(os.path.basename(p) for p in glob.glob(os.path.join(self.dir, "small", f"{step}-*"))), [f"{step}-a+other.json", f"{step}-a.json"])
+        self.assertEqual(other.changed("load", db), [])  # the data is the same for both
+
     def test_a_failed_retry_is_tried_again_and_the_old_figure_does_not_come_back(self):
         b = self.loaded(self.bench(no_lock=True, db="a", workloads="order_by_id"))
         self.runs(b, {})
@@ -815,13 +827,17 @@ elif sys.argv[1] == "rm":
     os.unlink(made)
 """)
         os.chmod(os.path.join(folder, "docker"), 0o755)
-        with unittest.mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ["PATH"]}):
-            p = bench.begin(["docker", "run", "--name", "x"])
-            time.sleep(0.3)
-            bench.clean_up()
-            self.assertEqual(p.wait(5), -9)
-        time.sleep(1.2)
-        self.assertFalse(os.path.exists(os.path.join(self.dir, "made")))
+        for told_while_waiting in (False, True):  # then `wait_for` is where it ends, and it mustn't stop Docker's own command yet
+            with unittest.mock.patch.dict(os.environ, {"PATH": folder + os.pathsep + os.environ["PATH"]}):
+                p = bench.begin(["docker", "run", "--name", "x"])
+                time.sleep(0.3)
+                if told_while_waiting:
+                    with unittest.mock.patch.object(p, "communicate", side_effect=bench.Stopped("told to stop")), self.assertRaises(bench.Stopped):
+                        bench.wait_for(p, 60)
+                bench.clean_up()
+                self.assertEqual(p.wait(5), -9)
+            time.sleep(1.2)
+            self.assertFalse(os.path.exists(os.path.join(self.dir, "made")))
 
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
@@ -1291,6 +1307,13 @@ elif sys.argv[1] == "rm":
         # Planting comes when the first size is ready, and before the next one, which can take hours.
         at = prepared.index(("plant", "tiny"))
         self.assertEqual((prepared[at - 1], prepared[at + 1]), (("safety", "small"), ("gen", "large")))
+        # A run that was cut off isn't finished because somebody prepared some more
+        path = os.path.join(self.dir, "all.json")
+        self.assertTrue(bench.read_json(path)["finished"])
+        bench.write_json(path, bench.read_json(path) | {"finished": None})
+        steps(False)
+        self.assertFalse(bench.outcome(self.dir)[1])
+        self.assertIsNone(bench.read_json(path)["finished"])
 
     def test_a_whole_run_of_a_few_workloads_still_checks_every_answer(self):
         b, asked = self.bench(workloads="order_by_id,insert_order"), {}
@@ -1693,14 +1716,26 @@ class Again(unittest.TestCase):
                           "products_by_category", "friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"],
             "writes": ["insert_order", "place_order", "update_order", "delete_order", "mixed"]}
 
-    def saved(self, db, workload, *speeds, clients=1, **changes):
-        m = measurement(speeds) | {"clients": clients, "notes": "", "slowest_us": 20_000} | changes
+    made = {"data": "d", "answers": "q", "image": "i", "options": [], "limit": 10, "server_cores": "0-3", "client_cores": "4-7", "settings": "s", "loading": "l",
+            "preset": {"repeats": 5, "seconds": 10.0}}
+
+    def saved(self, db, workload, *speeds, clients=1, made=None, client="x", **changes):
+        m = measurement(speeds) | {"clients": clients, "notes": "", "slowest_us": 20_000, "stops": []} | changes
         for r in m["repeats"]:
             r["seconds"] = 10
-        return {"database": db, "label": db, "size": "small", "workload": workload, "measurements": [m], "program": {"id": "x", "commit": "c" * 40}}
+        return {"database": db, "label": db, "size": "small", "workload": workload, "measurements": [m], "program": {"id": "x", "commit": "c" * 40},
+                "depends_on": self.made | (made or {}), "client": client, "preset": "final"}
 
-    def page(self, before, after, failures=(), skipped=()):
-        return again.page(self.spec, before, after, [None, None], failures, skipped)
+    def page(self, before, after, failures=(), skipped=(), counts=(1,), loads=(None, None), control=True, old_failures=()):
+        """The page for the workloads in `before`. Unless `control` is off, Postgres is there on both sides, and as fast as it was."""
+        ws = {f["workload"] for f in before}
+        spec = self.spec | {"workloads": [w for w in self.spec["workloads"] if w in ws]}
+        sides = []
+        for files in (before, after):
+            have = {f["workload"] for f in files if f["database"] == "postgres"}
+            sides.append([*files, *(self.saved("postgres", w, 100, clients=n) for _, turn in again.TURNS for w in turn.get("postgres", ()) for n in counts
+                                    if control and w in ws - have)])
+        return again.page(spec, list(counts), (sides[0], old_failures, loads[0]), (sides[1], failures, loads[1]), skipped)
 
     def row(self, text, start):
         return [c.strip() for c in next(line for line in text.splitlines() if line.startswith("| " + start)).split("|")[1:-1]]
@@ -1737,7 +1772,7 @@ class Again(unittest.TestCase):
             self.assertIn("void", self.row(text, "order_by_id"))
             self.assertEqual(self.row(text, "order_by_id")[3:5], ["–", ""])
             self.assertIn("0 are faster and 0 are slower", text)
-        self.assertFalse(self.page([self.saved("hemolith", "order_by_id", 100)], [self.saved("hemolith", "order_by_id", 900, notes="void: 3 wrong answers", wrong=3)])[1])
+            self.assertFalse(self.page([self.saved("hemolith", "order_by_id", 100, **before)], [self.saved("hemolith", "order_by_id", 900, **after)])[1])
 
     def test_a_figure_with_other_options_is_not_taken_for_the_usual_one(self):
         other = self.saved("hemolith", "order_by_id", 900) | {"options": ["log_mb=64"]}
@@ -1757,7 +1792,7 @@ class Again(unittest.TestCase):
         text, good = self.page(before, [self.saved("hemolith", "order_by_id", 100)], skipped=[("hemolith", "mixed")])
         self.assertFalse(good)
         self.assertIn("there was no time for hemolith: mixed", text)
-        failed = {"label": "Hemolith", "step": "time", "workload": "mixed", "kind": "stopped by itself", "why": "exit code 137"}
+        failed = {"database": "hemolith", "label": "Hemolith", "step": "time", "workload": "mixed", "kind": "stopped by itself", "why": "exit code 137"}
         text, good = self.page(before, [self.saved("hemolith", "order_by_id", 100)], failures=[failed])
         self.assertFalse(good)
         self.assertIn("Hemolith, time, mixed: it stopped by itself. exit code 137", text)
@@ -1768,6 +1803,185 @@ class Again(unittest.TestCase):
         text, _ = self.page([self.saved("hemolith", "mixed", 100, 100, stops=stop, slowest_us=2_600_000)], [self.saved("hemolith", "mixed", 100)])
         waits = text[text.index("The longest waits"):]
         self.assertEqual(self.row(waits, "mixed"), ["mixed, 1", "2.60 s", "4.0 s in 2, of 20 s", "0.02 s", "none in 10 s"])
+        # An older client left the list out when nothing had stopped, and also when it couldn't count. And one slow client waits as long every time
+        slow, old = self.saved("hemolith", "mixed", 100, stops=stop, p50_us=2e6), self.saved("hemolith", "mixed", 100)
+        del old["measurements"][0]["stops"]
+        text, _ = self.page([old], [slow])
+        self.assertEqual(self.row(text[text.index("The longest waits"):], "mixed")[2::2], ["none noted in 10 s", "none in 10 s"])
+
+    def test_every_figure_has_to_be_there_on_both_sides(self):
+        many = lambda db, w, counts: [self.saved(db, w, 100) | {"measurements": [self.saved(db, w, 100, clients=n)["measurements"][0] for n in counts]}]
+        ours, theirs = lambda counts=(1, 8): many("hemolith", "order_by_id", counts), lambda counts=(1, 8): many("postgres", "order_by_id", counts)
+        text, good = self.page(ours() + theirs(), ours() + theirs(), counts=(1, 8), control=False)
+        self.assertTrue(good, text)
+        self.assertIn("Of 2 speeds, 0 are faster", text)
+        for before, after, said in ((ours() + theirs(), ours(), "- now: there's no figure for postgres: order_by_id with 1 or 8 clients"),
+                                    (ours() + theirs(), ours([1]) + theirs(), "- now: there's no figure for hemolith: order_by_id with 8 clients"),
+                                    (ours([8]) + theirs(), ours() + theirs(), "- before: there's no figure for hemolith: order_by_id with 1 client\n"),
+                                    (ours() + theirs([1]), ours() + theirs(), "- before: there's no figure for postgres: order_by_id with 8 clients")):
+            text, good = self.page(before, after, counts=(1, 8), control=False)
+            self.assertFalse(good)
+            self.assertIn(said, text)
+        self.assertIn("**Only 1 of 2 speeds could be compared.**", self.page(ours() + theirs(), ours([1]) + theirs(), counts=(1, 8), control=False)[0])
+        whole = again.page(self.spec, [1, 8], (ours() + theirs(), [], None), (ours() + theirs(), [], None), [])
+        self.assertFalse(whole[1])  # the earlier run didn't have the other workloads at all
+        self.assertIn("- before: there's no figure for hemolith: mixed with 1 or 8 clients", whole[0])
+        failed = {"database": "hemolith", "label": "Hemolith", "step": "safety", "workload": None, "kind": "didn't flush every commit", "why": ""}
+        text, good = self.page(ours() + theirs(), ours() + theirs(), counts=(1, 8), control=False, old_failures=[failed])
+        self.assertFalse(good)
+        self.assertIn("- before: Hemolith, safety: it didn't flush every commit", text)
+
+    def test_only_what_was_made_the_same_way_is_compared(self):
+        base = self.saved("hemolith", "order_by_id", 100)
+        for key, words in (("data", "data"), ("answers", "questions"), ("image", "image"), ("options", "options"), ("limit", "time limit for a request"),
+                           ("server_cores", "server cores"), ("client_cores", "client cores")):
+            text, good = self.page([base], [self.saved("hemolith", "order_by_id", 900, made={key: "other"})])
+            self.assertFalse(good)
+            self.assertEqual(self.row(text, "order_by_id")[3:5], ["–", ""])
+            self.assertIn(f"hemolith: order_by_id can't be compared, because before and now had different {words}\n", text)
+        # Hemolith's own settings may be what has changed, so that's compared, and said
+        text, good = self.page([base], [self.saved("hemolith", "order_by_id", 900, made={"settings": "other"}, client="y")])
+        self.assertTrue(good)
+        self.assertEqual(self.row(text, "order_by_id")[3:5], ["+800%", "faster"])
+        self.assertIn("**Careful: Hemolith's settings changed too,**", text)
+        self.assertIn("**Careful: the client's code has changed since,**", text)
+        self.assertNotIn("Careful", self.page([base], [base])[0])
+        # But a Postgres with other settings can't show whether the machine has changed
+        text, good = self.page([base], [base, self.saved("postgres", "order_by_id", 900, made={"settings": "other"})])
+        self.assertFalse(good)
+        self.assertNotIn("the machine wasn't as it was", text)
+        self.assertNotIn("Postgres now, beside before", text)
+        self.assertIn("postgres: order_by_id can't be compared, because before and now had different settings\n", text)
+
+    def test_a_load_says_who_did_it(self):
+        one = lambda c: {"id": c, "commit": c * 40}
+        old = {"seconds": 600, "bytes": 2e9, "goes": 3, "programs": [one("a"), one("b")], "stops": [{"seconds": 2}]}
+        new = {"seconds": 90, "bytes": 1e9, "program": one("c"), "start_seconds": 0.4}
+        base = self.saved("hemolith", "order_by_id", 100)
+        text, _ = self.page([base], [base], loads=(old, new))
+        text = text[text.index("**Loading.**"):]
+        self.assertEqual(self.row(text, "loaded by")[1:], ["a" * 12 + " and then " + "b" * 12, "c" * 12])
+        self.assertEqual(self.row(text, "stops of")[1:], ["1 in the last of 3 goes", "nobody counted"])
+
+    def test_nothing_is_written_beside_an_earlier_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = os.path.realpath(d)
+            before, work, data = (os.path.join(d, "old", x) for x in ("results", "run", "data"))
+            for path in (before, work, data):
+                os.makedirs(path)
+            os.symlink(work, os.path.join(d, "link"))
+            seen = lambda: sorted(os.path.relpath(os.path.join(r, x), d) for r, ds, fs in os.walk(d) for x in ds + fs)
+            was = seen()
+            for home in (work, os.path.join(d, "link"), data, before):
+                with unittest.mock.patch.object(sys, "argv", ["again.py", "HEAD", "--before", before, "--before-work", work, "--data", data, "--work", home]), \
+                        unittest.mock.patch.object(bench, "capture", lambda *a, **k: "a" * 40), unittest.mock.patch.object(bench.signal, "signal"), \
+                        self.assertRaisesRegex(SystemExit, "NOT STARTED: this would write in"):
+                    again.main()
+                self.assertEqual(seen(), was)
+            self.assertRaises(SystemExit, again.refuse_overlap, d, before)  # or hold one of them
+            again.refuse_overlap(os.path.join(d, "older"), os.path.join(d, "old"))
+            # A run that's still going there, or was only a trial, is found out before anything is made too
+            for preset, held, why in (("final", True, "a run is using"), ("try", False, "is only a rehearsal"), ("rehearsal", False, "is only a rehearsal")):
+                bench.write_json(os.path.join(before, "small", "time-hemolith-order_by_id.json"), self.saved("hemolith", "order_by_id", 100) | {"preset": preset})
+                claimed, was = bench.claim(work, True), seen()
+                if not held:
+                    claimed.close()
+                with unittest.mock.patch.object(sys, "argv", ["again.py", "HEAD", "--before", before, "--before-work", work, "--data", data, "--work", os.path.join(d, "new")]), \
+                        unittest.mock.patch.object(bench, "capture", lambda *a, **k: "a" * 40), unittest.mock.patch.object(bench.signal, "signal"), \
+                        self.assertRaisesRegex(SystemExit, "NOT STARTED: .*" + why):
+                    again.main()
+                self.assertEqual(seen(), was)
+                claimed.close()
+
+    def from_start_to_page(self, d, *more, was=100, speeds=lambda db, w: 200 if db == "hemolith" else 100, wrong=()):
+        """Runs all of it, apart from the servers. Returns how it ended, its page and what was timed."""
+        before, commit, timed = os.path.join(d, "old", "results"), "c" * 40, []
+
+        def proofs(b, raw):
+            for db in b.databases():
+                bench.write_json(os.path.join(raw, f"check-{db['name']}.json"), {"wrong": False, "depends_on": b.depends_on("check", db)})
+                bench.write_json(os.path.join(raw, f"safety-{db['name']}.json"), {"ok": True, "depends_on": b.depends_on("safety", db)})
+
+        def result(b, db, w, speed):
+            f = self.saved(db["name"], w, speed)
+            f["measurements"] = [self.saved(db["name"], w, speed, clients=n, wrong=3 if (db["name"], w) in wrong and b.args.preset != "final" else 0)["measurements"][0] for n in (1, 8, 32)]
+            write = {"balance": {"ok": True, "off_by": {}, "read_back": {"wrong": 0}, "unknown_outcomes": 0}} if w in self.spec["writes"] else {}
+            return f | write | {"depends_on": b.depends_on("time", db), "data": b.data_id(), "server_cores": b.args.server_cores, "client_cores": b.args.client_cores,
+                                "preset": b.args.preset, "program": {"id": "x", "commit": commit} if db["name"] == "hemolith" else None}
+
+        def prepare(a, args, c):
+            self.assertEqual(c, commit)
+            b = again.with_args(args)
+            proofs(b, b.raw)
+
+        def time_turn(b, turn, keep_going):
+            for db, ws in turn:
+                timed.extend((db["name"], w) for w in ws)
+                for w in ws:
+                    bench.write_json(b.result_path(db, w), result(b, db, w, speeds(db["name"], w)))
+            return [argparse.Namespace(db=db, workloads=ws, trouble=None) for db, ws in turn]
+
+        bench.write_json(os.path.join(d, "old", "data", "small", "manifest.json"), {})
+        spec = self.spec | {"databases": [x for x in self.spec["databases"] if x["name"] in ("hemolith", "postgres")]}
+        with unittest.mock.patch.object(bench.Bench, "spec", spec), unittest.mock.patch.object(bench, "capture", lambda *a, **k: commit), \
+                unittest.mock.patch.object(again, "prepare", prepare), unittest.mock.patch.object(again.atexit, "register"), unittest.mock.patch.object(bench.signal, "signal"), \
+                unittest.mock.patch.object(bench.Bench, "time_turn", time_turn), unittest.mock.patch.dict(bench.PRESETS), unittest.mock.patch.dict(os.environ), \
+                contextlib.redirect_stdout(io.StringIO()), warnings.catch_warnings(action="ignore", category=ResourceWarning):  # its claims last until it ends
+            old = bench.Bench(argparse.Namespace(**vars(bench.options().parse_args(["time", "--data", os.path.join(d, "old", "data"), "--work", bench.ensure(os.path.join(d, "old", "run")),
+                                                                                     "--results", before, "--preset", "final"])) | {"size": "small"}))
+            proofs(old, old.raw)
+            for db in old.databases():
+                for w in old.workloads(db=db):
+                    bench.write_json(old.result_path(db, w), result(old, db, w, was))
+            with unittest.mock.patch.object(sys, "argv", ["again.py", "HEAD", "--before", before, "--before-work", os.path.join(d, "old", "run"), "--data", os.path.join(d, "old", "data"),
+                                                          "--work", os.path.join(d, "new"), "--no-lock", *more]):
+                try:
+                    code = again.main() or 0
+                except SystemExit as e:
+                    code = e.code
+        return code, bench.text_of(os.path.join(d, "new", commit[:12], "page.md")), timed
+
+    def test_from_start_to_page(self):
+        with tempfile.TemporaryDirectory() as d:
+            code, text, timed = self.from_start_to_page(d)
+            self.assertEqual(code, 0, text)
+            self.assertEqual(len(timed), 16)
+            self.assertIn("Of 39 speeds, 39 are faster and 0 are slower", text)
+            self.assertEqual(self.row(text, "order_by_id, 8")[1:7], ["100", "200", "+100%", "faster", "100", "100"])
+            self.assertIn("5 × 10 s for each figure\n", text)
+            self.assertIn("3 × 5 s or 3 × 10 s for each figure\n", text)
+            self.assertNotIn("Careful", text)
+            self.assertEqual(self.from_start_to_page(d)[2], [])  # and all of that is done, so the next start has nothing to time
+            # With other cores, what's there can't be used. And with no time for new ones, there's nothing to show
+            code, text, timed = self.from_start_to_page(d, "--server-cores", "40-43", "--minutes", "0")
+            self.assertEqual((code, timed), (1, []))
+            self.assertIn("**Only 0 of 39 speeds could be compared.**", text)
+            self.assertIn("- now: there was no time for hemolith: order_by_id\n", text)
+            self.assertEqual(self.row(text, "order_by_id, 8")[1:5], ["100", "–", "–", ""])
+            # Timed on other cores than before, they can't be compared either
+            code, text, timed = self.from_start_to_page(d, "--server-cores", "40-43")
+            self.assertEqual((code, len(timed)), (1, 16))
+            self.assertIn("- hemolith: order_by_id can't be compared, because before and now had different server cores\n", text)
+        with tempfile.TemporaryDirectory() as d:
+            code, text, _ = self.from_start_to_page(d, wrong=[("hemolith", "mixed")])
+            self.assertEqual(code, 1)
+            self.assertIn("- now, void: small, hemolith, mixed: 3 wrong answers\n", text)
+            self.assertEqual(self.row(text, "mixed, 8")[1:5], ["100", "void", "–", ""])
+
+    def test_what_an_earlier_start_left_is_not_taken_for_now(self):
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(bench.PRESETS, again.LENGTHS):
+            benches = {k: Runner.bench(None, d, db="hemolith,postgres", preset=k) for k in ("reads", "writes")}
+            for b in benches.values():
+                b._spec = self.spec
+            files = []
+            for w, b in (("order_by_id", benches["reads"]), ("mixed", benches["writes"])):
+                db = b.databases()[0]
+                bench.write_json(b.result_path(db, w), {"database": "hemolith", "workload": w, "depends_on": b.depends_on("time", db)})
+                files.append(bench.read_json(b.result_path(db, w)))
+            self.assertEqual(again.made_now(benches, files), files)
+            for b in benches.values():
+                b.args.server_cores = "40-43"
+            self.assertEqual(again.made_now(benches, files), [])
 
     def test_nothing_starts_that_would_end_too_late(self):
         with tempfile.TemporaryDirectory() as d, unittest.mock.patch.dict(bench.PRESETS, again.LENGTHS), contextlib.redirect_stdout(io.StringIO()):

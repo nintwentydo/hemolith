@@ -578,3 +578,20 @@ func TestStops(t *testing.T) {
 		t.Fatalf("the disk's figures are %v", *busy)
 	}
 }
+
+func TestWrongAnswerStaysWhenALaterQuestionFails(t *testing.T) {
+	rows := []PoolRow[int64]{{N1: 1}, {N1: 2}}
+	_, wrong, first, _, err := askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", func(_ Client, r PoolRow[int64]) (any, string, error) {
+		if r.N1 == 1 {
+			return 99, "not what it should be", nil
+		}
+		return nil, "", errors.New("connection failed")
+	})
+	if wrong != 1 || first == "" || err == nil {
+		t.Fatalf("%d wrong, the first %q, and the failure is %v", wrong, first, err)
+	}
+	failed := func(Client, PoolRow[int64]) (any, string, error) { return nil, "it says why here too", errors.New("connection failed") }
+	if _, wrong, _, _, _ = askPool([]Client{nil}, rows, t.TempDir(), "order_by_id", failed); wrong != 0 {
+		t.Fatal("a question that got no answer counts as a wrong answer")
+	}
+}

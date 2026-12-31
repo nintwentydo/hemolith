@@ -2293,6 +2293,8 @@ def results_in(raw):
     for f in files:
         proofs = [read_json(p) if os.path.exists(p) else None for p in (os.path.join(raw, f"{step}-{f['database']}.json") for step in ("check", "safety"))]
         f["unproven"] = unproven(f, *proofs, failures, newest)
+        if proofs[0] and f.get("depends_on"):  # older results never kept which questions they were asked, and then the check's own note has to do
+            f["depends_on"].setdefault("answers", (proofs[0].get("depends_on") or {}).get("answers"))
         for m in f["measurements"]:
             m["notes"] = words_for([*f["unproven"], *verdict(m, f.get("balance")).split("; ")])  # worked out again, so a new check also marks older results
     return files, failures, newest
@@ -2300,7 +2302,7 @@ def results_in(raw):
 
 def made_differently(files, now):
     """What each result was made with that isn't what the repo has now, or isn't what most of its neighbours had. One list for each file."""
-    same_for_all = {"data", "preset", "clients", "limit"}  # the rest can differ between databases. `unproven` looks at the program
+    same_for_all = {"data", "answers", "preset", "clients", "limit"}  # the rest can differ between databases. `unproven` looks at the program
     in_repo = {"image", "loading", "settings", "client"}
     made = [(f.get("depends_on") or {}) | {"client": f.get("client")} for f in files]
     out = []
@@ -2309,7 +2311,7 @@ def made_differently(files, now):
         for k in {k for m in made for k in m} - in_repo - {"program"} - ({"options"} if f.get("options") else set()):
             others = [json.dumps(m.get(k), sort_keys=True) for g, m in zip(files, made)
                       if k in same_for_all or (g["database"] == f["database"] and not g.get("options"))]
-            if others and json.dumps(mine.get(k), sort_keys=True) != max(sorted(set(others)), key=others.count):
+            if others and (k != "answers" or k in mine) and json.dumps(mine.get(k), sort_keys=True) != max(sorted(set(others)), key=others.count):
                 odd.add(k)
         out.append(sorted(odd))
     return out
