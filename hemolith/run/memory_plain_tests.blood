@@ -273,9 +273,10 @@ priv fn plain_wait(mut m: Plain, hours: u64) {
 
 /// What [[Changes.earlier]] has to say about a write.
 priv fn plain_earlier(m: Plain, write: WriteKey) -> Result<Earlier, ChangeError> {
-    if write.id.hi & 0xf000 != 0x7000 || (write.id.hi >> 16) / 3_600_000 > m.hour + 24 { return .Err(.BadWriteId) }
+    if write.id.hi & 0xf000 != 0x7000 { return .Err(.BadWriteId) }
     for r in m.replies { if r.saved.write.id == write.id { return .Ok(if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different }) } }
     if m.newest_gone is .Some(last) { if !(write.id.cmp(last) is .Greater) { return .Ok(.Expired) } }
+    if (write.id.hi >> 16) / 3_600_000 > m.hour + 24 { return .Err(.BadWriteId) }
     .Ok(.New)
 }
 
