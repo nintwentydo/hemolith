@@ -109,6 +109,8 @@ priv fn next_reached(mut r: Reach, mut kit: Kit, plan: Plan, far: Far) -> bool n
             touch_slots(r.table, kit.batch.rows)
         } else {
             if r.at + 1 >= r.rows.len() { return false }
+            // Every row from here on would be further away than that.
+            if r.at + 1 == r.level_end && r.hops >= plan.most_hops { return false }
             r.at = r.at + 1
             if r.at == r.level_end {
                 r.level_end = r.rows.len()
@@ -135,7 +137,7 @@ priv fn find_hops(mut r: Reach, mut kit: Kit, plan: Plan) -> Option<u64> needs {
     while true {
         let near_size = r.near.rows.len() - r.near.next
         let far_size = r.far.rows.len() - r.far.next
-        if near_size == 0 || far_size == 0 { return .None }
+        if near_size == 0 || far_size == 0 || hops >= plan.most_hops { return .None }
         hops = hops + 1
         let is_near = is_near_next(mut ends, mut kit, near_size, far_size)?
         // One link joins the two rows, and nothing is shorter than that.
