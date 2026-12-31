@@ -129,8 +129,13 @@ priv fn is_in_use(folder: str) -> bool needs { std.sys.Fs } fails { std.sys.IoEr
 /// Whether all that's there is what a server's folder starts with, and no database. It's only for the message, so it can be wrong.
 priv fn looks_half_made(folder: str) -> bool needs { std.sys.Fs } {
     let there = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return false }
-    for f in there { if !(f.name == "lock" || f.kind == .Dir && (f.name == "users" || f.name == "databases")) { return false } }
-    let databases = std.sys.Fs.list("$folder/databases") catch { std.sys.IoError { .. } => return there.len() > 1 }
+    let has_any = false
+    for f in there {
+        if f.name == "lock" { continue }
+        if f.kind != .Dir || !(f.name == "users" || f.name == "databases") { return false }
+        has_any = true
+    }
+    let databases = std.sys.Fs.list("$folder/databases") catch { e => return has_any && e.kind == .NotFound }
     databases.is_empty()
 }
 
