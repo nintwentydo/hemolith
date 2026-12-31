@@ -158,7 +158,7 @@ def many(base, program):
         return dict(server.passwords)
 
 
-def one_start(base, program, passwords, n):
+def one_start(base, program, passwords, n, how=signal.SIGKILL):
     """How long until it listens, how long until every database can be used, and the most memory it had by then."""
     folder = base / f"start-{n}"
     shutil.copytree(base / "many", folder)
@@ -177,7 +177,8 @@ def one_start(base, program, passwords, n):
             got = c.value("select count(*) as n from T", database=f"d{i}")
             need(got == ROWS, f"database d{i} has {got} rows, and {ROWS} were saved")
         c.close()
-        need(server.stop() == 0, "it didn't stop cleanly")
+        # A clean stop clears twenty logs, which takes longer than all the rest.
+        need(server.stop(how) == (0 if how == signal.SIGTERM else -how), "it didn't stop as it should")
         return listened, took, most
     finally:
         server.__exit__()
@@ -195,7 +196,7 @@ def twenty(base, program, against):
     few = base / "few-files"
     few.write_text(f"#!/bin/sh\nexec prlimit --nofile={2 * 200 + 144 + 4 * (MANY + 48) + 40} {program} \"$@\"\n")
     few.chmod(0o755)
-    one_start(base, few, passwords, "few")
+    one_start(base, few, passwords, "few", signal.SIGTERM)
     middle = {name: tuple(statistics.median(x) for x in zip(*all_of)) for name, all_of in found.items()}
     said = ", ".join(f"{name} listened after {listened * 1000:.0f} ms, had everything open after {took * 1000:.0f} ms, and took {most:.0f} MB" for name, (listened, took, most) in middle.items())
     if against:
