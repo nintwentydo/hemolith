@@ -202,6 +202,10 @@ MISTAKES = [
     ("the server leaves a file open for each line of its log", "hemolith/server/log.blood",
      "    let .Some(poll) = std.mem.take(mut out.poll) else { return true }\n    let has_room = wait_on(mut poll, mut out, log)\n    out.poll = .Some(poll)\n    has_room\n",
      "    let copy = out.poll.clone()\n    let .Some(poll) = copy else { return true }\n    wait_on(mut poll, mut out, log)\n", ("steady.py", "--only", "one by one")),
+    # Only every third, because the engine keeps up to four databases ready, and those must not hide a few that stay open.
+    ("a removed database stays open, now and then", E + "keep.blood",
+     "            if all[i].is_claimed { continue }\n            if best is", "            if all[i].is_claimed || (all[i].is_removed && all[i].number % 3 == 0 && all[i].open.len_linear() > 0) { continue }\n            if best is",
+     ("steady.py", "--only", "one by one")),
     ("following a link misses some", "hemolith/tables/reads.blood",
      "        batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other })\n",
      "        if number % 4 != 0 { batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other }) }\n",

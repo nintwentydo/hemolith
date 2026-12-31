@@ -108,6 +108,58 @@ class Cuts(unittest.TestCase):
         self.assertIn("PROBLEM  cuts broke: only one kind", said.call_args.args[0])
 
 
+class Quick(StandIn):
+    """A server whose change takes as long as it likes. It refuses to drop an index that isn't there."""
+
+    def client(self, *_, **__):
+        return self
+
+    def ask(self, query, **_):
+        if query == "drop index on Item (grade)":
+            raise structure.Refused(404, {"code": "unknown_index", "message": ""})
+        if query == structure.CHANGE:
+            self.is_done = True
+        elif query.startswith("alter table"):
+            self.is_done = False
+        return super().ask(query)
+
+    def send(self, _):
+        self.is_done = True
+        return 200, b"{}"
+
+
+class CutShort(unittest.TestCase):
+    def cut_short(self, takes):
+        """The change takes this share of the time that it took at first. Returns what the check says, and each cut's share."""
+        cuts, first = [], []
+
+        def cut(_server, _id, seconds):
+            first.append(seconds / 0.02)
+            cuts.append(seconds / first[0])
+            return cuts[-1] < takes(len(cuts))
+        with unittest.mock.patch.multiple(structure, Real=Quick, before_and_after=remember, fill=lambda *_: None):
+            try:
+                return structure.cut_short("", types.SimpleNamespace(seed=1, rows=40), cut), cuts
+            except Bad as e:
+                return e, cuts
+
+    def test_five_are_enough_if_three_were_in_time(self):
+        got, cuts = self.cut_short(lambda _: 0.3)
+        self.assertTrue(str(got).startswith("3 of 5 were cut short"), got)
+        self.assertEqual(len(cuts), 5)
+
+    def test_it_goes_on_if_the_change_got_quicker(self):
+        got, cuts = self.cut_short(lambda _: 0.05)
+        self.assertRegex(str(got), "^3 of [0-9]+ were cut short")
+        self.assertGreater(len(cuts), 5)
+        self.assertLess(max(cuts[5:]), 0.1)
+
+    def test_it_gives_up(self):
+        got, cuts = self.cut_short(lambda n: 1 if n < 3 else 0)
+        self.assertIsInstance(got, structure.TooLittle)
+        self.assertEqual(len(cuts), 20)
+
+
 class CarryOn(unittest.TestCase):
     def carry_on(self, enough):
         tried = []

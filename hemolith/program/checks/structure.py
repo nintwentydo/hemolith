@@ -217,8 +217,12 @@ def before_and_after(rows):
 
 
 def cut_short(program, a, cut, sender="ann"):
-    """`cut(server, id, share)` starts the change and cuts it short after that share of the time it takes. It says whether it did."""
-    rows = some_rows(a.rows // 4, random.Random(a.seed))
+    """`cut(server, id, seconds)` starts the change and cuts it short after that long. It says whether it did.
+
+    The change can be much quicker than the first time, so that most of the cuts come too late. Then it goes on, each time sooner than the
+    soonest that was too late, until three were in time. It gives up after four times as many."""
+    rng = random.Random(a.seed)
+    rows = some_rows(a.rows // 4, rng)
     was, now = before_and_after(rows)
     with Real(program).start() as server:
         c = server.client(timeout=300)
@@ -226,12 +230,16 @@ def cut_short(program, a, cut, sender="ann"):
         fill(c, rows)
         began = time.monotonic()
         need(c.ask(CHANGE) and state(c) == now, "the change itself is wrong")
-        took, done = time.monotonic() - began, 0
+        took, done, tried, too_late = time.monotonic() - began, 0, 0, 1.0
         c.ask("alter table Item alter column amount type int, drop unique (name, n); drop index on Item (grade)")
         need(state(c) == was, "changing it back is wrong")
-        for share in (0.02, 0.1, 0.25, 0.4, 0.55):
-            id = uuid7()
-            if cut(server, id, took * share):
+        shares = [0.02, 0.1, 0.25, 0.4, 0.55]
+        while tried < len(shares) or done < 3 and tried < 4 * len(shares):
+            id, share = uuid7(), shares[tried] if tried < len(shares) else too_late * rng.random()
+            tried += 1
+            if not cut(server, id, took * share):
+                too_late = min(too_late, share)
+            else:
                 done += 1
                 need(state(c) == was, "it was cut short, and changed something")
                 need(refused(c, "drop index on Item (grade)").code, "it was cut short, and left an index")
@@ -241,8 +249,8 @@ def cut_short(program, a, cut, sender="ann"):
             need(server.client(sender).send(body(CHANGE, id)) == first, "it got another answer the third time")
             c.ask("alter table Item alter column amount type int, drop unique (name, n); drop index on Item (grade)")
         if done < 3:
-            raise TooLittle(f"only {done} were cut short, so this shows nothing")
-        return f"{done} were cut short, out of about {took:.2f} s"
+            raise TooLittle(f"only {done} of {tried} were cut short, so this shows nothing")
+        return f"{done} of {tried} were cut short, out of about {took:.2f} s"
 
 
 def out_of_time(program, a):
