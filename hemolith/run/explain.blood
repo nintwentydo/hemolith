@@ -44,7 +44,7 @@ priv fn tell_step(p: Plan, t: Telling, mut out: Vec<u8>, step: Step) {
         },
         .Insert(s) => {
             tell_ones(p, t, mut out, s.ones)
-            line(mut out, 0, "Add a row to ${s.table.name}.")
+            line(mut out, 0, "Add a row to ${p.tables[s.table.to_u64()].name}.")
             tell_smalls(p, t, mut out, wanted_values(s.values), 1)
         },
         .Update(s) => {
@@ -58,7 +58,7 @@ priv fn tell_step(p: Plan, t: Telling, mut out: Vec<u8>, step: Step) {
         },
         .Structure(s) => {
             line(mut out, 0, "Change the structure.")
-            for i in 0..s.again.len() { line(mut out, 1, "Check every row of ${s.again[i].name} again.") }
+            for i in 0..s.again.len() { line(mut out, 1, "Check every row of ${p.tables[s.again[i].to_u64()].name} again.") }
         },
     }
 }

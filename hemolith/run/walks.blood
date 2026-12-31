@@ -161,7 +161,10 @@ priv fn walk_failed(mut r: Runner, e: hemolith.graph.Error, at: hemolith.query.S
         .SourceFailed(why) if why.code == TOO_MUCH => out_of_work(mut r),
         .SourceFailed(why) if why.code == STOPPED => give_way(mut r),
         .SourceFailed(why) if why.code == NO_OTHER_END => damaged(mut r),
-        .SourceFailed(why) => read_failed(mut r, ReadError { code: why.code.clone(), at: why.at, detail: why.detail.clone() }),
+        .SourceFailed(why) => {
+            let code = why.code.strip_prefix(FROM_STORAGE) ?? why.code
+            read_failed(mut r, ReadError { code: code.clone(), at: why.at, detail: why.detail.clone() })
+        },
         // The table's own check keeps costs from being missing or below zero.
         .NegativeCost { .. } | .MissingCost { .. } => damaged(mut r),
         .NoSteps | .BrokenSource => broken_storage(mut r),
@@ -175,6 +178,9 @@ priv const STOPPED: str = "stopped"
 
 /// The code of a link that points at nothing, when no step of the request could have deleted the row.
 priv const NO_OTHER_END: str = "no_other_end"
+
+/// Comes before the storage's own codes, so that none of them can be taken for one of these.
+priv const FROM_STORAGE: str = "storage: "
 
 /// How many times a walk reads, or says that it's still busy, before this looks at the clock.
 priv const READS_PER_LOOK: u64 = 64
@@ -218,7 +224,7 @@ priv fn check_read(count: ReadCount, cutoff: Cutoff, row: u64) needs { std.sys.C
 @cold
 priv fn cut_short(row: u64, code: str) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: code.clone(), at: row, detail: "" } }
 
-priv fn source_error(e: ReadError) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: e.code.clone(), at: e.at, detail: e.detail.clone() } }
+priv fn source_error(e: ReadError) -> hemolith.graph.SourceError { hemolith.graph.SourceError { code: "$FROM_STORAGE${e.code}", at: e.at, detail: e.detail.clone() } }
 
 priv fn near_end(found: Routes, way: hemolith.graph.Way) -> LinkEnd { if way is .Out { found.start } else { found.end } }
 

@@ -52,7 +52,10 @@ priv fn mark_changed(mut r: Runner) {
 }
 
 priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
+    let held = r.other_bytes
+    hold_other(mut r, s.values.len() * std.mem.size_of<hemolith.value.Value>())?
     let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
     for _ in 0..s.values.len() { values.push(.Missing) }
     let id: Option<std.Uuid> = .None
@@ -67,19 +70,28 @@ priv fn run_insert(p: Plan, mut r: Runner, s: InsertStep, schema: hemolith.schem
             continue
         }
         let slot = s.order[i].to_u64()
-        let .Some(kind) = s.table.slots[slot] else { fail wrong_kind(mut r) }
+        let .Some(kind) = t.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        let v = cell_value(p, mut r, cell, kind, s.at)?
+        let v = held_value(p, mut r, cell, kind, s.at)?
         values[slot] = v
     }
     if id == Option.Some(std.Uuid.nil()) {
         fail stop(mut r, .NeedsValue, s.at, "The ID is missing. Leave it out, and Hemolith makes one.")
     }
-    write_row(mut r, s.table, values, s.at)?
+    write_row(mut r, t, values, s.at)?
+    r.other_bytes = held
     spend(mut r, 1)?
-    let made = Changes.insert(s.table.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    let made = Changes.insert(t.number, id, r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     mark_changed(mut r)
-    check_new_row(p, mut r, s.table, made.number, made.id)?
+    check_new_row(p, mut r, t, made.number, made.id)?
+}
+
+/// A copy of a value that's about to be written. Its bytes count as memory until whoever asked for it sets
+/// `other_bytes` back. One long parameter can go in thousands of fields.
+priv fn held_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.FieldType, at: hemolith.query.Span) -> hemolith.value.Value needs { std.sys.Clock } fails { Stop } {
+    let size = bytes_of(p, r, cell).len()
+    hold_other(mut r, size)?
+    cell_value(p, mut r, cell, kind, at)?
 }
 
 /// Puts values into row form, in `new_row`.
@@ -141,6 +153,7 @@ priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, a
 }
 
 priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
+    let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
     let found = Matched { numbers: [], ids: [] }
     // Every new row is worked out from the old ones before any of them changes.
@@ -157,7 +170,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
             continue
         }
         let before = mark(r)
-        let made = try changed_row(p, mut r, s, spot)
+        let made = try changed_row(p, mut r, s, t, spot)
         release(mut r, before)
         if made is .Err(_) {
             why = .Some(hold_back(mut r, before)?)
@@ -167,17 +180,17 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         ends.push(bytes.len())
         hold_other(mut r, r.new_row.len() + 32)?
     }
-    check_one(mut r, s.one, found.numbers.len(), "update", s.table.name, s.at)?
+    check_one(mut r, s.one, found.numbers.len(), "update", t.name, s.at)?
     raise(mut r, move why)?
     let from: u64 = 0
     for i in 0..found.numbers.len() {
         r.new_row.clear()
         r.new_row.push_bytes(bytes[from..ends[i]])
         from = ends[i]
-        check_new_row(p, mut r, s.table, found.numbers[i], found.ids[i])?
+        check_new_row(p, mut r, t, found.numbers[i], found.ids[i])?
         spend(mut r, 1)?
         check_time(mut r, 1)?
-        Changes.update(s.table.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+        Changes.update(t.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
     }
     let_go(mut r, bytes.len() + ends.len() * 32)
     if !found.numbers.is_empty() { mark_changed(mut r) }
@@ -185,25 +198,30 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
 }
 
 /// Puts what a row will be into `new_row`.
-priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, spot: Spot) needs { Rows, std.sys.Clock } fails { Stop } {
+priv fn changed_row(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan, spot: Spot) needs { Rows, std.sys.Clock } fails { Stop } {
+    let held = r.other_bytes
+    // The values that stay as they are get copied out of the old row.
+    let old_size = row_at(r, spot.buffer, spot.item).len()
+    hold_other(mut r, old_size + s.values.len() * std.mem.size_of<hemolith.value.Value>())?
     let values: Vec<hemolith.value.Value> = Vec.with_capacity(s.values.len())
     for slot in 0..s.values.len() {
-        let old: hemolith.value.Read<hemolith.value.Value> = if s.values[slot] != NOTHING { .Missing } else { old_value(r, s.table, spot, slot) }
+        let old: hemolith.value.Read<hemolith.value.Value> = if s.values[slot] != NOTHING { .Missing } else { old_value(r, t, spot, slot) }
         match move old {
             .Here(v) => values.push(move v),
             .Missing => values.push(.Missing),
-            .NotYet => values.push(s.table.before[slot].clone()),
+            .NotYet => values.push(t.before[slot].clone()),
             .Damaged => fail damaged(mut r),
         }
     }
     for i in 0..s.order.len() {
         let slot = s.order[i].to_u64()
-        let .Some(kind) = s.table.slots[slot] else { fail wrong_kind(mut r) }
+        let .Some(kind) = t.slots[slot] else { fail wrong_kind(mut r) }
         let cell = eval(p, mut r, s.values[slot])?
-        let v = cell_value(p, mut r, cell, kind, s.at)?
+        let v = held_value(p, mut r, cell, kind, s.at)?
         values[slot] = v
     }
-    write_row(mut r, s.table, values, s.at)?
+    write_row(mut r, t, values, s.at)?
+    r.other_bytes = held
 }
 
 priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.value.Read<hemolith.value.Value> {
@@ -237,15 +255,18 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
     for i in 0..cleared.len() {
         check_time(mut r, 1)?
         for j in 0..s.cleared.len() {
-            let t: view TablePlan = s.cleared[j]
+            let t: view TablePlan = p.tables[s.cleared[j].to_u64()]
             if t.number != cleared[i].table { continue }
             batch.reset(1, BATCH_BYTES)
             Rows.get(t.number, [cleared[i].number], mut batch) catch { e => fail read_failed(mut r, e) }
             if batch.len() != 1 || !batch.is_here(0) { fail broken_storage(mut r) }
+            check_time(mut r, batch.bytes.len() / BYTES_PER_UNIT)?
+            hold_other(mut r, batch.bytes.len())?
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(0))
-            check_time(mut r, batch.bytes.len() / BYTES_PER_UNIT)?
+            check_memory(mut r)?
             check_new_row(p, mut r, t, batch.number(0), batch.id(0))?
+            let_go(mut r, batch.bytes.len())
         }
     }
 }
@@ -274,7 +295,7 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
         },
     }
     mark_changed(mut r)
-    for i in 0..s.again.len() { check_saved_rows(p, mut r, s.again[i])? }
+    for i in 0..s.again.len() { check_saved_rows(p, mut r, p.tables[s.again[i].to_u64()])? }
 }
 
 /// Where in the request the change was that a step belongs to.
@@ -295,13 +316,17 @@ priv fn check_saved_rows(p: Plan, mut r: Runner, t: TablePlan) needs { Rows, std
     while true {
         batch.reset(MOST_ROWS, BATCH_BYTES)
         let more = Rows.scan(t.number, after, mut batch) catch { e => fail read_failed(mut r, e) }
+        let held = batch.bytes.len() + batch.len() * ROW_EXTRA
+        hold_other(mut r, held)?
         for i in 0..batch.len() {
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(i))
+            check_memory(mut r)?
             check_new_row(p, mut r, t, batch.number(i), batch.id(i))?
         }
         spend(mut r, batch.len())?
         check_time(mut r, batch.len() + batch.bytes.len() / BYTES_PER_UNIT)?
+        let_go(mut r, held)
         if !more { return }
         if batch.len() == 0 { fail broken_storage(mut r) }
         after = .Some(batch.number(batch.len() - 1))

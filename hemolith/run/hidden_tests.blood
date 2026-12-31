@@ -472,3 +472,108 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
         }
     }
 }
+
+/// What it takes to refuse a request: how much checking, how often it asks what the login may do, and the refusal.
+priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32]) -> (u64, u64, str) {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0, "") }
+    let asked = std.sync.Atomic.new(0u64)
+    let effort: u64 = 0
+    let _ = check_as(request, text, known, params, 0, true, { need =>
+        let _ = asked.fetch_add(1, .Relaxed)
+        has_number(seen, need.table)
+    }, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
+    (effort, asked.load(.Relaxed), "")
+}
+
+/// Nobody has to see the refusal to learn from it: how long it takes says something too. So this counts the work.
+test "refusing a hidden table takes the same work as refusing one that isn't there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Shop (name text); create table Secret (n int, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Last (n int)")?
+        defer MemoryStore.release(move store)
+        let seen = [number_of_table(store.schema(), "Person"), number_of_table(store.schema(), "Shop"), number_of_table(store.schema(), "Last")]
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        let many = " or 1 = 1".repeat(5_000)
+        let params = Params.new()
+        params.set("hidden_row", .Row { table: .Some("Secret"), id: uid(1) })
+        params.set("absent_row", .Row { table: .Some("Sacret"), id: uid(1) })
+        for (text, there, gone) in [
+            ("select 1 as x from TABLE where false$many", "Secret", "Sacret"),
+            ("select 1 as x from paths(TABLE, 1) where false$many", "Pair", "Pare"),
+            ("insert into TABLE set n = 1; select 1 as x from Person where false$many", "Secret", "Sacret"),
+            ("update TABLE set n = 1 where false$many", "Secret", "Sacret"),
+            ("delete from TABLE where false$many", "Secret", "Sacret"),
+            ("select 1 as x from Person where exists(TABLE)$many", "Secret", "Sacret"),
+            ("select 1 as x from Person where exists(TABLE)$many", "pay", "poy"),
+            ("select 1 as x from Person where exists(TABLE)$many", "friends", "fronds"),
+            ("select 1 as x from Person where $$TABLE is null$many", "hidden_row", "absent_row"),
+            ("select 1 as x from Person; drop table TABLE", "Secret", "Sacret"),
+        ] {
+            let (effort, asked, said) = work_to_refuse(known, text.replace("TABLE", there), params, seen)
+            let (plain_effort, plain_asked, plain_said) = work_to_refuse(known, text.replace("TABLE", gone), params, seen)
+            assert said != ""
+            if effort != plain_effort || asked != plain_asked { dbg("${text[..40]} with $there: $effort and $asked, not $plain_effort and $plain_asked") }
+            assert effort == plain_effort && asked == plain_asked
+            // The words are the same but for the name.
+            assert said.replace(there, gone).replace("Secret", "Sacret") == plain_said
+        }
+    }
+}
+
+test "looking for a hidden name goes just as far as looking for one that isn't there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Person (name text); create table Secret (n int, person references Person inverse pay); create table Pair (a references Person, b references Person, between a and b inverse friends); create table Shop (owner references Person inverse shops)")?
+        defer MemoryStore.release(move store)
+        let schema = structure_of(store)?
+        let text = "select 1 as x from Person"
+        let request = hemolith.query.parse(text)?
+        let params = Params.new()
+        let person = number_of_table(schema, "Person")
+        let q = Asked { request, text, everything: schema, hidden: [number_of_table(schema, "Secret"), number_of_table(schema, "Pair")], may_restructure: false, params, now: 0 }
+        let far: u64 = 0
+        assert find_table(q, "Nothing", mut far) is .None
+        for name in ["Secret", "Pair"] {
+            let looked: u64 = 0
+            assert find_table(q, name, mut looked) is .None
+            assert looked == far
+        }
+        far = 0
+        assert find_way(q, person, "nothing", mut far) is .None
+        for name in ["pay", "friends"] {
+            let looked: u64 = 0
+            assert find_way(q, person, name, mut looked) is .None
+            assert looked == far
+        }
+        // Those that can be seen are found, past the hidden ones too.
+        assert seen_table_named(q, "Shop").is_some() && seen_way(q, person, "shops").is_some()
+        let everyone = Asked { hidden: [], ..q }
+        assert seen_table_named(everyone, "Secret").is_some() && seen_way(everyone, person, "pay") is .Some(.Field(_)) && seen_way(everyone, person, "friends") is .Some(.Pair { .. })
+    }
+}
+
+/// How much checking a delete from `T` counts.
+priv fn effort_of_delete(setup: str, hide: [str]) -> u64 needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let hidden: Vec<u32> = [number_of_table(known.schema, name) for name in hide]
+    let text = "delete from T where true"
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return 0 }
+    let params = Params.new()
+    let q = Asked { request, text, everything: known.schema, hidden, may_restructure: false, params, now: 0 }
+    let c = new_checker(true)
+    assert (try reach(mut c, q, number_of_table(known.schema, "T"), NOWHERE)).is_ok()
+    MOST_EFFORT - c.effort_left
+}
+
+test "how much a delete counts says nothing about hidden tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let seen = "create table T (n int); create table A (t references T on delete cascade); create table B (a references A optional on delete set null)"
+        let secret = "$seen; create table S1 (t references T); create table S2 (a references A, t references T); create table S3 (n int)"
+        let plain = effort_of_delete(seen, [])?
+        assert effort_of_delete(secret, ["S1", "S2", "S3"])? == plain
+        // The same tables do count for someone who can see them.
+        assert effort_of_delete(secret, [])? > plain
+    }
+}

@@ -36,15 +36,39 @@ priv struct Checker {
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
-    /// Tables that a parameter names. The login has to be able to see them.
-    priv mentioned: Vec<u32>,
     /// Why it was refused. Nearly every function here can refuse, and this keeps what they pass back small.
     priv problem: Option<Error>,
     /// Off for tests, which compare every answer with and without shortcuts.
     priv shortcuts: bool,
     /// How much of [[MOST_EFFORT]] is left.
     priv effort_left: u64,
+    /// Long constants that something else in the request could need again.
+    priv copies: Vec<Copied>,
+    /// The tables that have a plan, with the structure as it is for this statement.
+    priv planned: Vec<PlannedTable>,
+    /// What deleting from a table could do, for each table that a statement has deleted from.
+    priv reached: Vec<Reached>,
+    /// Every reference between two tables, in order of `to`. [[reach]] fills it in when `reached` is empty.
+    priv links: Vec<LinkTo>,
 }
+
+/// A long constant that was made from a parameter, or by reading another constant as another type.
+@derive(Copy)
+priv struct Copied { priv from: u32, priv how: Making, priv constant: u32 }
+
+@derive(Copy, Eq)
+priv enum Making { Param, Json, Bytes }
+
+/// A table's number, and where its plan is in `Plan.tables`.
+@derive(Copy)
+priv struct PlannedTable { priv number: u32, priv plan: u32 }
+
+/// `cleared` is the plans of the tables that could have a reference cleared: places in `Plan.tables`.
+priv struct Reached { priv table: u32, priv cleared: Vec<u32> }
+
+/// A field that can point at the rows of table `to`.
+@derive(Copy)
+priv struct LinkTo { priv to: u32, priv table: u32, priv slot: u16 }
 
 priv struct Level {
     priv row: LevelRow,
@@ -112,10 +136,13 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         changed: false,
         needs: [],
         named: [],
-        mentioned: [],
         problem: .None,
         shortcuts,
         effort_left: MOST_EFFORT,
+        copies: [],
+        planned: [],
+        reached: [],
+        links: [],
     }
 }
 
@@ -136,6 +163,9 @@ priv fn take_effort(mut c: Checker, units: u64, at: hemolith.query.Span) fails {
     if units > c.effort_left { fail refuse(mut c, .WorkLimit, at, "There's too much in this request to check at once. Nothing was changed or returned. Split it into smaller ones.") }
     c.effort_left -= units
 }
+
+/// How many bytes of a value count as one comparison, when a check has to read them all.
+priv const BYTES_PER_EFFORT: u64 = 16
 
 /// The words of the request between two places.
 priv fn said(q: Asked, at: hemolith.query.Span) -> str {
@@ -186,18 +216,56 @@ priv fn add_pair(mut c: Checker, op: Op, at: hemolith.query.Span, left: u32, rig
     add_deep(mut c, Node { op, at, reads: std.num.min(a.reads, b.reads), can_fail: can_fail || a.can_fail || b.can_fail, depth: std.num.max(a.depth, b.depth) + 1 })
 }
 
-/// Keeps a value with the plan, and gives its number.
-priv fn add_constant(mut c: Checker, v: hemolith.value.Value) -> u32 {
+/// Keeps a value with the plan, and gives its number. Each copy counts, because a request can need the same
+/// long one many times. That also keeps all of them together far below what a 32-bit place can hold.
+priv fn add_constant(mut c: Checker, v: hemolith.value.Value, at: hemolith.query.Span) -> u32 fails { Stop } {
+    take_effort(mut c, 1 + long_bytes(v) / BYTES_PER_EFFORT, at)?
     let id = c.plan.constants.items.len().to_u32()
     let cell = hold_value(mut c.plan.constants, v)
     c.plan.constants.items.push(cell)
     id
 }
 
-priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft: Soft, at: hemolith.query.Span) -> Found {
-    let held = add_constant(mut c, v)
+/// How many bytes a value has besides its own few, if it's one that can be long.
+priv fn long_bytes(v: hemolith.value.Value) -> u64 {
+    match v {
+        .Text(x) => x.len(),
+        .Bytes(x) => x.len(),
+        .Json(x) => x.text().len(),
+        _ => 0,
+    }
+}
+
+priv fn constant(mut c: Checker, v: hemolith.value.Value, move kind: Type, soft: Soft, at: hemolith.query.Span) -> Found fails { Stop } {
+    let held = add_constant(mut c, v, at)?
     let node = add_node(mut c, .Constant(held), at, NOTHING, false)
     Found { node, kind, is_route: false, soft, at }
+}
+
+/// Constants no longer than this aren't worth remembering.
+priv const SHORT_BYTES: u64 = 64
+
+/// Remembers a constant that was just made, so that the next mention doesn't copy or read it all again. A
+/// request can name one parameter tens of thousands of times, and each value can be a megabyte.
+priv fn note_copy(mut c: Checker, from: u32, how: Making, node: u32) {
+    let .Constant(constant) = c.plan.nodes[node.to_u64()].op else { return }
+    let size = match c.plan.constants.items[constant.to_u64()] {
+        .Text(at) => at.end - at.start,
+        .Bytes(at) => at.end - at.start,
+        .Json(at) => at.end - at.start,
+        _ => 0,
+    }
+    if size.to_u64() > SHORT_BYTES { c.copies.push(Copied { from, how, constant }) }
+}
+
+/// Another mention of a constant that was remembered, or `.None` if there isn't one.
+priv fn made_before(mut c: Checker, from: u32, how: Making, kind: Type, soft: Soft, at: hemolith.query.Span) -> Option<Found> {
+    for i in 0..c.copies.len() {
+        if c.copies[i].from != from || c.copies[i].how != how { continue }
+        let held = c.copies[i].constant
+        return .Some(Found { node: add_node(mut c, .Constant(held), at, NOTHING, false), kind: kind.clone(), is_route: false, soft, at })
+    }
+    .None
 }
 
 /// Copies a value into a list of kept ones, without adding it to the list's items.
@@ -227,13 +295,13 @@ priv fn hold_bytes(mut h: Held, bytes: [u8]) -> Stretch {
 }
 
 /// The field of a table as the plan knows it.
-priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 {
+priv fn plan_field(mut c: Checker, table: u32, f: hemolith.schema.Field) -> u32 fails { Stop } {
     for i in 0..c.plan.fields.len() {
         let known: view PlanField = c.plan.fields[i]
         // An earlier step of the request could have changed its type.
         if known.slot == f.slot && known.table == table && known.kind == f.kind { return i.to_u32() }
     }
-    let before = add_constant(mut c, f.before)
+    let before = add_constant(mut c, f.before, NOWHERE)?
     c.plan.fields.push(PlanField { table, slot: f.slot, kind: f.kind.clone(), before })
     c.plan.fields.len().to_u32() - 1
 }

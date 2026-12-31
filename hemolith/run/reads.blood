@@ -222,7 +222,7 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
         .Some(.Between { a, b, .. }) => (a, b, true),
         .None => fail refuse(mut c, .BadEnds, name.span, "${t.name} doesn't say which two fields are its ends, so there's nothing to follow. Declare them with from a to b."),
     }
-    let (.Some(start), .Some(end)) = (link_end(mut c, q, t.number, first), link_end(mut c, q, t.number, second)) else {
+    let (.Some(start), .Some(end)) = (link_end(mut c, q, t.number, first)?, link_end(mut c, q, t.number, second)?) else {
         fail refuse(mut c, .BadEnds, name.span, "${t.name} has an end that isn't a reference to one table.")
     }
     if hides(q, start.table) || hides(q, end.table) { fail out_of_sight(mut c, q, name.span) }
@@ -238,8 +238,8 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     .Routes(Routes { ask, table: t.number, start, end, both_ways, cost: cost_field, starts: NOTHING, ends: NOTHING, at: name.span })
 }
 
-priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> {
-    let .Some((field, index)) = link_field(mut c, q, table, slot) else { return .None }
+priv fn link_end(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<LinkEnd> fails { Stop } {
+    let .Some((field, index)) = link_field(mut c, q, table, slot)? else { return .None }
     .Some(LinkEnd { field, table: end_table(c.plan, field), index })
 }
 
@@ -257,7 +257,7 @@ priv fn cost_at(mut c: Checker, q: Asked, t: hemolith.schema.Table, name: hemoli
     if !held {
         fail refuse(mut c, .BadCost, name.span, "cheapest needs a cost that's always there and never negative. Make '${f.name}' a required int with check (${f.name} >= 0).")
     }
-    plan_field(mut c, t.number, f)
+    plan_field(mut c, t.number, f)?
 }
 
 /// Whether a check plainly says a field is zero or more, such as `cost >= 0` or `0 < cost and ...`.

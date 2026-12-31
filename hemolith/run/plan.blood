@@ -20,6 +20,7 @@ priv struct Plan {
     priv smalls: Vec<Small>,
     priv loops: Vec<Loop>,
     priv totals: Vec<PlanTotal>,
+    priv tables: Vec<TablePlan>,
 }
 
 @derive(Copy)
@@ -247,7 +248,8 @@ priv struct ReadStep {
 
 priv struct InsertStep {
     priv ones: Vec<u32>,
-    priv table: TablePlan,
+    /// A place in `Plan.tables`.
+    priv table: u32,
     priv id: Option<u32>,
     /// One for each slot of a row: a node, or [[NOTHING]] for a slot that no field has.
     priv values: Vec<u32>,
@@ -259,7 +261,8 @@ priv struct InsertStep {
 
 priv struct UpdateStep {
     priv ones: Vec<u32>,
-    priv table: TablePlan,
+    /// A place in `Plan.tables`.
+    priv table: u32,
     priv one: bool,
     priv body: u32,
     /// One for each slot of a row: a node, or [[NOTHING]] for a field that stays as it is.
@@ -274,8 +277,8 @@ priv struct DeleteStep {
     priv table: u32,
     priv one: bool,
     priv body: u32,
-    /// The tables that can have a reference cleared, and need checking again.
-    priv cleared: Vec<TablePlan>,
+    /// The tables that can have a reference cleared, and need checking again: places in `Plan.tables`.
+    priv cleared: Vec<u32>,
     priv at: hemolith.query.Span,
 }
 
@@ -287,6 +290,8 @@ priv struct TablePlan {
     priv slots: Vec<Option<hemolith.value.FieldType>>,
     /// What a row has in each slot if it's older than the field. As long as `slots`.
     priv before: Vec<hemolith.value.Value>,
+    /// The constant that each slot of a new row starts with, as a node. Also as long as `slots`.
+    priv starts: Vec<u32>,
     priv required: Vec<RequiredField>,
     priv checks: Vec<PlanCheck>,
 }
@@ -299,8 +304,8 @@ priv struct PlanCheck { priv condition: u32, priv text: str }
 priv struct StructureStep {
     priv next: hemolith.schema.Schema,
     priv steps: Vec<hemolith.schema.Step>,
-    /// Tables whose rows have to pass their checks again.
-    priv again: Vec<TablePlan>,
+    /// Tables whose rows have to pass their checks again: places in `Plan.tables`.
+    priv again: Vec<u32>,
     /// Steps that would lose data, and whose statement doesn't say `with data`.
     priv unsaid: Vec<Unsaid>,
     /// Where each change was in the request.
@@ -311,7 +316,7 @@ priv struct StructureStep {
 priv struct Unsaid { priv table: u32, priv what: str, priv at: hemolith.query.Span }
 
 priv fn new_plan() -> Plan {
-    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], totals: [] }
+    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], totals: [], tables: [] }
 }
 
 /// Whether two expressions mean the same thing, wherever they were in the request, which is `text`.
@@ -323,7 +328,8 @@ priv fn same(p: Plan, text: [u8], a: u32, b: u32) -> bool {
     let x = p.nodes[a.to_u64()].op
     let y = p.nodes[b.to_u64()].op
     match (x, y) {
-        (.Constant(m), .Constant(n)) => same_constant(p, m, n) && same_sent(text, p.nodes[a.to_u64()].at, p.nodes[b.to_u64()].at),
+        // Two values can be a megabyte each, so where they came from is asked first.
+        (.Constant(m), .Constant(n)) => same_sent(text, p.nodes[a.to_u64()].at, p.nodes[b.to_u64()].at) && same_constant(p, m, n),
         (.Row(m), .Row(n)) => m == n,
         (.Own { level: l, field: f }, .Own { level: m, field: g }) => l == m && same_field(p, f, g),
         (.OwnId(m), .OwnId(n)) => m == n,

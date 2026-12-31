@@ -85,6 +85,24 @@ test "a walk is refused if the highest row number can't be read" {
     }
 }
 
+test "a storage error is never taken for one of the walk's own reasons to stop" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into Road set a = one(Spot where n = 0), b = one(Spot where n = 1), far = 1, words = ''", Params.new(), anything) == "changed 1 "
+        for code in [TOO_LATE, TOO_MUCH, STOPPED, NO_OTHER_END, "$FROM_STORAGE$TOO_MUCH"] {
+            for op in [TablesOp.Links, .Targets, .Get] {
+                reset_watch(watch)
+                fail_read(watch, op, 1, ReadError { code: code.clone(), at: 4 })
+                let .Err(e) = try send_watched(store, watch, if op is .Targets { "select hops from reachable(Road)" } else { "select hops from cheapest(Road, far) where hops = 1" }, PLENTY, anything) else { assert false; return }
+                assert e.kind == Error.Kind.Storage(code.clone())
+            }
+        }
+    }
+}
+
 test "nobody hears a refusal until what it was based on is saved" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with(FAILING_SETUP)?

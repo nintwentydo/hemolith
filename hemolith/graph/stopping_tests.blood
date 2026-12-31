@@ -66,8 +66,8 @@ priv fn first_step(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u6
 /// The same until there are no more answers.
 priv fn calls_to_the_end(source: SortedLinks, ask: Ask, starts: Vec<u64>, ends: Vec<u64>) -> u64 {
     let asked = std.sync.Atomic.new(0u64)
-    let answers = every_step(source, ask, starts, ends, asked) catch { _ => 0 }
-    assert answers > 0
+    let went = try every_step(source, ask, starts, ends, asked)
+    assert went is .Ok(answers) && answers > 0
     asked.load(.Relaxed)
 }
 

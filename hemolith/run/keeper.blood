@@ -115,7 +115,20 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
     let cells: Vec<Cell> = Vec.with_capacity(k.cells.len())
     for row in rows {
         let at = row.to_u64() * k.stride
-        for i in at..at + k.stride { cells.push(pack(h, mut packed, from, k.cells[i])) }
+        let first = cells.len()
+        let had = packed.bytes.len()
+        for i in 0..k.stride {
+            // As in [[keep_row]], sorting by a column shares its copy.
+            if i >= k.width && p.nodes[order[i - k.width].value.to_u64()].op is .Heading(column) {
+                let shared = cells[first + column.to_u64()]
+                cells.push(shared)
+                continue
+            }
+            cells.push(pack(h, mut packed, from, k.cells[at + i]))
+        }
+        pay_for_bytes(mut r, packed.bytes.len() - had)?
+        // Both copies are there until the end.
+        if bytes_held(r) + weight(h) + weight(packed) + cells.len() * std.mem.size_of<Cell>() > r.memory { fail out_of_memory(mut r) }
     }
     h.bytes.truncate(from.bytes)
     h.bytes.push_bytes(packed.bytes)

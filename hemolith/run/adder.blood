@@ -58,7 +58,8 @@ priv fn add_cell(mut a: Adder, p: Plan, mut r: Runner, cell: Cell) needs { std.s
             }
             a.best = cell
             let_go(mut r, a.best_bytes.len())
-            a.best_bytes.clear()
+            // A long value's room isn't kept for a short one, because only the length is counted.
+            if a.best_bytes.cap() / 2 > size { a.best_bytes = Vec.with_capacity(size) } else { a.best_bytes.clear() }
             a.best_bytes.push_bytes(bytes_of(p, r, cell))
             hold_other(mut r, a.best_bytes.len())?
         },
@@ -116,13 +117,20 @@ priv fn small_total(mut r: Runner, a: Adder, places: Places, at: hemolith.query.
         .Err(.Sum(e)) => fail sum_refused(mut r, e, places is .Fixed(_), at),
         .Ok(v) => match a.what {
             .Min | .Max => match a.best {
-                .Text(_) => .Text(hold_bytes(mut r.short, a.best_bytes)),
-                .Bytes(_) => .Bytes(hold_bytes(mut r.short, a.best_bytes)),
+                .Text(_) => .Text(hold_best(mut r, a)?),
+                .Bytes(_) => .Bytes(hold_best(mut r, a)?),
                 other => other,
             },
             _ => settle_number(mut r, v, places, at)?,
         },
     }
+}
+
+priv fn hold_best(mut r: Runner, a: Adder) -> Stretch fails { Stop } {
+    if !has_place(r.short.bytes.len(), a.best_bytes.len()) { fail out_of_memory(mut r) }
+    let kept = hold_bytes(mut r.short, a.best_bytes)
+    check_memory(mut r)?
+    kept
 }
 
 /// What a total's set and its best value take, to be given back once the total is done with.

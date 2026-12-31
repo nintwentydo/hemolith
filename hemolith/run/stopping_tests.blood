@@ -303,16 +303,16 @@ priv fn encode_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { R
     }
 }
 
-/// Five rows that all link to each other, with a way out and a way in. There are enough links for a route of 21
-/// from row 0 to row 1, but none that uses each only once. After a few reads the walk has every link, and then it
-/// tries millions of ways through them.
+/// Rows 0 to 4 all link to each other, with a way out after row 4 and a way in before row 0. There are enough
+/// links for a route of 21 from row 0 to row 1, but none that uses each only once. After a few reads the walk has
+/// every link, and then it tries millions of ways through them.
 priv fn no_way_through() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let store = store_with("create table Spot (n int unique); create table Way (a references Spot, b references Spot, from a to b)")?
     let fill: Vec<str> = ["insert into Spot set n = $i" for i in 0..9u64]
-    let ends: Vec<(u64, u64)> = [(4, 5), (5, 6), (6, 1), (7, 8), (8, 0)]
-    for a in [0u64, 2, 3, 4, 7] { for b in [0u64, 2, 3, 4, 7] { if a != b { ends.push((a, b)) } } }
+    let ends: Vec<(u64, u64)> = [(4, 5), (5, 6), (7, 8), (8, 0)]
+    for a in 0..5u64 { for b in 0..5u64 { if a != b { ends.push((a, b)) } } }
     for (a, b) in ends { fill.push("insert into Way set a = one(Spot where n = $a), b = one(Spot where n = $b)") }
-    assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 34")
+    assert say(store, std.text.join(fill, "; "), Params.new(), anything).starts_with("changed 33")
     store
 }
 
@@ -342,6 +342,11 @@ test "a walk that has read everything can still be stopped" {
         let said = limited(store, text, limits)
         if said != "time_limit" { dbg(said.clone()) }
         assert said == "time_limit"
+        // However fast the computer is, it looks at the clock all the way through.
+        let before = std.sys.Clock.now()
+        assert limited(store, text, Limits { until: .Some(std.u64.MAX), work: 3_000_000, ..PLENTY }) == "work_limit"
+        let looks = std.sys.Clock.now() - before
+        assert looks > 20
     }
 }
 
@@ -493,6 +498,20 @@ test "the cost of a link that leads nowhere isn't read" {
         defer MemoryStore.release(move other)
         // Links 5, 15 and 25 cost 125, 115 and 105. Nothing can be divided by 105 less 105.
         assert say(other, "$before; $ask; $after", params, anything).starts_with("divide_by_zero")
+    }
+}
+
+test "costs that nobody asked for are the storage's mistake" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let store = store_with(ROADS)?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into Road set a = one(Spot where n = 0), b = one(Spot where n = 1), far = 7, words = ''", Params.new(), anything) == "changed 1 "
+        let text = "select sum(far from edges) as cost from cheapest(Road, far) where start.n = 0"
+        assert send_cut(store, watch, text, .None) == "cost | 7"
+        give_twice(watch)
+        assert send_cut(store, watch, text, .None) == "nothing changed: broken_storage"
     }
 }
 

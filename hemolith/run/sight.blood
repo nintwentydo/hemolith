@@ -23,21 +23,60 @@ priv fn seen_table(q: Asked, number: u32) -> Option<view hemolith.schema.Table> 
     q.everything.table(number)
 }
 
+// These two go past a hidden table as if it weren't there. Finding it first and then leaving it out would give
+// the same answer sooner, and a request can ask thousands of times.
+
 priv fn seen_table_named(q: Asked, name: str) -> Option<view hemolith.schema.Table> from { q } {
-    let .Some(t) = q.everything.table_named(name) else { return .None }
-    if hides(q, t.number) { return .None }
-    .Some(t)
+    let looked: u64 = 0
+    find_table(q, name, mut looked)
 }
 
 /// What a table's name for a way back stands for.
 priv fn seen_way(q: Asked, table: u32, name: str) -> Option<hemolith.schema.Inverse> {
-    let way = q.everything.inverse(table, name)?
-    let through: u32 = match way {
-        .Field(link) => link.table,
-        .Pair { table: links, .. } => links,
+    let looked: u64 = 0
+    find_way(q, table, name, mut looked)
+}
+
+/// `looked` goes up by one for each table, and by one more if it can be seen.
+priv fn find_table(q: Asked, name: str, mut looked: u64) -> Option<view hemolith.schema.Table> from { q } {
+    let next: u64 = 0
+    for t in q.everything.tables() {
+        looked += 1
+        if skips(q, t.number, mut next) { continue }
+        looked += 1
+        if t.name == name { return .Some(t) }
     }
-    if hides(q, through) { return .None }
-    .Some(way)
+    .None
+}
+
+/// Whether to go past a table without looking at its names. `next` is a place in the hidden ones, which are in the
+/// same order as the tables.
+@inline
+priv fn skips(q: Asked, table: u32, mut next: u64) -> bool {
+    while next < q.hidden.len() && q.hidden[next] < table { next += 1 }
+    next < q.hidden.len() && q.hidden[next] == table
+}
+
+/// `looked` goes up by one for each table, and by one more if it can be seen.
+priv fn find_way(q: Asked, table: u32, name: str, mut looked: u64) -> Option<hemolith.schema.Inverse> {
+    let next: u64 = 0
+    for t in q.everything.tables() {
+        looked += 1
+        if skips(q, t.number, mut next) { continue }
+        looked += 1
+        if t.ends is .Some(.Between { a, b, inverse: .Some(own) }) {
+            if own == name {
+                // Both ends point to the same table, so either one will do.
+                if t.field(a) is .Some(f) { if reaches(f.kind, table) { return .Some(.Pair { table: t.number, a, b }) } }
+            }
+        }
+        for f in t.fields {
+            if f.inverse is .Some(own) {
+                if own == name && reaches(f.kind, table) { return .Some(.Field(hemolith.schema.Link { table: t.number, slot: f.slot })) }
+            }
+        }
+    }
+    .None
 }
 
 /// The names of every table, for a suggestion.
@@ -85,7 +124,8 @@ priv fn out_of_sight(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop 
 
 // --- Who may do what ---
 
-/// The tables that a login can't use at all. Someone who can change the structure can see all of it.
+/// The tables that a login can't use at all, for one that can't change the structure. Someone who can do that can
+/// see all of it.
 priv fn hidden_tables(s: hemolith.schema.Schema, may: Need -> bool) -> Vec<u32> {
     let hidden: Vec<u32> = []
     for t in s.tables() { if !sees(t.number, may) { hidden.push(t.number) } }
@@ -94,7 +134,7 @@ priv fn hidden_tables(s: hemolith.schema.Schema, may: Need -> bool) -> Vec<u32> 
 
 priv fn sees(table: u32, may: Need -> bool) -> bool {
     for action in [Action.Read, .Add, .Change, .Delete] { if may(Need { action, table }) { return true } }
-    may(Need { action: .Structure, table: 0 })
+    false
 }
 
 priv fn first_refused(needs: Vec<Need>, may: Need -> bool) -> Option<Need> {
