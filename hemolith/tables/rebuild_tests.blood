@@ -151,7 +151,7 @@ priv fn number_pairs() -> Vec<(hemolith.schema.NewType, hemolith.schema.NewType,
 test "rebuild: a number turns into another type exactly, or its row is named" {
     let pairs = number_pairs()
     for p in 0..pairs.len() {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             let cases = pairs[p].2
             let field = hemolith.schema.NewField { name: "v", kind: pairs[p].0.clone(), optional: true }
             let wanted: Vec<str> = []
@@ -200,7 +200,7 @@ test "rebuild: a number turns into another type exactly, or its row is named" {
 }
 
 test "rebuild: a row from before a field gets what the field said it had, in the new type" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -236,7 +236,7 @@ priv fn choice_in(s: hemolith.schema.Schema, table: str, field: str, choice: u16
 }
 
 test "rebuild: an enum field that's required now can't be missing" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
         let db = database_of([new_table("T", [size], [], .None)])?
         defer db.close()
@@ -248,7 +248,7 @@ test "rebuild: an enum field that's required now can't be missing" {
 }
 
 test "rebuild: rows keep their choice when the choices are put in another order" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
         let db = database_of([new_table("T", [size], [], .None), new_index("T", ["size"])])?
         defer db.close()
@@ -264,7 +264,7 @@ test "rebuild: rows keep their choice when the choices are put in another order"
 }
 
 test "rebuild: choices go by their numbers, even when the same change gives one the name of another" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
         let db = database_of([new_table("T", [size], [], .None), new_index("T", ["size"])])?
         defer db.close()
@@ -284,7 +284,7 @@ test "rebuild: choices go by their numbers, even when the same change gives one 
 }
 
 test "rebuild: a refusal counts every row, names the lowest IDs, and is the first that applies" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([
             new_table("A", [int_field("n"), int_field("k"), text_field("t"), ref_field("to", ["A", "B"], .Restrict)], [], .None),
             new_table("B", [int_field("n"), text_field("t")], [], .None),
@@ -332,7 +332,7 @@ test "rebuild: a refusal counts every row, names the lowest IDs, and is the firs
 }
 
 /// A table where each field is one that some change makes stricter, with rows from before most of the fields and after.
-priv fn stricter_ones() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn stricter_ones() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None), new_table("T", [int_field("first")], [], .None)])?
     errdefer db.close()
     {
@@ -377,7 +377,7 @@ test "rebuild: only fields that ask for more than before are looked at, and each
         // By itself, and with a rule that asks for a look at the rows without saying at what.
         for with_check in [false, true] {
             if with_check && i + 1 == cases.len() { continue }
-            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
                 let db = stricter_ones()?
                 defer db.close()
                 let s = db.open_session()?
@@ -391,7 +391,7 @@ test "rebuild: only fields that ask for more than before are looked at, and each
 }
 
 test "rebuild: both ends of a link can still be found from the other side when the ends change, and the last field is one of them" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let from: hemolith.schema.NewEnds = .From { start: "a", end: "b" }
         let between: hemolith.schema.NewEnds = .Between { a: "a", b: "b" }
         let db = database_of([
@@ -416,7 +416,7 @@ test "rebuild: both ends of a link can still be found from the other side when t
 }
 
 test "rebuild: a new field counts as what the same list says older rows have" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -432,7 +432,7 @@ test "rebuild: a new field counts as what the same list says older rows have" {
 }
 
 test "rebuild: a row that would be too long to save is named, and isn't cut short" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [text_field("a"), text_field("b"), int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -459,7 +459,7 @@ test "rebuild: a row that would be too long to save is named, and isn't cut shor
 }
 
 test "rebuild: a file in the database's folder that isn't the database's stays the same, whether an index is built or refused" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -491,7 +491,7 @@ priv fn a_kind(schema: hemolith.schema.Schema, choice: u16) -> hemolith.value.Va
 priv fn drop_kind(choice: u64) -> hemolith.schema.Change { .DropChoice { of: .Named("Kind"), choice: "c$choice" } }
 
 test "rebuild: rows that lost different things are each told by the step that took it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let kinds: Vec<str> = ["c$i" for i in 0..60u64]
         let db = database_of([.CreateType { name: "Kind", choices: kinds }, new_table("Other", [kind_field("k")], [], .None), new_table("T", [kind_field("a"), int_field("n"), kind_field("b")], [], .None)])?
         defer db.close()

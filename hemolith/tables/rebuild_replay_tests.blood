@@ -107,7 +107,7 @@ priv fn long_log() -> Options {
 priv const ALL: u64 = 36
 
 /// What's there after each request, and which requests changed the structure.
-priv fn quiet_run(seed: u64) -> (Vec<Vec<(u64, u64, u64)>>, Vec<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+priv fn quiet_run(seed: u64) -> (Vec<Vec<(u64, u64, u64)>>, Vec<bool>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
     create("/db", long_log())?
     let db = open("/db", long_log())?
     defer db.close()
@@ -127,7 +127,7 @@ priv fn quiet_run(seed: u64) -> (Vec<Vec<(u64, u64, u64)>>, Vec<bool>) needs { s
 }
 
 /// Runs the first `count` requests, and loses the tidy-up after the last one. True if there was one to lose.
-priv fn run_and_lose(seed: u64, count: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Holdout } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn run_and_lose(seed: u64, count: u64) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Holdout, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     create("/db", long_log())?
     let db = open("/db", long_log())?
     defer db.close()
@@ -151,11 +151,11 @@ priv fn run_and_lose(seed: u64, count: u64) -> bool needs { std.sys.Fs, std.sys.
 }
 
 test "rebuild replay: doing random slow changes again from the log gives the same bytes in every tree" (seed: u64) {
-    let (prints, reshaped) = provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } { quiet_run(seed)? }
+    let (prints, reshaped) = provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { quiet_run(seed)? }
     let again: u64 = 0
     for i in 0..ALL {
         if !reshaped[i] { continue }
-        provide { std.sys.MemFs, HoldingOut, HeldFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, HoldingOut, HeldFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             if run_and_lose(seed, i + 1)? { again += 1 }
             let db = open("/db", long_log())?
             defer db.close()

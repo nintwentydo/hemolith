@@ -32,7 +32,7 @@ priv fn lock_folder(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Error
 }
 
 /// Makes the small database if it isn't there, and the folder too. It holds nothing at first.
-priv fn make_own(folder: str, options: Options) needs { std.sys.Fs } fails { Error } {
+priv fn make_own(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let made = try hemolith.store.create(own_folder(folder), own_options(options))
     // If there's no database, a file of someone else's is in the way.
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere || !is_there("${own_folder(folder)}/data")? { fail own_error(e) } }
@@ -80,7 +80,7 @@ priv fn parent_of(folder: str) -> str {
     folder[0..at].clone()
 }
 
-priv fn open_own(folder: str, options: Options) -> Own needs { std.sys.Fs } fails { Error } {
+priv fn open_own(folder: str, options: Options) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options(options)) { mut w, s, r => put_again(mut w, s, r.bytes)? }
     match move opened {
         .Ok(store) => Own { store: move store },

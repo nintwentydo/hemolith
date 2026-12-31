@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 test "ordinary: rows are there after opening again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let ids: Vec<std.Uuid> = []
         {
@@ -90,7 +90,7 @@ test "ordinary: a database has the same ID as its data file, whoever chose it" {
 }
 
 test "ordinary: making a database where there is one leaves everything in it alone" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for is_tidied in [false, true] {
             let folder = "/db$is_tidied"
             create(folder, small())?

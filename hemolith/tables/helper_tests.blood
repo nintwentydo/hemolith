@@ -206,7 +206,7 @@ fn Dice.pick(mut d: Dice, n: u64) -> u64 {
 fn Dice.chance(mut d: Dice, percent: u64) -> bool { d.pick(100) < percent }
 
 /// A new database with these tables in it. It has to be closed.
-priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn database_of(changes: [hemolith.schema.Change]) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     create("/db", small())?
     let db = open("/db", small())?
     errdefer db.close()
