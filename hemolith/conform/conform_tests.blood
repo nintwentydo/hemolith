@@ -48,6 +48,9 @@ test "a database that can't be opened leaves the old one alone, and says why" {
         (table.clone(), "{\"U\":[{$row,\"n\":1,\"d\":0.5}]}", "bad_value"),
         (table.clone(), "{\"U\":[{$row,\"n\":1,\"t\":\"019b0000-0000-7000-8000-000000000001\"}]}", "bad_value"),
         (table.clone(), "{\"U\":[{$row,\"n\":1,\"t\":{\"table\":\"V\",\"id\":\"019b0000-0000-7000-8000-000000000001\"}}]}", "missing_row"),
+        // A reference is a table and an ID. Leaving out the third thing quietly would load something else than what was sent.
+        (table.clone(), "{\"U\":[{$row,\"n\":1,\"t\":{\"table\":\"U\",\"id\":\"019b0000-0000-7000-8000-000000000001\",\"more\":3}}]}", "bad_value"),
+        (table.clone(), "{\"U\":[{$row,\"n\":1,\"t\":{\"table\":\"U\"}}]}", "bad_value"),
         (table.clone(), "{\"U\":[{$row,\"n\":1},{$row,\"n\":2}]}", "id_taken"),
         (table.clone(), "{\"U\":[{$row,\"n\":1},{\"id\":\"019b0000-0000-7000-8000-000000000002\",\"n\":1}]}", "unique_clash"),
         // JSON that a reader could give back as something else.
