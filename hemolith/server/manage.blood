@@ -9,27 +9,26 @@ priv struct ReadyToManage { priv wanted: hemolith.wire.Manage, priv name: str, p
 priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let left = false
+    let body = std.bytes.Bytes.new()
     // These share the limit on how many requests run at once.
-    let done: Result<hemolith.wire.Managed, Refusal> = if take_room(mut room, .Query, "", std.u64.MAX, shared) is .Some(e) { .Err(Refusal { status: status_of(e.refusal()), error: e }) } else {
-        manage(ready, shared.settings.turn_wait_ms * MS) {
+    let refused: Option<Refusal> = if take_room(mut room, .Query, "", std.u64.MAX, shared) is .Some(e) { .Some(Refusal { status: status_of(e.refusal()), error: e }) } else {
+        let done = manage(ready, shared.settings.turn_wait_ms * MS, { =>
             if phase(shared) >= STOPPING { .Some(Refusal { status: 503, error: server_stopping() }) }
             else if !still_waits(fd, mut c) { left = true; .Some(Refusal { status: 0, error: client_left() }) }
             else { .None }
+        }, { managed => write_answer(managed, mut body, mut room, shared) })
+        match move done {
+            // A list, or a change of databases. That change has been made by now, but its answer is always short, so there's room for it.
+            .Ok(managed) => if body.is_empty() { write_answer(managed, mut body, mut room, shared) } else { .None },
+            .Err(why) => .Some(why),
         }
     }
-    let body = std.bytes.Bytes.new()
-    let refused: Option<Refusal> = match move done {
-        .Ok(managed) => { hemolith.wire.push_managed(mut body, managed); .None },
-        .Err(r) => .Some(r),
-    }
-    let fits = hold_answer(mut room, body.cap(), shared)
-    if !fits && only_looks(ready.wanted) {
-        let why = no_room_for_answer(body.cap(), shared.settings)
-        refused = .Some(Refusal { status: status_of(why.refusal()), error: why })
+    if refused.is_some() {
+        // Saving can fail once the answer is there.
         body = std.bytes.Bytes.new()
+        let _ = hold_answer(mut room, 0, shared)
     }
-    // A change has been made by now, so its answer can't be refused. If there's no room, it keeps its turn until it has gone.
-    if fits || refused.is_some() { give_back(mut room, shared) }
+    give_back(mut room, shared)
     let worked = refused.is_none()
     match refused {
         .None => {
@@ -52,13 +51,24 @@ priv fn run_managing(fd: std.os.Fd, mut c: Conn, move ready: ReadyToManage, mut 
     ready.keep
 }
 
+/// Writes an answer into `body` and makes room for it, or says why there's none.
+priv fn write_answer(managed: hemolith.wire.Managed, mut body: std.bytes.Bytes, mut room: Room, shared: Shared) -> Option<Refusal> {
+    hemolith.wire.push_managed(mut body, managed)
+    if hold_answer(mut room, body.cap(), shared) { return .None }
+    let why = no_room_for_answer(body.cap(), shared.settings)
+    .Some(Refusal { status: status_of(why.refusal()), error: why })
+}
+
 /// Does what's asked for, or says why not. A change waits for its turn for up to `wait_ns`.
+///
+/// **`write` gets the answer to a change of users or roles before it's saved,** and can still refuse. Removing a manager can have a very
+/// long answer, and without room for that nothing changes.
 ///
 /// `stop` is asked once a change has its turn and before anything happens, and around the work that comes before that. A client that gave up on a new password
 /// may have asked for another one since. If this one still went ahead, it could come second, and the password that
 /// the client has would stop working.
-priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) -> Result<hemolith.wire.Managed, Refusal>
-    needs { Management, std.sys.Clock, std.sys.Random } {
+priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>, write: |hemolith.wire.Managed| -> Option<Refusal>)
+    -> Result<hemolith.wire.Managed, Refusal> needs { Management, std.sys.Clock, std.sys.Random } {
     let answer: Result<hemolith.wire.Managed, Refusal> = .Err(refusal(503, .Broken, "no_users", "The server couldn't get at its users. This request did nothing."))
     Management.with_users() { users =>
         // Before it waits, or someone who can't change anything could still hold up everyone who can.
@@ -72,7 +82,7 @@ priv fn manage(ready: ReadyToManage, wait_ns: u64, stop: || -> Option<Refusal>) 
                 else if (try settle(users)) is .Err(why) { .Err(why) }
                 else if only_looks(ready.wanted) { look_at(users) { s => try look(s, ready) } }
                 else if changes_databases(ready.wanted) { try change_databases(users, ready) }
-                else { change_users(users) { mut s => try edit(mut s, ready) } }
+                else { change_users(users) { mut s => try edit_and_write(mut s, ready, write) } }
             }
         }
     }
@@ -155,6 +165,14 @@ priv fn settle_users() -> bool needs { Management, std.sys.Clock } {
 }
 
 // --- Users and roles ------------------------------------------------------------------------------
+
+/// Does [[edit]] and gives `write` the answer. If either refuses, the copy is thrown away.
+priv fn edit_and_write(mut s: hemolith.access.State, ready: ReadyToManage, write: |hemolith.wire.Managed| -> Option<Refusal>) -> hemolith.wire.Managed
+    needs { Management, std.sys.Random } fails { Refusal } {
+    let done = edit(mut s, ready)?
+    if write(done) is .Some(why) { fail why }
+    done
+}
 
 /// Makes one change to a copy of the users and roles. [[hemolith.access]] has the rules on who may do what.
 priv fn edit(mut s: hemolith.access.State, ready: ReadyToManage) -> hemolith.wire.Managed needs { Management, std.sys.Random } fails { Refusal } {
