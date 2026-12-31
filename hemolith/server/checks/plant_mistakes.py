@@ -372,6 +372,7 @@ MISTAKES = [
      ("        let upkeep = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n", "        shared.over.release(1)\n"),
      ("        let upkeep = fork { keep_up(shared) }\n        let second = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n        std.tasks.Task.join_ok(move second)\n", "        shared.over.release(2)\n"),
      attack("upkeep once more")),
+    ("upkeep pauses for half as long", S + "upkeep.blood", "UPKEEP_PAUSE_MS: i64 = 100\n", "UPKEEP_PAUSE_MS: i64 = 50\n", attack("upkeep beside requests")),
     ("upkeep ends when it fails", S + "upkeep.blood",
      "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
     # The log

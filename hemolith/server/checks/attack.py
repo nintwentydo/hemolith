@@ -2085,11 +2085,12 @@ def upkeep(server, ann):
     """It's called by itself, and neither a slow one nor one that fails gets in the way of requests."""
     c = server.client()
     calls = lambda: int(c.value("upkeep"))
-    before, started = calls(), time.monotonic()
+    # It pauses for 100 ms after each call. So one more call can begin than there are tenths of a second: 11 in one second.
+    started, before = time.monotonic(), calls()
     time.sleep(1)
-    rate = (calls() - before) / (time.monotonic() - started)
-    expect(0 < rate <= 10.5, f"it was called {rate:.1f} times a second")
-    in_time(rate > 2, f"it was only called {rate:.1f} times a second")
+    now, seconds = calls(), time.monotonic() - started
+    expect(before < now <= before + 1 + seconds * 10, f"it was called {now - before} times in {seconds:.2f} s")
+    in_time(now - before > seconds * 2, f"it was only called {now - before} times in {seconds:.2f} s")
     c.ask("upkeep 0 It's \nfull.")
     wait_for_log(server, "Upkeep failed: It's \\u{a}full.\n")
     before = calls()
@@ -2102,7 +2103,7 @@ def upkeep(server, ann):
     wait_for_log(server, "Upkeep works again\n")
     c.ask("upkeep 2000")
     time.sleep(0.3)
-    before, started = calls(), time.monotonic()
+    started, before = time.monotonic(), calls()
     slowest = max(healthy(server) for _ in range(20))
     now = calls()
     expect(now <= before + 1 + (time.monotonic() - started) / 2, f"it was called {now - before} times while each call takes 2 seconds")
