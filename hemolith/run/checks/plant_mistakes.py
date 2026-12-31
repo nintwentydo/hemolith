@@ -86,7 +86,7 @@ MISTAKES = [
     ("distinct keeps the first row an index gives, and not the oldest", "choose.blood",
      ", whole: wanted.whole, by_age: wanted.by_age }", ", whole: wanted.whole }"),
     ("distinct keeps the first row that something leads to, and not the oldest", "lead.blood",
-     "    if c.changed || wanted.by_age ||", "    if c.changed ||"),
+     "    if wanted.by_age || c.leads >= MOST_LEADS ||", "    if c.leads >= MOST_LEADS ||"),
     ("a filter that can be refused is skipped", "lead.blood",
      "        if !safe[i] || c.lead_effort >= MOST_LEAD_EFFORT { return .None }\n", "        if !safe[i] { continue }\n"),
     ("asking for no rows hides a total that's too big", "reads.blood",
