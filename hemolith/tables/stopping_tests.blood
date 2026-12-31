@@ -890,5 +890,5 @@ priv fn stop_the_store(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Rand
 priv fn with_stop_the_store(w: Watch) needs { std.sys.Fs, std.tasks.Tasks, Disk } fails { Error, hemolith.run.ChangeError } { provide { Watching(w), Drawn(1) } { stop_the_store(w)? } }
 
 test "stopping: whoever waits for a turn while the store stops hears about the store" {
-    provide { std.sys.MemFs, std.tasks.PoolTasks, DiskState, DiskFs } { with_stop_the_store(new_watch())? }
+    provide { std.sys.MemFs, std.tasks.PoolTasks, DiskState, DiskFs, DiskItself } { with_stop_the_store(new_watch())? }
 }

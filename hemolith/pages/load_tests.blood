@@ -109,7 +109,7 @@ test "a load that finds the file full gives its pages back" {
 
 /// A space where only `n` page numbers are left.
 priv fn nearly_full(n: u64) -> Space {
-    let sp = Space.new()
+    let sp = Space.new(TIGHT)
     sp.pages = MAX_PAGES - n
     sp.from = MAX_PAGES - n
     sp.busy.ones = MAX_PAGES - n

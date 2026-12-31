@@ -16,7 +16,9 @@ priv const USAGE: str = "Usage:
   hemolith remove-database FOLDER NAME     remove a database and everything in it
   hemolith databases FOLDER                list the databases
 
-FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command."
+FOLDER is where everything is kept. Only one hemolith can use a folder at a time, so stop the server before you run any other command.
+
+On a file system where Hemolith hasn't been tested, setup and create-database only go ahead with allow_unproven_disk=1 at the end."
 
 /// Why the program stopped, in words for whoever ran it.
 struct Failed { text: str }
@@ -48,13 +50,16 @@ priv fn start()
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
     let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
-    if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
+    let options = if verb == "setup" || verb == "create-database" { making_options()? } else {
+        if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
+        hemolith.engine.Options {}
+    }
     // Blood puts this in place of a byte that isn't UTF-8. So the name could be another one than the person typed, and that one could exist.
     if name.contains("\u{fffd}") { fail Failed { text: "The name has to be UTF-8, without the character U+FFFD." } }
     match verb {
-        "setup" => set_up(folder, name)?,
+        "setup" => set_up(folder, name, options)?,
         "create-database" => {
-            let e = open_folder(folder, hemolith.engine.Options {})?
+            let e = open_folder(folder, options)?
             defer close_after(move e)
             e.create_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
@@ -64,7 +69,7 @@ priv fn start()
             std.sys.Stdio.eprintln("Made the database '$name'.")
         },
         "remove-database" => {
-            let e = open_folder(folder, hemolith.engine.Options {})?
+            let e = open_folder(folder, options)?
             defer close_after(move e)
             e.remove_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "removed") },
@@ -76,6 +81,18 @@ priv fn start()
         },
         _ => fail Failed { text: USAGE },
     }
+}
+
+/// The commands that make files take one setting. The others only matter while the server runs.
+priv fn making_options() -> hemolith.engine.Options needs { std.sys.Env } fails { Failed } {
+    let o = hemolith.engine.Options {}
+    match std.sys.Env.arg(3) {
+        .None => (),
+        .Some("allow_unproven_disk=1") => o.database.store.allow_unproven_disk = true,
+        .Some(_) => fail Failed { text: USAGE },
+    }
+    if std.sys.Env.arg(4).is_some() { fail Failed { text: USAGE } }
+    o
 }
 
 priv fn nobody_knows(folder: str, name: str, what: str) -> str {
@@ -120,9 +137,9 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
     .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
 }
 
-priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
-    hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
-    let e = open_folder(folder, hemolith.engine.Options {})?
+priv fn set_up(folder: str, name: str, options: hemolith.engine.Options) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
+    hemolith.engine.set_up(folder, options) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
+    let e = open_folder(folder, options)?
     defer close_after(move e)
     provide { hemolith.engine.SetupUsers(e) } { hemolith.server.set_up_admin(name) catch { why => fail Failed { text: why.message } } }
 }
@@ -222,8 +239,8 @@ priv fn serve(folder: str)
         },
     }
     // Before any database is opened. Playing back the logs fills the caches, so if there isn't enough memory, Linux may stop the server in the
-    // middle of that, and this is the only thing that says why.
-    if shared.with({ e => e.warning() }) is .Some(text) { end.say_last("Warning: $text") }
+    // middle of that, and this is the only thing that says why. There can be a warning about the disk before that one.
+    while shared.with({ e => e.warning() }) is .Some(text) { end.say_last("Warning: $text") }
     let served: Option<str> = .None
     let (go, looked, over) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let is_missing = std.sync.Atomic.new(false)

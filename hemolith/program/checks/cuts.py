@@ -30,7 +30,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import plug
-from real import Real, Refused, build
+from real import ANY_DISK, Real, Refused, build
 
 ROWS = 30
 
@@ -131,11 +131,11 @@ def setting_up(program, case, first, finished):
     shown = first.strip()
     if not shown:
         need(not finished, "it finished and showed no password")
-        again = subprocess.run([program, "setup", case / "data", "ann"], capture_output=True, text=True, timeout=120)
+        again = subprocess.run([program, "setup", case / "data", "ann", ANY_DISK], capture_output=True, text=True, timeout=120)
         if again.returncode:
             # The admin was saved, and nobody saw their password. The way back is the one it says: another name.
             need("already a user or role called 'ann'. Pick another name" in again.stderr, f"setting up again said: {again.stderr}")
-            again = subprocess.run([program, "setup", case / "data", "bea"], capture_output=True, text=True, timeout=120)
+            again = subprocess.run([program, "setup", case / "data", "bea", ANY_DISK], capture_output=True, text=True, timeout=120)
             need(again.returncode == 0, f"setting up with another name said: {again.stderr}")
             after(program, case, {"bea": again.stdout.strip()}, lambda c, names: need(names == [], f"there are databases: {names}"), login="bea")
             return "another name works"
@@ -219,7 +219,7 @@ def one(program, library, base, kind, given, stop, seed):
         if kind == "serving":
             sure, maybe = serve_until(program, library, case, passwords, stop, rng)
         else:
-            words = {"setting up": ("setup", data, "ann"), "making": ("create-database", data, "new"), "removing": ("remove-database", data, "gone")}[kind]
+            words = {"setting up": ("setup", data, "ann", ANY_DISK), "making": ("create-database", data, "new", ANY_DISK), "removing": ("remove-database", data, "gone")}[kind]
             first, finished = run_until(program, library, case, words, stop)
             sure = {"old": "full"} if given else {}
             if kind == "making" and finished:

@@ -65,6 +65,18 @@ test "the kinds of file system that we know have their names, and others have th
     provide { std.os.Libc, Disk.Linux } { assert Disk.about("/proc", "version")?.kind == 0x9FA0 && Disk.about("/proc", "version")?.reads_directly != .Some(true) }
 }
 
+test "since 6.1, Linux says whether ext4 and XFS can do it" {
+    provide { std.sys.Host, std.os.Libc, Disk.Linux } {
+        let version = std.sys.Fs.read_text("/proc/sys/kernel/osrelease")?.split(".")
+        let (major, minor) = (std.num.parse_u64(version[0])?, std.num.parse_u64(version[1])?)
+        let dir = std.test.TempDir.new_in("/var/tmp", "hemolith-direct-")?
+        defer std.test.TempDir.close_quiet(move dir)
+        std.sys.Fs.write("${dir.path()}/file", marked(BLOCK))?
+        let a = Disk.about(dir.path(), "file")?
+        if (a.kind == EXT4 || a.kind == XFS) && (major > 6 || (major == 6 && minor >= 1)) { assert a.reads_directly.is_some() }
+    }
+}
+
 test "a disk that keeps nothing back is read the ordinary way" {
     provide { std.sys.MemFs, Disk.Plain } {
         std.sys.Fs.write("/file", marked(BLOCK + 10))?

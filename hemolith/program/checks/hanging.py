@@ -40,7 +40,7 @@ from pathlib import Path
 
 import both
 from both import HANG, HANG_FLUSH, HANG_WRITE, Bad, Disks, need
-from real import Incomplete, Real, Refused, build, uuid7
+from real import ANY_DISK, Incomplete, Real, Refused, build, uuid7
 
 # What's on the disk that hangs.
 ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "back": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
@@ -118,10 +118,10 @@ class Hanging:
             need(ran.returncode == 0, f"{words}: {ran.stderr}")
             return ran.stdout.strip()
         data = self.folder / "disks/data"
-        passwords = {"ann": command("setup", data, "ann")}
+        passwords = {"ann": command("setup", data, "ann", ANY_DISK)}
         self.names = ("one", "two", "three")
         for database in self.names:
-            command("create-database", data, database)
+            command("create-database", data, database, ANY_DISK)
         self.server = Real(program, there=(self.folder / "disks", passwords), cache_mb=8, log_mb=1, connections=230, stop_time_ms=int(STOP * 1000))
         self.server.env = env
         # This is where its log goes.
