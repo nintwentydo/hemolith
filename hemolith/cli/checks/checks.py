@@ -5,6 +5,9 @@ Most checks use the stand-in, a server with no database behind it. The ones abou
 answers have a small server of their own that follows a script. Every example in hemolith/cli/README.md is
 run too. Python reads the output back, so the tool isn't its own judge.
 
+Every run is searched for passwords: what it wrote, its line in the list of processes, and its home folder. The
+commands for users, roles and databases have a script of their own, `manage.py`.
+
 Usage: checks.py [--tool PATH] [--stand-in PATH] [--only WORDS]
 """
 
@@ -29,6 +32,7 @@ import tempfile
 import termios
 import threading
 import time
+import traceback
 import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -50,11 +54,40 @@ MARKS = b',"settled":false,"maybe_done":false}}'
 ROW_ID = "019b7e00-0000-7000-8000-000000000001"
 
 CHECKS = []
+MANAGING = ("user", "role", "database")
+# What Hemolith makes when nobody chose a password. Nothing else that these checks show looks like one.
+MADE = re.compile("(?<![A-Za-z0-9])[A-Za-z0-9]{32}(?![A-Za-z0-9])")
 
 
 def check(f):
     CHECKS.append(f)
     return f
+
+
+class Watch:
+    """Reads a program's line in the list of processes for as long as it runs."""
+
+    def __init__(self, pid):
+        self.seen, self.done = b"", threading.Event()
+        self.thread = threading.Thread(target=self.look, args=(pid,), daemon=True)
+        self.thread.start()
+
+    def look(self, pid):
+        while True:
+            for path in (f"/proc/{pid}/cmdline", f"/proc/{pid}/comm"):
+                try:
+                    got = Path(path).read_bytes()
+                except OSError:
+                    got = b""
+                if got not in self.seen:
+                    self.seen += got + b"\n"
+            if self.done.wait(0.01):
+                return
+
+    def end(self):
+        self.done.set()
+        self.thread.join()
+        return self.seen.decode("utf-8", "replace")
 
 
 class Bench:
@@ -63,6 +96,10 @@ class Bench:
     def __init__(self, tool, server, folder):
         self.tool, self.server, self.folder = str(tool), server, folder
         self.password = server.passwords["ann"]
+        # Every password that may never show up in what the tool writes.
+        self.secrets = {self.password, SECRET}
+        self.home = folder / "nothing here"
+        self.home.mkdir(exist_ok=True)
         self.file = self.write("password", self.password + "\n")
         self.other = self.write("other", SECRET + "\n")
 
@@ -74,16 +111,44 @@ class Bench:
 
     def env(self, port=None, **more):
         env = {k: v for k, v in os.environ.items() if not k.startswith("HEMOLITH")}
-        env.update(HEMOLITH_SERVER=f"127.0.0.1:{port or self.server.port}", HEMOLITH_USER="ann", HEMOLITH_DATABASE="shop", **more)
+        env.update(HEMOLITH_SERVER=f"127.0.0.1:{port or self.server.port}", HEMOLITH_USER="ann", HEMOLITH_DATABASE="shop", HOME=str(self.home), TMPDIR=str(self.home), **more)
         return env
+
+    def search(self, args, out, said, listed):
+        """Looks for passwords in everything that one run left behind. The only one that may be there is one that Hemolith just made."""
+        made = MADE.findall(out + said)
+        if args[:1] == ("user",) and args[1:2] in (("add",), ("password",)) and made:
+            # A terminal shows both together.
+            line = made[0] in said.split("\n") if out == "" else out == made[0] + "\n"
+            assert line and len(made) == 1, f"the password wasn't on a line of its own: {out!r} and {said!r}"
+        else:
+            assert args[:1] not in [(m,) for m in MANAGING] or not made, f"there's a password in this: {out!r} and {said!r}"
+        for secret in self.secrets:
+            assert secret not in out + said, f"a password is in what {args} wrote"
+            assert secret not in listed or any(secret in a for a in args), f"a password was in the list of processes for {args}"
+        self.secrets.update(made)
+        left = [str(p) for p in self.home.rglob("*")]
+        assert not left, f"{args} left files behind: {left}"
 
     def run(self, *args, port=None, stdin=None, password=True, env=None, stdout=subprocess.PIPE, timeout=30):
         """Runs the tool once, and gives back its exit code, what it wrote, and what it said."""
+        words = 2 if args[:1] in [(m,) for m in MANAGING] else 1
         if password:
-            args = (args[0], "--password-file", self.other if port else self.file, *args[1:])
-        done = subprocess.run([self.tool, *args], env={**self.env(port), **(env or {})}, input=stdin, stdout=stdout, stderr=subprocess.PIPE, timeout=timeout,
-                              **({} if stdin is not None else {"stdin": subprocess.DEVNULL}))
-        return done.returncode, (done.stdout or b"").decode("utf-8"), done.stderr.decode("utf-8")
+            args = (*args[:words], "--password-file", self.other if port else self.file, *args[words:])
+        env = {k: v for k, v in {**self.env(port), **(env or {})}.items() if v is not None}
+        p = subprocess.Popen([self.tool, *args], env=env, stdout=stdout, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE, cwd=self.home)
+        watch = Watch(p.pid)
+        try:
+            out, said = p.communicate(stdin, timeout)
+        except BaseException:
+            p.kill()
+            p.communicate()
+            raise
+        finally:
+            listed = watch.end()
+        out, said = (out or b"").decode("utf-8"), said.decode("utf-8")
+        self.search(args, out, said, listed)
+        return p.returncode, out, said
 
 
 class Terminal:
@@ -91,9 +156,10 @@ class Terminal:
 
     def __init__(self, bench, *args, port=None, env=None, cwd=None):
         self.master, slave = pty.openpty()
-        self.process = subprocess.Popen(["setsid", "--ctty", bench.tool, *args], env={**bench.env(port), **(env or {})}, stdin=slave, stdout=slave, stderr=slave, cwd=cwd)
+        self.process = subprocess.Popen(["setsid", "--ctty", bench.tool, *args], env={**bench.env(port), **(env or {})}, stdin=slave, stdout=slave, stderr=slave, cwd=cwd or bench.home)
+        self.watch, self.bench, self.args = Watch(self.process.pid), bench, args
         os.close(slave)
-        self.shown, self.closed = "", False
+        self.shown, self.closed, self.all = "", False, ""
 
     def read(self, seconds):
         """Whether anything came. `closed` is set once the tool has gone and all it wrote has been read."""
@@ -104,6 +170,7 @@ class Terminal:
         except OSError:
             got = b""
         self.closed = not got
+        self.all += got.decode("utf-8", "replace")
         # A terminal adds a `\r` to each `\n`.
         self.shown = re.sub("\r+\n", "\n", self.shown + got.decode("utf-8", "replace"))
         return bool(got)
@@ -132,6 +199,7 @@ class Terminal:
             raise AssertionError(f"it didn't end. This was the last of it: {self.shown!r}")
         self.process.wait(20)
         os.close(self.master)
+        self.bench.search(self.args, "", re.sub("\r+\n", "\n", self.all), self.watch.end())
         return self.process.returncode, self.shown
 
 
@@ -572,6 +640,8 @@ class Relay:
     def serve(self, near):
         with near, socket.create_connection(("127.0.0.1", self.port_after)) as far:
             self.reached["connected"].set()
+            if self.slow:
+                time.sleep(0.03)
             threading.Thread(target=self.carry, args=(far, near, "answered"), daemon=True).start()
             self.carry(near, far, "asked")
 
@@ -870,9 +940,9 @@ def the_prompt_hides_the_password(b):
 
 @check
 def wrong_commands_are_explained(b):
-    ends(b.run(password=False), 2, "run or shell")
-    ends(b.run("walk", password=False), 2, "run or shell")
-    ends(b.run("--user", "ann", "run", "x", password=False), 2, "Say run or shell first")
+    ends(b.run(password=False), 2, "run, shell, user, role or database")
+    ends(b.run("walk", password=False), 2, "run, shell, user, role or database")
+    ends(b.run("--user", "ann", "run", "x", password=False), 2, "Say run, shell, user, role or database first")
     ends(b.run("run", "a", "b"), 2, "Put quotes around")
     ends(b.run("run", "a", "--file", "b"), 2, "not both")
     ends(b.run("run", "a", "--usr", "b"), 2, "no option called --usr", "Did you mean --user")
@@ -1097,15 +1167,21 @@ def the_page_is_true(b):
     folder = b.folder / "page"
     folder.mkdir()
     (folder / "hemolith-cli").symlink_to(b.tool)
-    (folder / "password.txt").write_text(b.password + "\n")
     (folder / "structure.txt").write_text("change 1")
-    env = {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "HEMOLITH_SERVER": f"127.0.0.1:{b.server.port}"}
+    # Some of the examples make users and roles, so they have a server to themselves.
+    with client.Server(b.server.program) as server:
+        (folder / "password.txt").write_text(server.passwords["ann"] + "\n")
+        run_the_page(b, page, folder, server)
+
+
+def run_the_page(b, page, folder, server):
+    env = {**os.environ, "PATH": f"{folder}:{os.environ['PATH']}", "HEMOLITH_SERVER": f"127.0.0.1:{server.port}"}
     env = {k: v for k, v in env.items() if k not in ("HEMOLITH_USER", "HEMOLITH_DATABASE", "HEMOLITH_PASSWORD")}
     setup = re.search(r"```sh\n(chmod .*?)```", page, re.S)[1]
     ran = 0
     for command, wanted in re.findall(r"```console\n\$ (.*?)\n(.*?)```", page, re.S):
         done = subprocess.run(["bash", "-c", f"{setup}\n{command}"], cwd=folder, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
-        got = (done.stdout + done.stderr).replace("\r\n", "\n")
+        got = MADE.sub("MADE_PASSWORD", (done.stdout + done.stderr).replace("\r\n", "\n"))
         assert got == wanted, f"{command}\ngave:\n{got}\nand not:\n{wanted}"
         ran += 1
     others = [c for c in re.findall(r"```sh\n(.*?)```", page, re.S) if c.startswith("hemolith-cli")]
@@ -1113,24 +1189,34 @@ def the_page_is_true(b):
         done = subprocess.run(["bash", "-c", f"{setup}\n{command}"], cwd=folder, env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=20)
         assert done.returncode == 0, f"{command} failed: {done.stderr}"
         ran += 1
-    assert ran == page.count("```console") + len(others) and ran >= 9, f"only {ran} examples ran"
+    assert ran == page.count("```console") + len(others) and ran >= 21, f"only {ran} examples ran"
     # Everything it names is there, and everything that's there is named.
-    options = set(re.findall(r"(--[a-z][a-z-]+)", subprocess.run([b.tool, "run", "--help"], capture_output=True, text=True).stdout)) - {"--help"}
-    named = set(re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", page)) - {"--password", "--release"}
+    def says(*args):
+        return subprocess.run([b.tool, *args, "--help"], capture_output=True, text=True).stdout
+
+    def commands(*args):
+        return re.findall(r"^  ([a-z][a-z-]*) ", says(*args).split("Commands:")[1].split("Options:")[0], re.M)
+
+    second = {first: commands(first) for first in commands() if first not in ("run", "shell")}
+    told = {first: re.findall(r"`([a-z-]+)`", rest) for first, rest in re.findall(r"^\| `hemolith-cli ([a-z]+)` \| (.*) \|$", page, re.M)}
+    assert told == second and len(told) == 3, f"the page has {told}, and the program has {second}"
+    helps = says("run") + "".join(says(first, name) for first in second for name in second[first])
+    options = set(re.findall(r"(--[a-z][a-z-]+)", helps)) - {"--help"}
+    named = set(re.findall(r"(?<![\w-])(--[a-z][a-z-]+)", page)) - {"--password", "--release", "--help"}
     assert options == named, f"only one of the page and the program has {options ^ named}"
     codes = re.findall(r"^\| (\d) \|", page, re.M)
     assert codes == re.findall(r"^  (\d)  ", subprocess.run([b.tool, "--help"], capture_output=True, text=True).stdout, re.M) == list("012345")
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+def main(about=__doc__, checks=CHECKS):
+    parser = argparse.ArgumentParser(description=about, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--tool", help="the tool, if it's already built")
     parser.add_argument("--stand-in", help="the stand-in, if it's already built")
     parser.add_argument("--only", default="", help="only the checks with this in their name")
     a = parser.parse_args()
     # A script's background job starts with Ctrl-C ignored, and the tool would start that way too.
     signal.signal(signal.SIGINT, signal.default_int_handler)
-    chosen = [f for f in CHECKS if a.only.replace(" ", "_") in f.__name__]
+    chosen = [f for f in checks if a.only.replace(" ", "_") in f.__name__]
     with tempfile.TemporaryDirectory(prefix="hemolith-cli-") as folder:
         tool, stand_in = a.tool, a.stand_in
         if not tool:
@@ -1148,7 +1234,7 @@ def main():
                 f(Bench(Path(tool).resolve(), server, home))
                 return f, "", time.monotonic() - began
             except (AssertionError, subprocess.TimeoutExpired, client.Refused) as e:
-                return f, str(e) or repr(e), time.monotonic() - began
+                return f, str(e) or f"line {traceback.extract_tb(e.__traceback__)[-1].lineno} isn't so", time.monotonic() - began
 
         with client.Server(stand_in, connections=200) as server, ThreadPoolExecutor(8) as pool:
             for f, problem, took in pool.map(one, chosen):

@@ -1,0 +1,477 @@
+// The commands for users, roles and databases.
+//
+// None of these changes has an ID, so there's no way to ask what became of one. That's why nothing here sends a change
+// a second time, and why each says what to look at if nobody knows how it ended.
+//
+// A password that Hemolith made goes to standard output, once and on a line of its own. **No message ever has one.**
+namespace hemolith.cli
+
+/// Which server, and who's asking.
+@derive(cli.Command)
+priv struct Login {
+    @cli.Command(help: "The server", value_name: "HOST:PORT", default: "127.0.0.1:7654", env: "HEMOLITH_SERVER")
+    server: str,
+    @cli.Command(help: "Your user name", value_name: "NAME", env: "HEMOLITH_USER")
+    user: Option<str>,
+    @cli.Command(help: "A file that holds only your password", value_name: "PATH")
+    password_file: Option<str>,
+    @cli.Command(help: "Allow a server on another machine. Nothing sent to it is encrypted")
+    allow_unprotected: bool,
+}
+
+@derive(cli.Command)
+priv enum UserCommand {
+    @cli.Command(help: "Show the users that you can manage")
+    List(ListOptions),
+    @cli.Command(help: "Make a user. Hemolith makes its password and shows it once, unless you choose one")
+    Add(AddUser),
+    @cli.Command(help: "Remove a user. If it's a manager, everyone it made goes too")
+    Remove(OneName),
+    @cli.Command(help: "Replace a password. Hemolith makes the new one and shows it once, unless you choose one")
+    Password(ReplacePassword),
+    @cli.Command(help: "Give a user a role")
+    Give(NameAndRole),
+    @cli.Command(help: "Take a role from a user")
+    Take(NameAndRole),
+    @cli.Command(help: "Let a manager hand out a role to the users it makes")
+    AllowHandingOut(NameAndRole),
+    @cli.Command(help: "Stop a manager handing out a role. The users it made lose the role too")
+    StopHandingOut(NameAndRole),
+}
+
+@derive(cli.Command)
+priv enum RoleCommand {
+    @cli.Command(help: "Show the roles, and what each allows")
+    List(ListOptions),
+    @cli.Command(help: "Make a role, which allows nothing at first")
+    Add(OneName),
+    @cli.Command(help: "Remove a role from everyone who has it, and then the role itself")
+    Remove(OneName),
+    @cli.Command(help: "Let a role do something")
+    Grant(Permit),
+    @cli.Command(help: "Stop a role doing something")
+    Revoke(Permit),
+}
+
+@derive(cli.Command)
+priv enum DatabaseCommand {
+    @cli.Command(help: "Show the databases")
+    List(ListOptions),
+    @cli.Command(help: "Make an empty database")
+    Add(OneName),
+    @cli.Command(help: "Remove a database and everything in it. This can't be undone")
+    Remove(RemoveDatabase),
+}
+
+@derive(cli.Command)
+priv struct ListOptions {
+    @cli.Command(help: "How the list is written", default: "table")
+    format: Format,
+    login: Login,
+}
+
+@derive(cli.Command)
+priv struct OneName {
+    @cli.Command(positional: true, value_name: "NAME", help: "Its name")
+    name: str,
+    login: Login,
+}
+
+@derive(cli.Command)
+priv struct NameAndRole {
+    @cli.Command(positional: true, value_name: "NAME", help: "The user's name")
+    name: str,
+    @cli.Command(positional: true, value_name: "ROLE", help: "The role's name")
+    role: str,
+    login: Login,
+}
+
+@derive(cli.Command)
+priv struct AddUser {
+    @cli.Command(positional: true, value_name: "NAME", help: "The new user's name")
+    name: str,
+    @cli.Command(help: "What the user is. It can't be changed later", default: "ordinary")
+    kind: Kind,
+    @cli.Command(help: "A role for the user to have. You can give this more than once", value_name: "ROLE")
+    role: Vec<str>,
+    chosen: ChosenPassword,
+    login: Login,
+}
+
+@derive(cli.Command)
+priv struct ReplacePassword {
+    @cli.Command(positional: true, value_name: "NAME", help: "The user's name")
+    name: str,
+    chosen: ChosenPassword,
+    login: Login,
+}
+
+@derive(cli.Command)
+priv struct ChosenPassword {
+    @cli.Command(help: "Choose the new password yourself. It asks for it twice, and hides what you type")
+    choose_password: bool,
+    @cli.Command(help: "A file that holds only the new password", value_name: "PATH")
+    new_password_file: Option<str>,
+}
+
+@derive(cli.Command)
+priv struct RemoveDatabase {
+    @cli.Command(positional: true, value_name: "NAME", help: "Its name")
+    name: str,
+    @cli.Command(help: "Remove it without asking for its name again")
+    yes: bool,
+    login: Login,
+}
+
+/// What a role may do, and how far that goes.
+@derive(cli.Command)
+priv struct Permit {
+    @cli.Command(positional: true, value_name: "NAME", help: "The role's name")
+    name: str,
+    @cli.Command(help: "What it's about. change and delete allow reading too. You can give this more than once", value_name: "WHAT")
+    allow: Vec<Right>,
+    @cli.Command(long: "in", help: "The database", value_name: "DATABASE")
+    database: Option<str>,
+    @cli.Command(help: "One table, for read, add, change or delete. You can give this more than once", value_name: "TABLE")
+    table: Vec<str>,
+    @cli.Command(help: "Every table in the database, and those made later")
+    all_tables: bool,
+    @cli.Command(help: "Every database, and those made later. Only for export")
+    all_databases: bool,
+    login: Login,
+}
+
+@derive(cli.Value, Copy, Eq, Show)
+priv enum Kind { Ordinary, Manager, Admin }
+
+@derive(cli.Value, Copy, Eq, Show)
+priv enum Right { Read, Add, Change, Delete, Structure, Export }
+
+/// Where a new password comes from.
+@derive(Eq, Show)
+priv enum PasswordFrom { Hemolith, Keyboard, File(str) }
+
+/// A change, and what it takes to say how it went.
+priv struct Errand { priv change: hemolith.wire.Manage, priv from: PasswordFrom, priv login: Login }
+
+priv fn run_user(c: UserCommand) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    match c {
+        .List(o) => show_list(.ListUsers, o)?,
+        .Add(o) => {
+            let kind: hemolith.wire.UserKind = match o.kind { .Ordinary => .Ordinary, .Manager => .Manager, .Admin => .Admin }
+            let file = read_new_password(o.chosen)?
+            let db = connect(o.login, .None)?
+            defer hemolith.client.Client.close(move db)
+            let (from, password) = choose_password(o.chosen, file, o.name)?
+            carry_out(db, Errand { change: .CreateUser { user: o.name.clone(), kind, roles: o.role.clone(), password }, from, login: o.login.clone() })
+        },
+        .Remove(o) => simple(.RemoveUser { user: o.name.clone() }, o.login)?,
+        .Password(o) => {
+            // If its answer got lost, nobody would have the new one, and the old one may not work any more.
+            if is_own(o.name, o.login) && !o.chosen.choose_password && o.chosen.new_password_file is .None {
+                fail usage("Choose your own new password, with --choose-password or --new-password-file PATH. If Hemolith made it and the answer got lost, nobody would have it, and the old one might not work any more.")
+            }
+            let file = read_new_password(o.chosen)?
+            let db = connect(o.login, .None)?
+            defer hemolith.client.Client.close(move db)
+            let (from, password) = choose_password(o.chosen, file, o.name)?
+            carry_out(db, Errand { change: .ReplacePassword { user: o.name.clone(), password }, from, login: o.login.clone() })
+        },
+        .Give(o) => simple(.GiveRole { user: o.name.clone(), role: o.role.clone() }, o.login)?,
+        .Take(o) => simple(.TakeRole { user: o.name.clone(), role: o.role.clone() }, o.login)?,
+        .AllowHandingOut(o) => simple(.AllowHandingOut { user: o.name.clone(), role: o.role.clone() }, o.login)?,
+        .StopHandingOut(o) => simple(.StopHandingOut { user: o.name.clone(), role: o.role.clone() }, o.login)?,
+    }
+}
+
+priv fn run_role(c: RoleCommand) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    match c {
+        .List(o) => show_list(.ListRoles, o)?,
+        .Add(o) => simple(.CreateRole { role: o.name.clone() }, o.login)?,
+        .Remove(o) => simple(.RemoveRole { role: o.name.clone() }, o.login)?,
+        .Grant(o) => simple(.Grant { role: o.name.clone(), permissions: read_permissions(o)? }, o.login)?,
+        .Revoke(o) => simple(.Revoke { role: o.name.clone(), permissions: read_permissions(o)? }, o.login)?,
+    }
+}
+
+priv fn run_database(c: DatabaseCommand) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    match c {
+        .List(o) => show_list(.ListDatabases, o)?,
+        .Add(o) => simple(.CreateDatabase { database: o.name.clone() }, o.login)?,
+        .Remove(o) => {
+            if !o.yes { make_sure(o.name)? }
+            simple(.RemoveDatabase { database: o.name.clone() }, o.login)?
+        },
+    }
+}
+
+/// Asks for the name of the database again. Where nobody can answer, only `--yes` will do.
+priv fn make_sure(name: str) needs { std.sys.Stdio } fails { Usage } {
+    if !std.sys.Stdio.is_tty(0) { fail usage("Removing a database can't be undone, and there's nobody here to ask. If you mean it, add --yes. Nothing was sent.") }
+    std.sys.Stdio.write_err_bytes(one_message(["This removes the database '$name' and everything in it, and it can't be undone.\nType its name to go on: "])) ?? ()
+    let input = Input { held: std.bytes.Bytes.new() }
+    let typed = next_line(mut input)? ?? ""
+    if typed != name { fail usage("That isn't its name, so nothing was sent.") }
+}
+
+/// A change that needs nothing more than its names.
+priv fn simple(change: hemolith.wire.Manage, login: Login) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    let db = connect(login, .None)?
+    defer hemolith.client.Client.close(move db)
+    carry_out(db, Errand { change: change.clone(), from: .Hemolith, login: login.clone() })
+}
+
+// --- What a role may do ----------------------------------------------------------------------------------
+
+/// The permissions that were typed. It has to be clear how far each one goes, and nothing is ever guessed.
+priv fn read_permissions(o: Permit) -> Vec<hemolith.wire.Permission> fails { Usage } {
+    if o.allow.is_empty() { fail usage("Say what it's about, with --allow read, add, change, delete, structure or export.") }
+    let rights: Vec<Right> = []
+    for r in o.allow { if !rights.contains(r) { rights.push(r) } }
+    let wide = rights.contains(.Structure) || rights.contains(.Export)
+    let narrow = rights.contains(.Read) || rights.contains(.Add) || rights.contains(.Change) || rights.contains(.Delete)
+    // With a table beside them, it could look as if these only went that far.
+    if wide && (narrow || !o.table.is_empty() || o.all_tables) {
+        fail usage("--allow structure and --allow export go further than any table, so give them in a command of their own, without --table or --all-tables.")
+    }
+    if o.all_databases {
+        if rights != [Right.Export] || o.database.is_some() { fail usage("--all-databases is only for --allow export on its own, without --in.") }
+        return [.Export { database: .None }]
+    }
+    let .Some(database) = o.database else {
+        fail usage(if rights == [Right.Export] { "Say how far that goes, with --in DATABASE or --all-databases." } else { "Say which database, with --in DATABASE." })
+    }
+    if narrow && o.table.is_empty() != o.all_tables {
+        fail usage(if o.all_tables { "Use --table or --all-tables, and not both." } else { "Say how far that goes, with --table TABLE or --all-tables." })
+    }
+    let found: Vec<hemolith.wire.Permission> = []
+    for right in rights {
+        let action: hemolith.wire.RowAction = match right {
+            .Structure => { found.push(.Structure { database: database.clone() }); continue },
+            .Export => { found.push(.Export { database: .Some(database.clone()) }); continue },
+            .Read => .Read, .Add => .Add, .Change => .Change, .Delete => .Delete,
+        }
+        if o.all_tables { found.push(.Rows { action, database: database.clone(), table: .None }) }
+        for table in o.table { found.push(.Rows { action, database: database.clone(), table: .Some(table.clone()) }) }
+    }
+    found
+}
+
+// --- A new password --------------------------------------------------------------------------------------
+
+/// Whether this is the password of whoever is asking.
+priv fn is_own(name: str, login: Login) -> bool { login.user is .Some(user) && user == name }
+
+/// The new password, if it's in a file. This comes before any question at a terminal.
+priv fn read_new_password(chosen: ChosenPassword) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    if chosen.choose_password && chosen.new_password_file.is_some() { fail usage("Use --choose-password or --new-password-file, and not both.") }
+    if chosen.choose_password && !std.sys.Stdio.is_tty(0) { fail usage("--choose-password can only ask when it's run from a terminal. Use --new-password-file PATH here.") }
+    let .Some(path) = chosen.new_password_file else {
+        if !chosen.choose_password && goes_nowhere() {
+            fail usage("Hemolith would make the password and show it on standard output, but that's closed, or it goes to /dev/null. So nobody would have it. Send it somewhere, or choose one with --choose-password or --new-password-file PATH. Nothing was sent.")
+        }
+        return .None
+    }
+    .Some(read_password_file("--new-password-file", path)?)
+}
+
+/// Whether standard output is thrown away. When it's closed, as with `>&-`, Blood puts /dev/null there before this
+/// starts, and writing to that always works. If there's no way to tell, it's taken to go somewhere.
+priv fn goes_nowhere() -> bool needs { std.sys.Fs } {
+    let place = try std.sys.Fs.resolve("/dev/stdout")
+    place is .Ok(path) && path == "/dev/null"
+}
+
+priv fn choose_password(chosen: ChosenPassword, file: Option<str>, user: str) -> (PasswordFrom, Option<str>) needs { std.sys.Stdio, std.sys.Tty } fails { Usage } {
+    if chosen.new_password_file is .Some(path) { return (.File(path.clone()), file.clone()) }
+    if !chosen.choose_password { return (.Hemolith, .None) }
+    let password = ask_password("New password for '${escaped(user)}': ")?
+    if ask_password("The same again: ")? != password { fail usage("The two weren't the same, so nothing was sent.") }
+    (.Keyboard, .Some(password))
+}
+
+// --- Sending it ------------------------------------------------------------------------------------------
+
+priv fn carry_out(db: hemolith.client.Client, move e: Errand) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    send_watched(db, .Change(e), .Command).code
+}
+
+/// A change has no ID, so there's nothing to keep for asking about it.
+priv fn ended(code: u8) -> Ended { Ended { code, lost: .None } }
+
+/// Makes a change, and says how it ended. `at` is how far it has got, as for [[send_write]].
+priv fn send_change(db: hemolith.client.Client, e: Errand, at: std.sync.Atomic<u32>) -> Ended
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    let sent = try db.manage(e.change)
+    let found = match move sent { .Ok(found) => move found, .Err(why) => {
+        if !moves(at, SENDING, SAID) { return ended(UNKNOWN) }
+        return ended(say_change_failure(why, e))
+    } }
+    if !moves(at, SENDING, HAPPENED) { return ended(UNKNOWN) }
+    let wrote: Result<(), std.sys.IoError> = if found is .Password(text) { try std.sys.Stdio.write_out_no_sigpipe(std.bytes.of_str("$text\n")) } else { .Ok(()) }
+    if !moves(at, HAPPENED, SAID) { return ended(WORKED_UNSEEN) }
+    if wrote is .Err(why) {
+        say_lines(["${what_happened(e.change, found)[0]} But its password couldn't be written out: ${why.kind.message()}.", another_password(e)])
+        return ended(WORKED_UNSEEN)
+    }
+    let told = try std.sys.Stdio.write_err_bytes_no_sigpipe("${one_message(what_to_say(e, found))}\n")
+    // Only these say something that can't be seen any other way.
+    let matters = found is .Removed(_) | .TakenFrom(_) | .StillAllowedBy(_)
+    ended(if told.is_err() && matters { WORKED_UNSEEN } else { WORKED })
+}
+
+priv fn another_password(e: Errand) -> str { "Nobody has that password. To get another, run: ${command("user password", [user_of(e.change)], e.login)}" }
+
+priv fn user_of(m: hemolith.wire.Manage) -> str {
+    match m {
+        .CreateUser { user, .. } | .RemoveUser { user } | .ReplacePassword { user, .. } | .GiveRole { user, .. } | .TakeRole { user, .. }
+            | .AllowHandingOut { user, .. } | .StopHandingOut { user, .. } => user.clone(),
+        _ => "",
+    }
+}
+
+/// Everything there is to say about a change that worked. It never has the password.
+priv fn what_to_say(e: Errand, found: hemolith.wire.Managed) -> Vec<str> {
+    let lines = what_happened(e.change, found)
+    if found is .Password(_) { lines[0].push(" The password is on standard output, and it's never shown again.") }
+    if e.change is .ReplacePassword { user, .. } && is_own(user, e.login) { lines[0].push(" Use the new one from now on.") }
+    lines
+}
+
+/// What a change did, with a line for each name that the server gave back.
+priv fn what_happened(m: hemolith.wire.Manage, found: hemolith.wire.Managed) -> Vec<str> {
+    match m {
+        .CreateUser { user, kind, .. } => [match kind { .Ordinary => "Made the user '$user'.", .Manager => "Made the manager '$user'.", .Admin => "Made the admin '$user'." }],
+        .ReplacePassword { user, .. } => ["Replaced the password of '$user'."],
+        .RemoveUser { user } => {
+            let others: Vec<str> = if found is .Removed(names) { ["  $name" for name in names if name != user] } else { [] }
+            if others.is_empty() { return ["Removed the user '$user'."] }
+            let lines: Vec<str> = ["Removed the user '$user', and everyone it made:"]
+            for line in others { lines.push(line.clone()) }
+            lines
+        },
+        .GiveRole { user, role } => ["'$user' has the role '$role' now."],
+        .TakeRole { user, role } => ["'$user' doesn't have the role '$role' any more."],
+        .AllowHandingOut { user, role } => ["'$user' can hand out the role '$role' now."],
+        .StopHandingOut { user, role } => {
+            let lines: Vec<str> = ["'$user' can't hand out the role '$role' any more."]
+            if found is .TakenFrom(names) && !names.is_empty() {
+                lines[0].push(" These users had it from there, and lost it:")
+                for name in names { lines.push("  $name") }
+            }
+            lines
+        },
+        .CreateRole { role } => ["Made the role '$role'. It allows nothing yet."],
+        .RemoveRole { role } => ["Removed the role '$role'."],
+        .Grant { role, .. } => ["The role '$role' allows that now."],
+        .Revoke { role, .. } => {
+            let .StillAllowedBy(left) = found else { return ["Took that from the role '$role'."] }
+            if left.is_empty() { return ["The role '$role' doesn't allow that any more."] }
+            let lines: Vec<str> = ["Took that from the role '$role'. But it still has these, which allow some of the same things:"]
+            for p in left { lines.push("  ${permission_words(p)}") }
+            lines
+        },
+        .CreateDatabase { database } => ["Made the database '$database'."],
+        .RemoveDatabase { database } => ["Removed the database '$database'."],
+        .ListUsers | .ListRoles | .ListDatabases => [""],
+    }
+}
+
+priv fn permission_words(p: hemolith.wire.Permission) -> str {
+    match p {
+        .Rows { action, database, table: .Some(table) } => "${action_name(action)} in the table '$table' of '$database'",
+        .Rows { action, database, table: .None } => "${action_name(action)} in every table of '$database'",
+        .Structure { database } => "structure in '$database'",
+        .Export { database: .Some(database) } => "export of '$database'",
+        .Export { database: .None } => "export of every database",
+    }
+}
+
+priv fn action_name(a: hemolith.wire.RowAction) -> str { match a { .Read => "read", .Add => "add", .Change => "change", .Delete => "delete" } }
+
+// --- When it doesn't work ----------------------------------------------------------------------------------
+
+/// Explains a change that didn't work, or that nobody knows about, and gives the exit code for it.
+priv fn say_change_failure(why: hemolith.client.Error, e: Errand) -> u8 needs { std.sys.Stdio } {
+    if !(why.ending is .Unknown) { return say_failure(why, false, .Command) }
+    let lines: Vec<str> = [why.message.clone(), "Code: ${why.code}"]
+    for line in how_to_find_out(e) { lines.push(line.clone()) }
+    say_lines(lines)
+    UNKNOWN
+}
+
+/// What to say about a change that was stopped before its answer came. It may still happen after this.
+priv fn say_change_stopped(e: Errand) -> u8 needs { std.sys.Stdio } {
+    let lines: Vec<str> = ["Stopped. This change may or may not have happened.", "Code: stopped"]
+    for line in how_to_find_out(e) { lines.push(line.clone()) }
+    say_lines(lines)
+    UNKNOWN
+}
+
+/// The same, once the answer had come.
+priv fn say_change_stopped_late(e: Errand) -> u8 needs { std.sys.Stdio } {
+    let makes_one = e.change is .CreateUser { password: .None, .. } | .ReplacePassword { password: .None, .. }
+    if makes_one { say_lines(["Stopped. The change happened, but its password may not have come out.", "If you don't have it, run: ${command("user password", [user_of(e.change)], e.login)}"]) }
+    else { say("Stopped. The change happened.") }
+    WORKED_UNSEEN
+}
+
+/// What to run to see whether a change happened, and when it's safe to make it again.
+priv fn how_to_find_out(e: Errand) -> Vec<str> {
+    let again = "Only run the same command again if nobody else changes the same names."
+    let list = match e.change {
+        .CreateRole { .. } | .RemoveRole { .. } | .Grant { .. } | .Revoke { .. } => "role list",
+        .CreateDatabase { .. } | .RemoveDatabase { .. } => "database list",
+        _ => "user list",
+    }
+    let look = "To find out, run: ${command(list, [], e.login)}"
+    match e.change {
+        .ReplacePassword { user, .. } if is_own(user, e.login) => own_password_steps(e, user),
+        // No list shows a password.
+        .ReplacePassword { .. } => [
+            if e.from is .Hemolith { "Nobody has the new password, and the old one may not work any more." } else { "The new password may work already, or the old one still may." },
+            "If nobody else changes this user, run the same command again. The last password is the one that works.",
+        ],
+        .CreateUser { user, .. } => [
+            look, again,
+            "If that says name_taken, the user may be yours from this time. To get a password that works, run: ${command("user password", [user.clone()], e.login)}",
+        ],
+        _ => [look, again],
+    }
+}
+
+/// Which of two passwords works. The page about the format has the same steps.
+priv fn own_password_steps(e: Errand, user: str) -> Vec<str> {
+    let new = Login { password_file: if e.from is .File(path) { .Some(path.clone()) } else { .None }, ..e.login.clone() }
+    let option = if e.from is .File(path) { "--new-password-file ${quoted(path)}" } else { "--choose-password" }
+    // It's only asked for if nothing else gives one.
+    let first = if e.from is .File(_) { command("user list", [], new) } else { "env -u HEMOLITH_PASSWORD ${command("user list", [], new)}" }
+    [
+        "Keep both passwords until you know which one works.",
+        "1. Try the new one. If this works, you're done: $first",
+        "2. If that says bad_login, make the change again with the old one: ${command("user password", [user.clone()], e.login)} $option",
+        "3. If nobody knows how that ended either, wait a second and go back to 1.",
+    ]
+}
+
+/// A whole command for this server and this login.
+priv fn command(what: str, names: Vec<str>, login: Login) -> str {
+    let out = "hemolith-cli $what${login_options(login)}"
+    // A name could look like an option.
+    for name in names { out.push(if name.starts_with("-") { " -- ${quoted(name)}" } else { " ${quoted(name)}" }) }
+    out
+}
+
+/// The options that say which server it is and who's asking.
+priv fn login_options(login: Login) -> str {
+    let out = " --server ${quoted(login.server)}"
+    if login.user is .Some(name) { out.push(" --user ${quoted(name)}") }
+    if login.password_file is .Some(path) { out.push(" --password-file ${quoted(path)}") }
+    if login.allow_unprotected { out.push(" --allow-unprotected") }
+    out
+}

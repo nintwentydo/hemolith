@@ -1,6 +1,6 @@
 # The command-line tool
 
-`hemolith-cli` sends requests to a Hemolith server and shows the answers. `hemolith/cli/checks/checks.py` runs every example on this page, so they match the program.
+`hemolith-cli` sends requests to a Hemolith server and shows the answers. It also looks after the server's [users, roles and databases](#users-roles-and-databases). `hemolith/cli/checks/checks.py` runs every example on this page, so they match the program.
 
 > **Nothing is encrypted.** Blood has no encryption that's ready to rely on yet. So the tool only talks to a server on the same machine, unless you say otherwise. See [another machine](#another-machine).
 
@@ -60,7 +60,7 @@ Without a file or a variable, it asks for the password and doesn't show what you
 
 ```console
 $ hemolith-cli run "select who" --password swordfish
-hemolith-cli: A password can't be an option, because everyone on this machine can see it there, and your shell saves it. If you typed a real password, change it. Put it in a file that only you can read and use --password-file, or set HEMOLITH_PASSWORD, or leave it out and type it when asked.
+hemolith-cli: A password can't be an option, because everyone on this machine can see it there, and your shell saves it. If you typed a real password, change it. Put yours in a file that only you can read and use --password-file, or set HEMOLITH_PASSWORD, or leave it out and type it when asked. For someone's new password, there's --new-password-file and --choose-password.
 ```
 
 ## Parameters
@@ -113,8 +113,8 @@ An answer can be any size, because the rows go out as they come.
 | 1 | The server refused, and nothing changed. |
 | 2 | The command is wrong, or what it was given to read is. `run` sent nothing. `shell` may have sent the requests that came before the bad one. |
 | 3 | No answer, and nothing changed. It couldn't connect, or an answer to a request that only reads was cut off. |
-| 4 | **A write may or may not have happened.** |
-| 5 | A write happened, but its answer couldn't be written out, such as to a full disk. Don't run it again. |
+| 4 | **A write or a change may or may not have happened.** |
+| 5 | A write or a change happened, but its answer couldn't be written out, such as to a full disk. Don't run it again. |
 
 What went wrong goes to standard error, with a code that never changes:
 
@@ -126,7 +126,7 @@ Code: refused
 
 **If it ends with 1 or 3 after some rows have come out, don't use them.** They aren't the whole answer. A table then has no `(2 rows)` at its end, and JSON has no `"complete":true`. CSV has no such mark, so look at the exit code.
 
-### When nobody knows
+### When nobody knows about a write
 
 It tries again by itself for up to a minute, or for one whole try if `--time-limit` is longer than that. A write still only happens once. If the server is full, it waits longer between tries. If it never hears back, it ends with 4 and gives you the write's ID. **To find out, run the same command again with `--write-id` and that ID**, within a day. It's either done already, or it happens now.
 
@@ -162,6 +162,132 @@ Nothing can tell you the ID if the machine stops, or if something kills the tool
 hemolith-cli run --structure --file structure.txt --password-file password.txt
 ```
 
+## Users, roles and databases
+
+| Command | What can come after it |
+| --- | --- |
+| `hemolith-cli user` | `list`, `add`, `remove`, `password`, `give`, `take`, `allow-handing-out`, `stop-handing-out` |
+| `hemolith-cli role` | `list`, `add`, `remove`, `grant`, `revoke` |
+| `hemolith-cli database` | `list`, `add`, `remove` |
+
+`--help` after any of them says more, such as `hemolith-cli user give --help`. They don't need `--database`, and they aren't in the shell.
+
+An admin can do all of it. A manager can only look after the users it makes, and hand out the roles that an admin allows it to.
+
+### Example: a program that makes logins
+
+A program can make a login for each app and remove it later. Give it a manager's login, so that it never has to have an admin's. First, an admin makes a role and says what it allows:
+
+```console
+$ hemolith-cli role add orders --password-file password.txt
+hemolith-cli: Made the role 'orders'. It allows nothing yet.
+```
+
+```console
+$ hemolith-cli role grant orders --allow read --allow add --in shop --table Order --password-file password.txt
+hemolith-cli: The role 'orders' allows that now.
+```
+
+Then comes the manager. Its password goes straight into a file that only you can read:
+
+```console
+$ umask 077; hemolith-cli user add keeper --kind manager --password-file password.txt > keeper.txt
+hemolith-cli: Made the manager 'keeper'. The password is on standard output, and it's never shown again.
+```
+
+```console
+$ hemolith-cli user allow-handing-out keeper orders --password-file password.txt
+hemolith-cli: 'keeper' can hand out the role 'orders' now.
+```
+
+From then on the program can do the rest by itself:
+
+```console
+$ hemolith-cli user add app-7f3a --role orders --user keeper --password-file keeper.txt
+MADE_PASSWORD
+hemolith-cli: Made the user 'app-7f3a'. The password is on standard output, and it's never shown again.
+```
+
+```console
+$ hemolith-cli user list --user keeper --password-file keeper.txt
+ name     | kind     | roles      | hands_out | made_by
+----------+----------+------------+-----------+---------
+ app-7f3a | ordinary | ["orders"] | null      | keeper
+(1 row)
+```
+
+```console
+$ hemolith-cli user remove app-7f3a --user keeper --password-file keeper.txt
+hemolith-cli: Removed the user 'app-7f3a'.
+```
+
+If you remove a manager, everyone it made goes too. The tool names them all.
+
+### New passwords
+
+`user add` and `user password` need a new password. Hemolith makes one, unless you choose it yourself:
+
+- `--choose-password` asks for it twice, and hides what you type.
+- `--new-password-file PATH` reads it from a file. It needs 20 characters or more.
+
+**A password that Hemolith made is only ever on standard output, once, and on a line of its own.** No message or error has it. If standard output is closed or goes to `/dev/null`, nothing is sent. If the password can't be written out after that, such as to a full disk, the tool ends with 5 and shows the command that makes another.
+
+**You always choose your own.** If Hemolith made it and the answer got lost, nobody would have the new one, and the old one might not work any more.
+
+```console
+$ hemolith-cli user password ann --password-file password.txt
+hemolith-cli: Choose your own new password, with --choose-password or --new-password-file PATH. If Hemolith made it and the answer got lost, nobody would have it, and the old one might not work any more.
+```
+
+### What a role allows
+
+`role grant` adds to it, and `role revoke` takes away. They have the same options, and you always have to say how far it goes:
+
+| `--allow` | How far | What it allows |
+| --- | --- | --- |
+| `read`, `add`, `change`, `delete` | `--in DATABASE`, and `--table TABLE` or `--all-tables` | That much in those tables. `change` and `delete` allow reading too. |
+| `structure` | `--in DATABASE` | Changing the structure of the database |
+| `export` | `--in DATABASE` or `--all-databases` | Exporting it |
+
+`--allow` and `--table` can each be there more than once. `structure` and `export` go further than a table, so they need a command of their own.
+
+```console
+$ hemolith-cli role revoke orders --allow add --in shop --table Order --password-file password.txt
+hemolith-cli: The role 'orders' doesn't allow that any more.
+```
+
+```console
+$ hemolith-cli role list --password-file password.txt
+ role   | allows | reach     | database | table
+--------+--------+-----------+----------+-------
+ orders | read   | one table | shop     | Order
+(1 row)
+```
+
+### Databases
+
+```console
+$ hemolith-cli database add farm --password-file password.txt
+hemolith-cli: Made the database 'farm'.
+```
+
+**Removing one can't be undone.** It asks you to type the name again. In a script, `--yes` goes in its place.
+
+```console
+$ hemolith-cli database remove farm --yes --password-file password.txt
+hemolith-cli: Removed the database 'farm'.
+```
+
+### When nobody knows about a change
+
+These changes have no ID, so the tool never sends one again once it may have happened. It ends with 4, and shows the command to run to find out. Mostly that's one of the lists.
+
+- **If nobody else changes the same names, you can run the same command again.** If someone else might, look at the list first.
+- **`name_taken` after `user add`:** the user may be yours from the first time. It shows the command that gets you a password that works.
+- **Your own password:** keep both until you know which one works. It shows the steps.
+
+Ctrl-C while a change is on its way ends in the same way. The change can still happen after that.
+
 ## Another machine
 
 The password and all the data would travel where anyone on the way can read and change them. So connect through something that encrypts, such as an SSH tunnel:
@@ -171,7 +297,3 @@ ssh -N -L 7654:127.0.0.1:7654 the-server
 ```
 
 On a private network that you trust, `--allow-unprotected` lets it connect directly.
-
-## What isn't here yet
-
-There's nothing for making databases, users or roles, because the server can't do that over HTTP yet. They would be commands beside `run` and `shell`.

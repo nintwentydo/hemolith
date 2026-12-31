@@ -1,0 +1,78 @@
+// Lists of users, roles and databases, in any format.
+namespace hemolith.cli
+
+/// Gets a list and writes it out. It changes nothing, so Ctrl-C ends it at once.
+priv fn show_list(what: hemolith.wire.Manage, o: ListOptions) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } fails { Usage } {
+    let db = connect(o.login, .None)?
+    defer hemolith.client.Client.close(move db)
+    let got = try db.manage(what)
+    let found = match move got { .Ok(found) => move found, .Err(e) => return say_failure(e, false, .Command) }
+    let p = new_printer(o.format, false, .Command)
+    if o.format is .Json {
+        // It's the server's own format, so this is just what came.
+        let body = std.bytes.Bytes.new()
+        hemolith.wire.push_managed(mut body, found)
+        p.out.push_str(escaped_json(body.view_of()))
+        p.out.push_str("\n")
+        flush(mut p)
+    } else {
+        let (columns, rows) = as_table(found)
+        for row in rows { if add_row(mut p, columns, row) is .Stop { break } }
+        finish(mut p, .Some(columns), 0)
+    }
+    if p.trouble is .Some(why) {
+        say("The list couldn't be written out: $why. What did come out isn't the whole list, so don't use it.")
+        return NO_ANSWER
+    }
+    if found is .Roles(roles) && !roles.is_empty() && !(o.format is .Json) {
+        for r in roles { if r.permissions is .None { say("This login isn't told what these roles allow."); break } }
+    }
+    WORKED
+}
+
+priv fn text_column(name: str) -> hemolith.wire.Column { hemolith.wire.Column { name: name.clone(), kind: .Text } }
+
+priv fn text(value: str) -> hemolith.wire.Cell { .Value(.Text(value.clone())) }
+
+priv fn maybe(value: Option<str>) -> hemolith.wire.Cell { match value { .Some(value) => text(value), .None => .Value(.Missing) } }
+
+priv fn names(list: Vec<str>) -> hemolith.wire.Cell { .List([text(name) for name in list]) }
+
+/// A list as columns and rows, the way an answer to a query comes.
+priv fn as_table(found: hemolith.wire.Managed) -> (Vec<hemolith.wire.Column>, Vec<Vec<hemolith.wire.Cell>>) {
+    let rows: Vec<Vec<hemolith.wire.Cell>> = []
+    match found {
+        .Users(users) => {
+            let list: hemolith.wire.ColumnType = .List([.Text])
+            for u in users {
+                rows.push([text(u.name), text(u.kind.name()), names(u.roles), if u.hands_out is .Some(roles) { names(roles) } else { .Value(.Missing) }, maybe(u.made_by)])
+            }
+            ([text_column("name"), text_column("kind"), hemolith.wire.Column { name: "roles", kind: list.clone() }, hemolith.wire.Column { name: "hands_out", kind: list }, text_column("made_by")], rows)
+        },
+        .Roles(roles) => {
+            for r in roles {
+                let permissions = r.permissions.clone() ?? []
+                // A role that allows nothing still has a row, or nobody would see that it's there.
+                if permissions.is_empty() { rows.push([text(r.name), .Value(.Missing), .Value(.Missing), .Value(.Missing), .Value(.Missing)]) }
+                for p in permissions {
+                    let (allows, reach, database, table): (str, str, Option<str>, Option<str>) = match p {
+                        .Rows { action, database, table: .Some(table) } => (action_name(action), "one table", .Some(database.clone()), .Some(table.clone())),
+                        .Rows { action, database, table: .None } => (action_name(action), "all tables", .Some(database.clone()), .None),
+                        .Structure { database } => ("structure", "one database", .Some(database.clone()), .None),
+                        .Export { database: .Some(database) } => ("export", "one database", .Some(database.clone()), .None),
+                        .Export { database: .None } => ("export", "all databases", .None, .None),
+                    }
+                    rows.push([text(r.name), text(allows), text(reach), maybe(database), maybe(table)])
+                }
+            }
+            ([text_column("role"), text_column("allows"), text_column("reach"), text_column("database"), text_column("table")], rows)
+        },
+        .Databases(databases) => {
+            for name in databases { rows.push([text(name)]) }
+            ([text_column("name")], rows)
+        },
+        // The library only gives back a list for one of these.
+        _ => ([], rows),
+    }
+}
