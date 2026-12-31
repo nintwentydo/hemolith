@@ -1,7 +1,7 @@
 // Checking `insert`, `update` and `delete`.
 namespace hemolith.run
 
-priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>) -> InsertStep fails { Stop } {
+priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>) -> InsertStep needs { std.sys.Clock } fails { Stop } {
     let first_node = c.plan.nodes.len()
     let t = table_at(mut c, q, name)?
     need(mut c, .Add, t.number)
@@ -23,7 +23,7 @@ priv fn insert(mut c: Checker, q: Asked, name: hemolith.query.Name, sets: Vec<he
     InsertStep { ones, table, id, values, order, at: name.span }
 }
 
-priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>, filter: hemolith.query.ExprId) -> UpdateStep fails { Stop } {
+priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, sets: Vec<hemolith.query.Assignment>, filter: hemolith.query.ExprId) -> UpdateStep needs { std.sys.Clock } fails { Stop } {
     let first_node = c.plan.nodes.len()
     let t = table_at(mut c, q, name)?
     need(mut c, .Change, t.number)
@@ -38,7 +38,7 @@ priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, s
     UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, order, at: name.span }
 }
 
-priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, filter: hemolith.query.ExprId) -> DeleteStep fails { Stop } {
+priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, filter: hemolith.query.ExprId) -> DeleteStep needs { std.sys.Clock } fails { Stop } {
     let first_node = c.plan.nodes.len()
     let t = table_at(mut c, q, name)?
     c.levels.push(Level { row: .Row([t.number]), alias: .None })
@@ -53,7 +53,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
 
 /// Notes everything that deleting from a table could do. Gives the plans of the tables that could have a
 /// reference cleared, because those rows have to be checked again.
-priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> Vec<u32> fails { Stop } {
+priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> Vec<u32> needs { std.sys.Clock } fails { Stop } {
     // An earlier delete from the same table has noted all of it. A request can have thousands of them.
     for i in 0..c.reached.len() { if c.reached[i].table == table { return c.reached[i].cleared.clone() } }
     // Changing the structure empties both lists.
@@ -114,7 +114,7 @@ priv fn list_links(everything: hemolith.schema.Schema) -> Vec<LinkTo> {
 
 /// Checks what each field is set to. Gives the row's ID, if it's set, one node for each slot, and the
 /// slots in the order they were written.
-priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) fails { Stop } {
+priv fn assignments(mut c: Checker, q: Asked, t: hemolith.schema.Table, sets: Vec<hemolith.query.Assignment>, inserting: bool) -> (Option<u32>, Vec<u32>, Vec<u32>) needs { std.sys.Clock } fails { Stop } {
     let size = t.slots().len()
     // Each statement has a list this long. There can be thousands of them, for a table with thousands of fields.
     take_effort(mut c, size, NOWHERE)?
@@ -156,7 +156,7 @@ priv fn is_param(q: Asked, at: hemolith.query.Span) -> bool {
 }
 
 /// Makes a value fit the field it's going into, or refuses it.
-priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -> u32 fails { Stop } {
+priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -> u32 needs { std.sys.Clock } fails { Stop } {
     if f.kind is .Null && !f.is_route { return f.node }
     if wanted is .Json && !(f.soft is .No | .Choice | .Named) { return fit_json(mut c, q, move f, place)? }
     let found = meet(mut c, q, move f, wanted)?
@@ -205,7 +205,7 @@ priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
 }
 
 /// Text sent to a JSON field is JSON text. Any other parameter stands for itself.
-priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fails { Stop } {
+priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 needs { std.sys.Clock } fails { Stop } {
     if is_text(c, f.node) { return read_constant(mut c, q, f.node, .Json, f.at)?.node }
     if is_param(q, f.at) {
         if f.kind is .Json { return f.node }
@@ -231,7 +231,7 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 fai
 
 /// Makes the plan for writing a table, or finds the one that an earlier statement made. A request can have
 /// thousands of statements, and a table can have long checks and long starting values.
-priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 fails { Stop } {
+priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 needs { std.sys.Clock } fails { Stop } {
     for i in 0..c.planned.len() { if c.planned[i].number == t.number { return c.planned[i].plan } }
     let made = new_table_plan(mut c, q, t)?
     let plan = c.plan.tables.len().to_u32()
@@ -240,7 +240,7 @@ priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 fa
     plan
 }
 
-priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan fails { Stop } {
+priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> TablePlan needs { std.sys.Clock } fails { Stop } {
     might_name(mut c, t.number)
     for i in 0..t.fields.len() { if t.fields[i].kind is .Reference(targets) { for to in targets { might_name(mut c, to) } } }
     let slots = t.slots()
@@ -273,7 +273,7 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
 }
 
 /// Checks a `check`, which is a condition on one row of its table and nothing else.
-priv fn rule(mut c: Checker, q: Asked, t: hemolith.schema.Table, id: hemolith.query.ExprId) -> u32 fails { Stop } {
+priv fn rule(mut c: Checker, q: Asked, t: hemolith.schema.Table, id: hemolith.query.ExprId) -> u32 needs { std.sys.Clock } fails { Stop } {
     let levels = std.mem.replace(mut c.levels, [Level { row: .Row([t.number]), alias: .None }])
     let needs = std.mem.replace(mut c.needs, [])
     let totals = c.totals

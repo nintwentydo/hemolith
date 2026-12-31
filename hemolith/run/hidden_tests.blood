@@ -474,14 +474,14 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
 }
 
 /// What it takes to refuse a request: how much checking, how often it asks what the login may do, and the refusal.
-priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32]) -> (u64, u64, str) {
+priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32]) -> (u64, u64, str) needs { std.sys.Clock } {
     let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0, "") }
     let asked = std.sync.Atomic.new(0u64)
     let effort: u64 = 0
     let _ = check_as(request, text, known, params, 0, true, { need =>
         let _ = asked.fetch_add(1, .Relaxed)
         has_number(seen, need.table)
-    }, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
+    }, Cutoff {}, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
     (effort, asked.load(.Relaxed), "")
 }
 

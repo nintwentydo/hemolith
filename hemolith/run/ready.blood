@@ -41,30 +41,33 @@ pub struct Ready {
 /// Every statement is checked before any of them runs, so a mistake in the last one beats a failure in
 /// the first.
 ///
+/// It gives up with `TimeLimit` or `Stopped` when `cutoff` says so. **Never save either as the reply to a write.**
+/// The write wasn't refused, only cut short.
+///
 /// **A refusal never says whether there's a table that the login can't use.** It's the refusal there'd be
 /// without that table, and it takes as long. See `sight.blood`.
-pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, true, may, mut effort)?
+    check_as(request, text, known, params, now, true, may, cutoff, mut effort)?
 }
 
 /// [[check]], with every shortcut turned off: it looks at every row and follows every route. The answers
 /// have to be the same. It's for tests that make sure of that.
-pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool, cutoff: Cutoff = Cutoff {}) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let effort: u64 = 0
-    check_as(request, text, known, params, now, false, may, mut effort)?
+    check_as(request, text, known, params, now, false, may, cutoff, mut effort)?
 }
 
 /// Allows everything, for when nobody's logged in, such as in a test.
 pub fn anything(_: Need) -> bool { true }
 
 /// `effort` goes up by what checking took, whether or not the request is refused.
-priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool, mut effort: u64) -> Ready from { known } fails { Error } {
+priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, shortcuts: bool, may: Need -> bool, cutoff: Cutoff, mut effort: u64) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let may_restructure = may(Need { action: .Structure, table: 0 })
     // It's checked once, and only as this login sees it. Checking it any other way as well, even without using
     // what comes out, would take longer for a hidden table than for one that isn't there.
     let hidden = if may_restructure { [] } else { hidden_tables(known.schema, may) }
-    let c = new_checker(shortcuts)
+    let c = new_checker(shortcuts, cutoff)
     let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
     effort += MOST_EFFORT - c.effort_left
     let ready = make_ready(move c, move result, known, shortcuts)?
@@ -109,12 +112,13 @@ priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {
     false
 }
 
-priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.schema.Schema>) fails { Stop } {
+priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.schema.Schema>) needs { std.sys.Clock } fails { Stop } {
     let request = given.request
     let steps: Vec<Step> = []
     let next: Option<hemolith.schema.Schema> = .None
     let at: u64 = 0
     while at < request.statements.len() {
+        look(mut c, LOOK_PER_EXPRESSION)?
         c.levels.clear()
         c.totals = .Fine
         let newer: Option<hemolith.schema.Schema> = .None
@@ -139,7 +143,7 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
     (steps, next)
 }
 
-priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step fails { Stop } {
+priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step needs { std.sys.Clock } fails { Stop } {
     match s {
         .Select(found) => .Read(select(mut c, q, found)?),
         .Insert { table, sets } => {

@@ -179,6 +179,112 @@ priv fn cut_while_replying(store: MemoryStore, watch: TablesWatch, text: str, wh
     }
 }
 
+/// Each look at the clock is one tick. At tick `at`, someone stops the request.
+priv layer StoppingClock(ticks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>, at: u64): std.sys.Clock {
+    fn now() -> u64 {
+        let tick = ticks.fetch_add(1, .Relaxed) + 1
+        if tick == at { stop.store(true, .Relaxed) }
+        tick
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 0 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+/// Checks a request that's stopped at one tick and out of time at another. Gives how it ended, and how many times
+/// it looked at the clock.
+priv fn check_until(known: view Structure, text: str, stop_at: u64, until: u64) -> (str, u64) {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return ("", 0) }
+    let ticks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(stop_at == 0)
+    let said = check_stoppable(known, request, text, ticks, stop, stop_at, until)
+    (said, ticks.load(.Relaxed))
+}
+
+priv fn check_stoppable(known: view Structure, request: hemolith.query.Request, text: str, ticks: view std.sync.Atomic<u64>, stop: view std.sync.Atomic<bool>, stop_at: u64, until: u64) -> str {
+    let params = Params.new()
+    provide { StoppingClock(ticks, stop, stop_at) } {
+        let _ = check(request, text, known, params, 0, anything, Cutoff { until: .Some(until), stop: .Some(stop) }) catch { e => return e.code().clone() }
+    }
+    "fine"
+}
+
+/// Sends a write with an ID that's stopped at one tick and out of time at another.
+priv fn write_stoppable(store: MemoryStore, text: str, key: WriteKey, ticks: view std.sync.Atomic<u64>, stop: view std.sync.Atomic<bool>, stop_at: u64, until: u64) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params: Params.new(), now: 0, limits: Limits { until: .Some(until), ..PLENTY }, stop: .Some(stop) }
+    provide { StoppingClock(ticks, stop, stop_at), Tables.InMemory(store) } {
+        match (try change_request_once(q, key, mut known, anything) { result => std.bytes.of_str(refused_code(result)) }) {
+            .Ok(bytes) => std.text.from_utf8_lossy(bytes),
+            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+        }
+    }
+}
+
+/// Requests that take long to check, each in a different part of the checker.
+priv fn slow_to_check() -> Vec<str> {
+    [
+        "select n from T where n = 1${" or n = 1".repeat(5_000)}",
+        "select n from T where true${" and exists(T)".repeat(2_000)}",
+        "insert into T set n = 1;".repeat(3_000),
+        "delete from T where false;".repeat(3_000),
+        "select n + 1 as x from T;".repeat(3_000),
+        std.text.join(["alter table T rename to U; alter table U rename to T; select n from T" for _ in 0..500u64], "; "),
+        "select ${std.text.join(["n = 1 as c$i" for i in 0..3_000u64], ", ")} from T",
+    ]
+}
+
+test "checking a request looks at the clock and the flag as it goes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+        for text in slow_to_check() {
+            let (said, looks) = check_until(known, text, std.u64.MAX, std.u64.MAX)
+            if said != "fine" || looks < 20 { dbg("${text[..30]}: $said after $looks looks") }
+            assert said == "fine" && looks >= 20
+            for at in [1u64, 2, looks / 2, looks] {
+                // The look that finds that time is up is the last one.
+                assert check_until(known, text, std.u64.MAX, at) == ("time_limit", at)
+            }
+            // The flag goes up during a look, and it's seen before there's another one.
+            for at in [1u64, 2, looks / 2] { assert check_until(known, text, at, std.u64.MAX) == ("stopped", at) }
+            // Someone stopped it before it began.
+            assert check_until(known, text, 0, std.u64.MAX) == ("stopped", 0)
+        }
+        // It isn't worth a look for a short one.
+        assert check_until(known, "select n from T where id = '${uid(1).text()}'", std.u64.MAX, std.u64.MAX) == ("fine", 0)
+    }
+}
+
+test "a write that's cut short while it's checked isn't on record, so sending it again works" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let text = "insert into T set n = 1;".repeat(300)
+        // A mistake at the end, which it never gets to.
+        let bad = "$text insert into T set bogus = 1"
+        for (stop_at, until, code) in [(1u64, std.u64.MAX, "stopped"), (std.u64.MAX, 1u64, "time_limit")] {
+            let store = store_with("create table T (n int)")?
+            defer MemoryStore.release(move store)
+            for (words, key, wanted) in [(text.clone(), test_key(1, 1), "changed 300"), (bad.clone(), test_key(2, 2), "unknown_field")] {
+                let ticks = std.sync.Atomic.new(0u64)
+                let stop = std.sync.Atomic.new(false)
+                // Nothing has asked whether an earlier copy worked, so it can't say that nothing changed.
+                assert write_stoppable(store, words, key, ticks, stop, stop_at, until) == "nobody knows: $code"
+                // It was the check that gave up, at its first look.
+                assert ticks.load(.Relaxed) == 1
+                // Twice, because the second one only hears what the first one did.
+                for _ in 0..2 {
+                    let going = std.sync.Atomic.new(false)
+                    assert write_stoppable(store, words, key, ticks, going, std.u64.MAX, std.u64.MAX) == wanted
+                }
+            }
+            assert say(store, "select count(*) as n from T", Params.new(), anything) == "changed 0 n | 300"
+        }
+    }
+}
+
 /// Every spot has a way to every other, so there are far more routes than anyone could walk.
 priv fn tangle() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let store = store_with("create table Spot (n int); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b)")?
