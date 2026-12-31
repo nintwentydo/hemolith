@@ -46,7 +46,11 @@ changed, so if their figures have, the machine isn't as it was, and the page say
 
 **It ends with 0 only if every figure that was asked for is there and can be used,** also in the earlier run. The page lists what's missing first.
 
+**If other people need the machine,** add `--wait`. The run then builds, loads and checks everything, says `READY TO TIME`, and waits until there's a file
+called `go` in its folder. The machine only has to be quiet from then on.
+
 **To try a setting,** use `--opt log_mb=64`, in a run of its own. **To see that everything works,** use `--size tiny --preset try`. It takes minutes, and its page starts by saying that nobody should use its figures.
+The tiny data has so few orders that `mixed` can delete them all too early. Then the page says so, and the run ends with 1.
 
 ### When something goes wrong
 
