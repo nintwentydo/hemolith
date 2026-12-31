@@ -693,7 +693,7 @@ mistake: one part would have to call another in the wrong order.
 --- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_used, log_still_switching
 mistake: another part checks this first, so the storage would have to be asked for something that can't be.
 --- write_id_expired
-mistake: a client can get it, as a 503, when its write_id is nearly 24 hours old and goes over that while the write runs. The server should say write_id_too_old then.
+none: the write_id would have to turn 24 hours old while the write runs.
 
 # Codes that stay inside
 

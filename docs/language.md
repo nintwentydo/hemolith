@@ -67,7 +67,7 @@ order by name
 
 ## Routes
 
-A table with `from origin to destination` is a link. If both ends are in the same table, put one of these after `from`. If they aren't, only `paths` with 1 works.
+A table with `from origin to destination` is a link. If both ends are in the same table, put one of these after `from`. If they aren't, only `paths` with 1 works, and it has no `nodes`.
 
 <!-- list: routes -->
 | Source | One row for each |
@@ -91,7 +91,7 @@ order by first.number, last.number
 | ["Brisbane", "Adelaide", "Sydney", "Melbourne"] | [5, 6, 1] | 3500 |
 | ["Brisbane", "Adelaide", "Sydney", "Melbourne"] | [5, 6, 2] | 3500 |
 
-- A route never uses a link twice, but it can come back to its start. Add `start != end` to the `where` to leave that out.
+- A route never uses a link twice, but it can come back to its start. Add `start != end` to the `where` to leave that out, if both ends are in the same table.
 - `cheapest` needs a required `int` with a check such as `cost >= 0`.
 - `where` picks from the finished routes. It can't take links away before the search.
 - **A link that goes both ways** is declared as `between a and b inverse friends`. Use `friends` like any other many rows. You can't read `a` or `b`. To delete one, get its ID with `select first.id from paths(Knows, 1) where start.name = … and end.name = …`, then `delete one from Knows where id = $id`.
@@ -122,7 +122,7 @@ select count(*) as shipments, sum(cost) as total from Shipment
 - `update` and `delete` need a `where`. Write `where true` for every row. They can't name their table with `as`. An `update` works out every new value from the old ones.
 - To act only if something is true, put it in the `where` and use `one`: `update one Product set stock = stock - 1 where name = $name and stock > 0`.
 
-**An answer can get lost after a change is saved.** So send a new UUIDv7 with each change, as `write_id` beside the query. If you don't hear back, send exactly the same request with the same ID, and it won't happen twice. See [what an error tells you](changes.md#what-an-error-tells-you).
+**An answer can get lost after a change is saved.** So send a new UUIDv7 with each change, as `write_id` beside the query. If you don't hear back, send exactly the same request to the same database with the same ID within a day, and it won't happen twice. See [if you don't hear back](changes.md#if-you-dont-hear-back).
 
 ## What isn't there
 

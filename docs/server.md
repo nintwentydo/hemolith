@@ -140,5 +140,5 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
-- **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `maybe_done`.
-- **Its disk fails just as you make it or remove it.** The answer has `maybe_done`, because nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.
+- **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
+- **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

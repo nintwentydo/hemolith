@@ -288,7 +288,7 @@ Refused: repeats
 
 ## Routes
 
-A table that [is a link](tables.md#a-table-as-a-link) can be followed for any number of steps, if both its ends are in the same table. A shipment goes from one warehouse to another, so it can. An inspection goes from an inspector to a shipment, so only `paths(Inspection, 1)` works.
+A table that [is a link](tables.md#a-table-as-a-link) can be followed for any number of steps, if both its ends are in the same table. A shipment goes from one warehouse to another, so it can. An inspection goes from an inspector to a shipment, so only `paths(Inspection, 1)` works. That one has no `nodes`, and you can't compare `start` with `end`.
 
 Put one of these after `from`:
 

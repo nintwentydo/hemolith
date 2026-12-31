@@ -177,14 +177,20 @@ Send exactly the same thing again. It says that it changed a row, and there's st
 ```
 
 - Make a new UUIDv7 for each change, with the time it has now. **Keep it with the change until you get an answer with `"complete":true`, or an error with `"settled":true`.** Keep it even if your program restarts.
-- Send exactly the same request again: the same login, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different. Anything else with that ID is refused with `write_id_reused`.
+- Send exactly the same request again: the same login, address, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different. If anything else is, you get `write_id_reused` or another refusal, and that says nothing about your change.
 - **The ID only counts in one database.** If you send the change to another one, it happens there too. The same goes for a database that was removed and made again, or put back from an older copy.
 - **A refusal with `"settled":true` is kept too.** The same ID gets the same refusal, even if the change would work by now.
 - **An ID is good for a day from the time that's in it,** and not from when you first sent it. After that it can be refused with `write_id_too_old`, because nobody can tell any more whether the change happened. An ID from more than a day ahead is refused as well.
 
 ### What an error tells you
 
-Every error has two marks that say what became of your change:
+Look at the code for these four first:
+
+- `saved_without_answer`: **the change happened.** Don't send it again.
+- `write_id_reused`: another request had this ID before, and that one may have happened. Send that one again, exactly as it was. If you don't have it any more, [look at the data](#when-you-cant-ask).
+- `write_id_too_old` and `damaged_reply`: the server can't tell any more whether it happened. [Look at the data](#when-you-cant-ask).
+
+**For every other error,** two marks say what became of your change:
 
 | `settled` | `maybe_done` | What it means | What to do |
 | --- | --- | --- | --- |
@@ -198,7 +204,7 @@ If no answer comes, or it stops halfway, that counts as the last row. A whole an
 
 ### When you can't ask
 
-If the change had no `write_id`, you can't find out by sending it again. For a few errors that doesn't help even with an ID, and [Error codes](errors.md) marks those with **look first**.
+If the change had no `write_id`, you can't find out by sending it again. For [a few errors](#what-an-error-tells-you) that doesn't help even with an ID.
 
 Look at the data then. That doesn't always give an answer:
 
@@ -225,5 +231,5 @@ insert into Warehouse set name = $c
 
 - A request can have 256 KB of text and 10,000 parameters. [Limits](http.md#limits) has the rest.
 - **Each request happens as a whole, but several requests don't.** If something stops you halfway, the earlier ones are saved. Give each one a `write_id`, and keep a note of which are done.
-- **Give each request more time.** While a lot is being saved, a change can wait a long time for the ones before it. It gets 30 seconds unless you send a longer `time_limit_ms`.
-- If you do get `out_of_time`, look at its marks, as with any error. If they're both `false`, send the same request again with the same ID. Only `time_limit_ms` can be different.
+- **Give each request more time.** While a lot is being saved, a change can wait a long time for the ones before it. It gets 30 seconds, unless [the server's settings](server.md#settings) say something else or you send a longer `time_limit_ms`.
+- **If you do get `out_of_time`, send the same request again with the same ID** and a longer `time_limit_ms`. Don't split it up or change anything else, unless you know that none of your tries happened.

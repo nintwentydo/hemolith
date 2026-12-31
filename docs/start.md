@@ -11,7 +11,7 @@ Copy each block into a terminal, in order. You need Linux, [Blood](https://blood
 From the top folder of the repository:
 
 ```sh
-TRIAL=$(mktemp -d) &&
+TRIAL=$(realpath "$(mktemp -d)") &&
 blood build hemolith.program.main --release -o "$TRIAL/hemolith"
 ```
 

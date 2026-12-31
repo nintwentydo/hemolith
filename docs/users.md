@@ -137,14 +137,18 @@ For an admin, `list_roles` shows every role with its permissions, and `list_data
 
 ### If you don't hear back
 
-**There's no `write_id` for these.** If no answer comes, or an error has `maybe_done`, the change may have happened, or may still be about to. Look at the lists, and only send what's still missing.
+**There's no `write_id` for these.** If no answer comes, or an error has `"maybe_done":true`, the change may have happened, or may still be about to. Look at the lists, and only send what's still missing.
 
 **A change goes by the name, whoever has that name by then.** So sending one again can undo what somebody did in between. A second `remove_database` could remove a new database that has the old one's name. A second `grant` could give back a permission that was just taken away. It's safest if one person or program looks after each name.
 
+**Don't use the name of a removed database again until every try to remove it has had a whole answer.** One that's still on its way would remove the new database, with everything in it.
+
 The lists don't show passwords. **When an admin replaces their own, they should choose the new one themselves,** and keep both until they know which one works:
 
-1. Try the new one, with any request. If it works, that's all.
+1. Send [`list_users`](#every-action) with the new one. If you get the list, that's all. Don't try it with `/health`, which never looks at the password.
 2. If it gets `bad_login`, send the change again with the old one.
 3. If that isn't confirmed either, wait a second and go back to 1.
+
+If neither works and there's no other admin, [run setup again](#admins-and-managers).
 
 If Hemolith makes the password and the answer gets lost, nobody has it, and only another admin can help.

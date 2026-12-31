@@ -2,12 +2,13 @@
 
 **In an app, go by the marks first and the code second.** Every error has `settled` and `maybe_done`, which say [what became of your change](changes.md#what-an-error-tells-you). The code says why. The message is for people, and its wording can change.
 
-A program needs four rules for most of this page:
+A program needs five rules for most of this page:
 
-1. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, or if a table below says **look first**, [look at the data](changes.md#when-you-cant-ask).
-2. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
-3. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
-4. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
+1. **Four codes come before the marks:** `saved_without_answer`, `write_id_reused`, `write_id_too_old` and `damaged_reply`. Do [what's said about them](changes.md#what-an-error-tells-you).
+2. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, [look at the data](changes.md#when-you-cant-ask).
+3. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
+4. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
+5. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
 
 Many errors have a `position`, which says where in the query they are, and some have a `correction` in `details`.
 
@@ -133,12 +134,13 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `bad_parameter`, `bad_parameter_name`, `repeated_parameter`, `too_many_parameters` | A parameter isn't written the right way. | See [values](http.md#values). |
 | `wrong_type`, `bad_text`, `overflow`, `out_of_range`, `no_time_zone` | A parameter's value doesn't fit its type. | Fix the value. |
 | `json_name_twice` | An object in a `json` value has the same name twice. | Take one out. |
-| `json_int_too_big`, `json_too_many_digits` | A number in a `json` value has too many digits to keep. | Put it in quotes. |
+| `json_int_too_big`, `json_too_many_digits` | A number in a `json` value is too big, too close to zero, or has too many digits to keep. | Put it in quotes. |
 | `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`, and use a new `write_id` if you sent one. |
 | `bad_write_id` | The `write_id` isn't a UUIDv7. | Make one with a library. |
 | `write_id_too_new` | Its time is more than a day ahead. | Check the clock. |
 | `write_id_too_old` | It's so old that the server can't tell whether it came before. **Nobody knows whether the change happened.** | [Look first](changes.md#when-you-cant-ask). |
-| `write_id_reused` | The same ID came with something else before. **That write may have happened.** | [Look first](changes.md#when-you-cant-ask). Use a new ID for each change. |
+| `write_id_expired` | The ID turned a day old while the change was running. This try changed nothing. An earlier one may have. | If this was your first try, use a new ID. If not, [look first](changes.md#when-you-cant-ask). |
+| `write_id_reused` | The same ID came with something else before. **That write may have happened.** | Send that one again, exactly as it was. If you don't have it any more, [look first](changes.md#when-you-cant-ask). Use a new ID for each change. |
 | `time_limit_too_long` | It asks for more time than the server allows. | Ask for less. |
 | `wrong_content_type`, `compressed_body`, `body_too_big` | The body isn't plain JSON, or is too big. | See [limits](http.md#limits). |
 | `unknown_path`, `wrong_method`, `bad_target` | There's no such address, or it takes another method. | See [addresses](http.md#addresses). |
@@ -153,7 +155,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `not_logged_in`, `bad_login_header`, `bad_login_name` | There's no login, or it isn't written the right way. | See [logging in](http.md#logging-in). |
 | `bad_login` | The name or the password is wrong. It doesn't say which. | Check both. |
 | `unknown_database` | There's no such database, or this login can't use it. | Check the name and the roles. |
-| `missing_permission` | This login may not do that. | If it should, give one of its roles the [permission](users.md#permissions). If it may only read, leave out `write_id`. |
+| `missing_permission` | This login may not do that. | If it should, give one of its roles the [permission](users.md#permissions). A login that may only read can't send a `write_id`, so leave it out of requests that only read. **Never take it off a change.** |
 | `not_allowed` | This login can't manage users or databases that way. | Use an admin. |
 
 ## Managing users
@@ -171,7 +173,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `out_of_time` | It ran past its time limit. A change may only have been waiting for others. | Send a longer `time_limit_ms`, or narrow it down, or add an index. A change that had a `write_id` [keeps it](changes.md#adding-a-lot-of-rows). |
+| `out_of_time` | It ran past its time limit. A change may only have been waiting for others. | **A change:** send it again exactly as it was, with the same `write_id` and a longer `time_limit_ms`. **A read:** send a longer `time_limit_ms`, narrow it down, or add an index. |
 | `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
 | `too_many_rows` | A `select` gives more rows than `row_limit` or the server's own limit. | Use `limit`. |
 | `row_too_long` | A row you're saving is only just too big, once its references are counted. One that's further over gets `bad_value`. | See [limits](http.md#limits). Split it over two tables. |
