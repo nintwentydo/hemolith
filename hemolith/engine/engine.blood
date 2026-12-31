@@ -227,7 +227,7 @@ fn Engine.save_list(e: Engine, move next: DatabaseList) needs { std.sys.Fs, std.
 
 /// If a disk failed while the list was being saved, finds out which one is there now and goes by that. The caller has the turn, so this
 /// leaves it to the keepers to open a database that turns out to be there.
-fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.be_sure(e: Engine) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     if !e.is_unsure.load(.Acquire) { return }
     let found = e.with_own { o => try o.load_list() }?
     e.list.with { mut l => l = found }
@@ -342,7 +342,7 @@ pub fn Engine.create_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// Gives a prepared database its name, which is the moment it comes to be.
-priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     let Prepared { number, id, opened } = move p
     e.turn.acquire(1)
     defer e.turn.release(1)
@@ -413,7 +413,7 @@ fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std
 
 /// Removes a database and everything in it. Once this returns, no request can start using it, even after a power cut. The ones that
 /// are using it can finish, and its files go after the last.
-pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -423,7 +423,7 @@ pub fn Engine.remove_database(e: Engine, name: str) needs { std.sys.Fs, std.sys.
 }
 
 /// The same by number. If there's no such database any more, there's nothing to do.
-fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.remove_number(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?

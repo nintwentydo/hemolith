@@ -73,7 +73,7 @@ MISTAKES = [
     ("a file or a link where a database's folder should be is followed or deleted", E + "folders.blood",
      "    if there.kind != .Dir {", "    if false {", ("old_list.py", "--only", "not its own")),
     ("a file that someone put beside a database's own goes with it", E + "folders.blood",
-     "        for name in hemolith.store.FILES { if name != \"data.new\" || !has_had_name { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", databases("left_alone")),
+     "        for name in hemolith.store.FILES { if name != \"data.new\" || !has_had_name { delete_file(\"$folder/$name\")? } }\n", "        std.sys.Fs.remove_tree(folder) catch { why => fail disk_error(why) }\n        return .None\n", ("old_list.py", "--only", "not its own")),
     ("someone's file goes because it has the name of one that the server uses", E + "folders.blood",
      "if name != \"data.new\" || !has_had_name {", "if true {", ("old_list.py", "--only", "mixed up")),
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),

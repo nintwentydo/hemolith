@@ -68,7 +68,7 @@ priv fn upkeep(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
 }
 
 /// The small database needs the same. If someone is using it, that can wait. [[Engine.with_own]] notes it if it can't be opened.
-fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
     if !e.turn.try_acquire(1) { return }
     defer e.turn.release(1)
     let kept = try { e.be_sure()?; e.with_own { o => try o.upkeep() }? }

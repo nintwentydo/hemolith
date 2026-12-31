@@ -53,11 +53,9 @@ priv fn keep_folder(folder: str) needs { std.sys.Fs } fails { Error } {
     loop {
         let up = parent_of(at)
         if up == at { return }
-        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up)) catch {
-            // Further up, a folder can be someone else's, or on a disk that can't do this. Then nothing in it was made here.
-            std.sys.IoError { kind: .Denied | .Invalid | .NotPermitted, .. } => {},
-            e => fail disk_error(e),
-        }
+        let flushed = try std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(up))
+        // Further up, a folder can be someone else's, or on a disk that can't do this. Then nothing in it was made here.
+        if flushed is .Err(e) { if !(e.kind is .Denied | .Invalid | .NotPermitted) { fail disk_error(e) } }
         at = up
     }
 }
