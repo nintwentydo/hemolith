@@ -165,7 +165,9 @@ def codes():
             found.setdefault(code, set()).add(where)
     readme = server_readme()
     add("wire, server or access", {code for _, code in readme.codes_in_source()[0]} | readme.FROM_VALUES)
-    if gone := readme.FROM_VALUES - set(arms("value/error.blood", "pub fn Error.code").values()):
+    values = set(arms("value/error.blood", "pub fn Error.code").values())
+    add("value", values)  # The list in readme.py is only what somebody thought that a parameter can get.
+    if gone := readme.FROM_VALUES - values:
         raise Lost(f"hemolith.value has no {', '.join(sorted(gone))}, and FROM_VALUES in hemolith/server/checks/readme.py does")
     if readme.problems:
         raise Lost("hemolith/server/checks/readme.py doesn't understand the source any more")

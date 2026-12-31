@@ -686,6 +686,8 @@ mistake: it says that one of Hemolith's own parts did something impossible.
 mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
 --- row_numbers_ran_out
 mistake: a table has numbers for four quintillion rows.
+--- ids_exhausted
+mistake: an ID has room for the time up to the year 10889.
 --- already_begun, busy, must_undo, not_begun, request_over, write_stopped, other_database, loaded_for_another_write
 mistake: one part would have to call another in the wrong order.
 --- bad_place, bad_row_id, bad_schema, lost_clash, no_such_index, no_such_page, no_such_row, no_such_table, not_a_reference, not_a_time, not_an_index, keys_out_of_order, record_empty, record_too_large, reply_too_long, root_extra_too_long, value_too_long, write_id_used, log_still_switching
@@ -709,6 +711,16 @@ never: it's sent as database_stopped or database_unavailable.
 never: the store makes room and tries again.
 --- does_not_fit
 never: only the storage that tests keep in memory says this. A real database says change_needs_every_row.
+--- not_finite
+never: a parameter that isn't a number gets bad_text, and a sum that gets too big number_overflow.
+--- wrong_table
+never: it's sent as bad_value, or the query is refused first, with type_mismatch.
+--- no_key
+never: the query is refused first, with not_comparable or type_mismatch.
+--- too_many_fields
+never: the query is refused first, with slots_ran_out.
+--- needs_names
+never: only what writes a request for a client says this.
 --- reserved_name, built_in_type
 never: the query is refused first, with reserved_word.
 --- long_name
