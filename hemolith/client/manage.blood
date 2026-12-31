@@ -31,8 +31,10 @@ priv fn try_managed(c: Client, work: Work, change: hemolith.wire.Manage, id: str
         let held = std.bytes.Bytes.with_capacity(1024)
         let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes, reply_until)
         if ended is .Err(short) {
-            if short is .TooLong { return Came { outcome: .Hopeless, trouble: trouble("answer_too_big", "The answer is bigger than most_answer_bytes allows. Make that setting bigger.") } }
-            return cut(short)
+            let came = cut(short)
+            // A list can't be read row by row, so `read_each` is no help here.
+            if short is .TooLong { came.trouble.message = "The answer is bigger than most_answer_bytes allows. Make that setting bigger." }
+            return came
         }
         let read = try hemolith.wire.read_managed(held.view_of())
         // An error never comes with the status 200 here.
@@ -175,7 +177,8 @@ priv fn words_for(about: About, code: str, message: str) -> Option<str> {
         "random_failed" => "The server's machine gave no random numbers to make a password from.",
         "no_users" => "The server couldn't get at its users. That's a mistake in Hemolith.",
         "too_many_connections" => "The server is full: all of its connections are in use.",
-        "too_many_bodies" | "memory_busy" | "too_busy" => "The server has too much to do.",
+        "too_many_bodies" | "memory_busy" | "too_busy" | "answers_busy" => "The server has too much to do.",
+        "answer_too_big" => "This list is too big for the memory that the server keeps for answers.",
         "stopping" => "The server is stopping.",
         "head_too_slow" | "request_too_slow" => "The request took too long to arrive.",
         "body_too_big" | "head_too_big" => "The request is too big for the server.",
