@@ -179,9 +179,9 @@ MISTAKES = [
     ("the server doesn't know how many files its databases need", P + "program.blood", "    settings.other_files = e.more_files()\n", "    settings.other_files = 1\n",
      databases("room_for")),
     ("settings are used before they're checked", "hemolith/server/server.blood",
-     "    let _ = check_settings(settings)?\n    make_room_for_files", "    make_room_for_files", databases("odd_settings")),
+     "    let _ = check_settings(settings)?\n    let threads = ", "    let threads = ", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
-     ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
+     ("    let ready = try hemolith.server.get_ready(settings)\n    let signals = match move ready {\n        .Ok(signals) => signals,\n        .Err(why) => {\n            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "    std.sys.Signals.close(move signals) ?? ()\n"), ("", ""), KILL),
 ]
 
