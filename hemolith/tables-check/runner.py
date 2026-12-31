@@ -34,6 +34,8 @@ INSIDE = {"insert", "update", "delete", "restructure", "look", "finish", "undo",
 
 
 CUT = "cut short"
+# The clock can go back to more than a day before a write that was saved, and then that write comes again.
+WENT_BACK = ("a saved write came again on a clock that went back past it", "a write whose reply had gone came again on a clock that went back past it")
 
 
 class Wrong(Exception):
@@ -203,39 +205,39 @@ class Runner:
         if got == "same" and found["reply"] != self.replies[id][1]:
             raise Wrong(f"the write {id} was told {short(found['reply'])} and first heard {short(self.replies[id][1])}")
         self.counts["write ID: " + got] += 1
+        if id in self.replies and self.is_far_ahead(id):
+            self.counts[WENT_BACK[got == "expired"]] += 1
         self.counts["a write was told again after opening again"] += got == "same" and self.replies[id][2] < self.counts["opened again"]
         return got
 
     def right_earlier(self, id, print):
-        """What a layer can say about a write. A record that's more than a day old can have gone."""
-        time, expiry = id_ms(id), self.layer["expiry"]
+        """What a layer can say about a write. A record that's more than a day old can have gone.
+
+        Only a write that would be new can have an ID from too far ahead. The clock can have gone back since one was saved, and an app
+        that hears that its ID is no good sends the write again with another. So one that has a reply, or could have had one that's
+        gone, never hears that."""
         if uuid.UUID(id).version != 7:
             return {"bad_write_id"}
+        time, expiry, is_saved = id_ms(id), self.layer["expiry"], id in self.replies
+        right = {"new"}
+        if is_saved:
+            right = {"same" if self.replies[id][0] == print else "different"}
         if expiry == "saved":
-            return self.right_by_save_time(id, print)
-        right = set()
-        if id in self.replies:
-            right.add("same" if self.replies[id][0] == print else "different")
-            if expiry and time < self.latest - DAY:
+            # This layer goes by when it saved each record, and not by the time in the ID.
+            gone = {old for old, (_, _, _, kept) in self.replies.items() if kept < self.latest - DAY}
+            if id in gone or not is_saved and any(id <= old for old in gone):
                 right.add("expired")
-        elif expiry and time < self.clock - DAY:
-            return {"expired"}
-        else:
-            right.add("new")
-            if expiry and time < self.latest - DAY:
+        elif expiry:
+            if not is_saved and time < self.clock - DAY:
+                return {"expired"}
+            if time < self.latest - DAY:
                 right.add("expired")
-        if expiry and time > self.clock + DAY:
+        if expiry and self.is_far_ahead(id) and "new" in right:
             right = right - {"new"} | {"bad_write_id"}
         return right
 
-    def right_by_save_time(self, id, print):
-        """The same, for a layer that goes by when it saved each record, and not by the time in the ID."""
-        if id_ms(id) > self.clock + DAY:
-            return {"bad_write_id"}
-        gone = {old for old, (_, _, _, kept) in self.replies.items() if kept < self.latest - DAY}
-        if id in self.replies:
-            return {"same" if self.replies[id][0] == print else "different"} | ({"expired"} if id in gone else set())
-        return {"new"} | ({"expired"} if any(id <= old for old in gone) else set())
+    def is_far_ahead(self, id):
+        return id_ms(id) > self.clock + DAY
 
     def on_insert(self, row, table, values, own=False, at=0, id_of=None):
         t = self.truth.shape.table(table)

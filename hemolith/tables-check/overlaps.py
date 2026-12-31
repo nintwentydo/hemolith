@@ -208,6 +208,35 @@ def a_refusal_that_took_a_day(s):
     s.ask("End")
 
 
+@script
+def a_second_reply_on_a_clock_that_went_back(s):
+    """The clock is more than a day before the write's ID now. It still has one reply, or had one."""
+    simple(s)
+    key, other = s.key("w"), s.key("w", 2)
+    s.start()
+    s.keep(key, "no", "new")
+    for word, why, theirs in (("same", "write_id_used", "different"), ("expired", "write_id_expired", "expired")):
+        if word == "expired":
+            s.move_clock(2 * DAY)
+            s.keep(s.key("later", at=2 * DAY), "no", "new")
+            s.move_clock(-2 * DAY)
+        s.move_clock(-DAY - 1)
+        s.keep(key, "again", word, "no" if word == "same" else None)
+        s.keep(other, "again", theirs)
+        s.begin()
+        s.earlier(key, word, "no" if word == "same" else None)
+        s.finish(key, "again", refused=why)
+        s.ask("Undo")
+        s.begin()
+        s.finish(other, "again", refused=why)
+        s.ask("Undo")
+        s.move_clock(DAY + 1)
+    s.move_clock(-DAY - 1)
+    s.ask("KeepRefusal", key=s.key("ahead", at=1), reply="no", refused="bad_write_id")
+    s.ask("Settle")
+    s.ask("End")
+
+
 # The structure moves on
 
 @script

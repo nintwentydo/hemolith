@@ -29,7 +29,7 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
-BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
+BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:")
 THE_REST = ("random:", "compare:", "saving:", "power:")
 
 # What runs each `blood` command, if there is anything.
@@ -44,6 +44,7 @@ LOOKS_AT_THE_ROOT = """    let before = s.store.with_desk { mut d => d.saved.gen
     s.wait_for(done?)?
     let again = s.store.with_desk({ mut d => d.saved.generation }) != before
 """
+TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n"
 
 # What goes wrong, the file, the code as it is, and the broken version.
 MISTAKES = [
@@ -176,15 +177,19 @@ MISTAKES = [
     ("an old write ID with no record can run", "replies.blood",
      "    if time_of(write.id) + m.s.db.keep_ms < ms { return .Expired }\n", ""),
     ("a write ID below the floor can run", "replies.blood",
-     "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", ""),
+     "        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", ""),
     ("a damaged floor is used as it is", "replies.blood",
-     "    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }\n", ""),
+     "        if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }\n", ""),
     ("a reply is saved by a later time than it was checked by", "finish.blood",
      "    save_request(m, plan, mut d, reply, now, cutoff)?\n", "    save_request(m, plan, mut d, reply, std.sys.Clock.wall().ns, cutoff)?\n"),
     ("a refusal is saved by a later time than it was checked by", "replies.blood",
      "save_one_reply(m, mut d, r, now)? }", "save_one_reply(m, mut d, r, std.sys.Clock.wall().ns)? }"),
     ("a write ID can be from next week", "replies.blood",
-     " || time_of(write.id) > ms + MOST_AHEAD", ""),
+     TOO_FAR_AHEAD, ""),
+    ("a saved write is refused if the clock has gone back past its ID", "replies.blood",
+     "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n", TOO_FAR_AHEAD + "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n"),
+    ("a write whose reply has gone is refused if the clock has gone back past its ID", "replies.blood",
+     "    let floor: Vec<u8> = []\n", TOO_FAR_AHEAD + "    let floor: Vec<u8> = []\n"),
     ("a reply is cleared too soon", "replies.blood",
      "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {"),
     ("saving a reply doesn't look for one that's there", "replies.blood",
@@ -277,7 +282,7 @@ MISTAKES = [
     ("after a change that failed, reads can see half of it", "layer.blood",
      "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", ""),
     ("a damaged floor is used if it's as long as an ID", "replies.blood",
-     "    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) {", "    if floor.len() != 16 {"),
+     "        if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) {", "        if floor.len() != 16 {"),
     ("a tidy-up that fails after the first save since the last one says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,
      LOOKS_AT_THE_ROOT + "    if again { s.tidy_if_due()? } else { s.tidy_if_due() ?? {} }\n"),
     ("a tidy-up that fails after a later save says that nobody knows", "../store/write.blood", LAST_OF_A_SAVE,

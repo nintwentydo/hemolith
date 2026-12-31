@@ -25,6 +25,7 @@ FOR_READING = """    // It sees everything through its own write.
     if d.is_over { fail fault("request_over", 0) }
 """
 COVER_KEPT = "    if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }\n"
+TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n"
 CLOSED = """    w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
 """
@@ -125,9 +126,12 @@ MISTAKES = [
 
     # Write IDs and replies
     ("another write with the same ID gets the first one's reply", ROWS, (REPLIES, "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.len() >= FINGERPRINT {")),
-    ("a write ID from far ahead is fine", ROWS, (REPLIES, " || time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }", " { fail .BadWriteId }")),
+    ("a write ID from far ahead is fine", ROWS, (REPLIES, TOO_FAR_AHEAD, "")),
     ("clearing old replies leaves no floor", ROWS, (REPLIES, "    d.trees.write[0].put(m.s.inner, META, b\"floor\", last) catch { e => fail store_refusal(e) }\n", "")),
-    ("a write at the floor is new", ROWS, (REPLIES, "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("a write at the floor is new", ROWS, (REPLIES, "        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("a saved write is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n",
+                                                                              TOO_FAR_AHEAD + "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n")),
+    ("a write whose reply has gone is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let floor: Vec<u8> = []\n", TOO_FAR_AHEAD + "    let floor: Vec<u8> = []\n")),
     ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
     ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
     ("finish doesn't look at the reply before it keeps it", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),

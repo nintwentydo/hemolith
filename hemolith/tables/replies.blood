@@ -14,9 +14,12 @@ const FINGERPRINT: u64 = 32
 fn clock_ms(ns: i64) -> u64 { if ns <= 0 { 0 } else { (ns / 1_000_000).to_u64() } }
 
 /// What became of an earlier write with this ID. `now` is the time of day.
+///
+/// **An ID from too far ahead is only refused if the write would be new.** The clock can have gone back since a write was saved. If it was
+/// told that its ID is no good, the app would send it again with another, and it would happen twice.
 fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteKey, now: i64) -> hemolith.run.Earlier needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    if !hemolith.value.is_v7(write.id) { fail .BadWriteId }
     let ms = clock_ms(now)
-    if !hemolith.value.is_v7(write.id) || time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }
     let saved: Vec<u8> = []
     let key = id_key(write.id)
     let found = w.get(m.s.inner, REPLIES, key, mut saved) catch { e => fail page_refusal(e) }
@@ -27,10 +30,12 @@ fn look_earlier(m: Here, mut w: hemolith.store.Write, write: hemolith.run.WriteK
     if time_of(write.id) + m.s.db.keep_ms < ms { return .Expired }
     let floor: Vec<u8> = []
     let has_floor = w.get(m.s.inner, META, b"floor", mut floor) catch { e => fail page_refusal(e) }
-    if !has_floor { return .New }
-    // If it's damaged, anything could seem to be below it.
-    if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }
-    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }
+    if has_floor {
+        // If it's damaged, anything could seem to be below it.
+        if floor.len() != 16 || !hemolith.value.is_v7(id_at(floor, 0)) { fail read_refusal(bad_meta(7)) }
+        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }
+    }
+    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }
     .New
 }
 

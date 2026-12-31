@@ -2,6 +2,8 @@
 
 import json
 
+from runner import WENT_BACK
+
 DAY = 86_400_000
 STORIES = {}
 
@@ -475,6 +477,23 @@ def old_writes():
     events += request(key="k1", print=1) + request(key="early", print=1, at=-1) + [["reopen"]] + request(key="k1", print=1)
     events += request(key="early2", print=1, at=-1) + request(key="late", print=1, at=1) + [["clock", {"ms": 10 * DAY}], ["reopen"]]
     return events + [e for i in range(0, 40, 9) for e in request(key=f"n{i}", print=1)] + request(put("r2", "A", n="2"), key="z", print=1)
+
+
+@story(*WENT_BACK, needs="expiry")
+def a_clock_that_goes_back_past_a_write():
+    """Whatever the clock says, a write that was saved is never told that its ID is no good. The app would send it again with another."""
+    events = restructure(table("A", field("n", "int"), unique=[("n",)]))
+    # One that worked, one that was refused, and one from a clock that was nearly a day ahead.
+    events += request(put("r1", "A", n="1"), key="k1", print=1) + request(put("r2", "A", n="1"), key="k2", print=1) + request(key="k3", print=1, at=DAY - 1000)
+    again = [e for k in (1, 2, 3) for e in request(key=f"k{k}", print=1) + request(key=f"k{k}", print=2)]
+    for i, back in enumerate((2000, DAY + 1000, 400 * DAY)):
+        events += [["clock", {"ms": -back}]] + again + request(key=f"never{i}", print=1, at=DAY + 1) + [["reopen"]] + again + [["clock", {"ms": back}]]
+    # Their replies go, and then the clock goes back.
+    events += [["clock", {"ms": 3 * DAY}]] + request(key="k4", print=1) + request(key="k5", print=1) + again
+    for i, back in enumerate((3 * DAY, 4 * DAY + 1000, 400 * DAY)):
+        events += [["clock", {"ms": -back}]] + again + request(key="k4", print=1) + request(key=f"nor{i}", print=1, at=9 * DAY) + [["reopen"]] + again
+        events += [["clock", {"ms": back}]]
+    return events + request(put("r3", "A", n="3"), key="k6", print=1)
 
 
 @story("a row that takes several pages")
