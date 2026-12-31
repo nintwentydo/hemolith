@@ -43,3 +43,7 @@ test "a change that isn't built yet says so, and doesn't blame the disk" {
     assert !e.maybe_done()
     assert !e.message.contains("storage")
 }
+
+test "a request can put lists as deep as an answer can name, and no deeper" {
+    assert hemolith.run.MOST_LISTS == hemolith.wire.MAX_LIST_DEPTH
+}

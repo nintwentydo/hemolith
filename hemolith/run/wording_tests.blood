@@ -105,7 +105,10 @@ test "lists can go 32 deep, and one more is refused before anything runs" {
             if !said.starts_with("too_deep at 7..") || !said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []") { dbg(said.clone()) }
             assert said.starts_with("too_deep at 7..") && said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []")
         }
-        // Lists next to each other don't add up, and neither do ones that only choose rows.
+        // The deepest thing in a pair counts, wherever it is.
+        assert say(store, "select list(${lists_in_lists(MOST_LISTS, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select list(${lists_in_lists(MOST_LISTS - 1, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
+        // Lists next to each other don't add up.
         let wide = std.text.join(["list(n from kids) as x$i" for i in 0..40u64], ", ")
         assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0 ")
         // A change in the same request isn't kept, and neither is one that comes with nothing to run.
@@ -132,7 +135,9 @@ test "dropping a column only needs with data if a row has something in it" {
             ("alter table T drop column a, drop column c with data, drop column n", "This would lose what's in T.n, and"),
             ("alter table Other drop column y; alter table T drop column a; alter table Other drop column x", "This would lose what's in Other.x, and"),
             ("alter table T drop column a; alter table Other drop column x; alter table T drop column b", "This would lose what's in Other.x, and"),
+            ("alter table T drop column a; alter table Other drop column y; alter table T drop column b; alter table Other drop column x", "This would lose what's in T.b, and"),
             // Whatever it's called by then, it's the saved field that counts.
+            ("alter table T drop column a, rename column b to a", "changed 0"),
             ("alter table T rename column b to e, drop column e", "This would lose what's in T.e, and"),
             ("alter table T rename column a to e, drop column e", "changed 0"),
             ("alter table T rename column a to z, rename column b to a, drop column a", "This would lose what's in T.a, and"),
@@ -272,6 +277,18 @@ test "two enum fields that can't be compared say why, and giving them one type w
         // Both lists are ('a') at the end, and x > y isn't true of them any more. So the row would break its own check.
         all_say("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [
             ("alter table T alter column x drop value 'a', alter column x rename value 'b' to 'a', alter column y drop value 'b'", "type_mismatch"),
+        ])?
+    }
+}
+
+// The shared questions take `syntax` for these as well, so they can't notice a change.
+test "a keyword in place of a name and a comparison with null have codes of their own" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_say("create table T (n int)", [
+            ("select n as null from T", "not read: reserved_word "),
+            ("select n from null", "not read: reserved_word "),
+            ("select n from T where n = null", "not read: null_comparison "),
+            ("select n from T where n < null", "not read: null_comparison "),
         ])?
     }
 }

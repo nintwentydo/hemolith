@@ -266,6 +266,8 @@ test "a shortcut doesn't hide a row that has to refuse the request" {
             ("select start.d as d from paths(Way, 1) where not (start.c = 1) and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start.c is null and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start.c is not null and 10 / end.x > 1", "changed 0 d | 1"),
+            // Asking about the same field twice doesn't mean it's there the second time.
+            ("select start.d as d from paths(Way, 1) where start.c > 0 and start.c < 9 and 10 / end.x > 1", "divide_by_zero"),
             // Nothing can equal a missing value, but nothing's ruled out by it either.
             ("select start.d as d from paths(Way, 1) where start.d = $$nothing and 10 / end.x > 1", "divide_by_zero"),
             ("select start.d as d from paths(Way, 1) where start = $$nothing and 10 / end.x > 1", "divide_by_zero"),

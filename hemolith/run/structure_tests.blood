@@ -546,3 +546,19 @@ test "changing a big structure is refused before it starts, and an ordinary one 
         assert store.schema().tables().len() == 9_003
     }
 }
+
+test "choices dropped from two enum types at once are looked for in the rows of both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create type A as enum ('x', 'y'); create type B as enum ('x', 'y'); create table T (n int, a A); create table U (n int, b B);
+            insert into T set n = 1, a = 'x'; insert into U set n = 1, b = 'x'"
+        let both = { a: str, b: str => "alter type A drop value '$a'; alter type B drop value '$b'" }
+        for (text, wanted) in [(both("y", "y"), "changed 0"), (both("x", "y"), "does_not_fit at 26..27"), (both("y", "x"), "does_not_fit at 56..57"),
+            ("alter type B drop value 'x'; alter type A drop value 'y'", "does_not_fit at 24..27")] {
+            let store = store_with(setup)?
+            let said = say(store, text, Params.new(), anything)
+            MemoryStore.release(move store)
+            if !said.starts_with(wanted) { dbg("$text: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
