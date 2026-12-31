@@ -397,7 +397,7 @@ MISTAKES = [
      "if v is .Enum(own) { own.choice == choice } else { false }", "if v is .Enum(own) { own.choice == choice || true } else { false }"),
     ("two fields that one change is about go by slot", "../schema/steps.blood",
      "    for i in 0..now.fields.len() {\n        let f = now.fields[i]\n        let from = slot_before(",
-     "    let by_slot = [j for j in 0..now.fields.len()]\n    by_slot.sort_by { a, b => now.fields[a].slot.cmp(now.fields[b].slot) }\n    for i in by_slot {\n        let f = now.fields[i]\n        let from = slot_before("),
+     "    let places = [j for j in 0..now.fields.len()]\n    places.sort_by { a, b => now.fields[a].slot.cmp(now.fields[b].slot) }\n    for i in places {\n        let f = now.fields[i]\n        let from = slot_before("),
     ("a row that's too long comes before a later field", "../run/misfits.blood", "    if slot.is_some() != than_slot.is_some() { return slot.is_some() }\n", ""),
     ("a check that's gone again still has its step", "../schema/apply.blood", "                let _ = d.notes.try_remove(i)\n", ""),
     ("a step in the log forgets which choice it was about", "record.blood",
