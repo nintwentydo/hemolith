@@ -1106,6 +1106,15 @@ class Failures(unittest.TestCase):
         at = prepared.index(("plant", "tiny"))
         self.assertEqual((prepared[at - 1], prepared[at + 1]), (("safety", "small"), ("gen", "large")))
 
+    def test_a_whole_run_of_a_few_workloads_still_checks_every_answer(self):
+        b, asked = self.bench(workloads="order_by_id,insert_order"), {}
+        with unittest.mock.patch.object(bench, "do", lambda args, step, size, part=None: asked.setdefault(step, set()).add(args.workloads)), \
+                unittest.mock.patch.object(bench, "estimate", lambda *_: ""), unittest.mock.patch.object(bench, "room_on_disk", lambda *_: ""), \
+                unittest.mock.patch.object(bench.Bench, "spec", b.spec):
+            self.assertTrue(bench.do_all(b.args, ["small"]))
+        self.assertEqual({s: asked[s] for s in ("check", "plant", "safety", "time")},
+                         {"check": {""}, "plant": {""}, "safety": {""}, "time": {"order_by_id,insert_order"}})
+
     def test_a_command_that_never_ends_is_stopped(self):
         b = self.bench()
         with unittest.mock.patch.dict(bench.MOST_MINUTES, {"totals": (0, 0.01, 0)}), self.assertRaises(bench.Trouble) as e:

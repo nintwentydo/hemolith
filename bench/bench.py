@@ -1416,7 +1416,9 @@ def do_all(args, sizes, timing=True):
             beat.now = f"part {n} of {len(plan)}: {size}, {step}"
             say(f"=== {beat.now}")
             # The stand-ins answer from memory, so the size makes no difference to them.
-            mine = argparse.Namespace(**vars(args) | {"page_often": True, "db": args.db if step != "time" or size == sizes[0] else real_databases(args)})
+            # Asking for a few workloads only means timing those. Without the whole check none of them would count, and it can't be asked about writes.
+            mine = argparse.Namespace(**vars(args) | {"page_often": True, "db": args.db if step != "time" or size == sizes[0] else real_databases(args),
+                                                      "workloads": args.workloads if step == "time" else ""})
             bench = Bench(argparse.Namespace(**vars(mine) | {"size": size}))
             try:
                 do(mine, step, size, bool(args.db or args.workloads) if step == "time" else None)
