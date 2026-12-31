@@ -451,7 +451,11 @@ def one_at_a_time(program):
         server.start()
         for words in (("serve", server.data, "port=0"), ("setup", server.data, "bob"), ("create-database", server.data, "b"),
                       ("remove-database", server.data, "shop"), ("databases", server.data)):
-            ran = server.command(*words, works=False)
+            try:
+                ran = server.command(*words, works=False)
+            except subprocess.TimeoutExpired:
+                check(False, f"{words[0]} beside a server went on running")
+                continue
             check(ran.returncode == 1 and "another server or command is using this folder" in ran.stderr, f"{words[0]} beside a server: {ran.returncode} {ran.stderr}")
         check(server.client().ask("create table T (n int)")["complete"], "the server minded")
         for folder in ("nothing here", "deeper/than/that"):
