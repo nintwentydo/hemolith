@@ -145,3 +145,66 @@ priv fn differing(a: [(u64, u64, u64)], b: [(u64, u64, u64)]) -> u64 {
     for x in b { if !a.any({ y => y == x }) { count += 1 } }
     count
 }
+
+/// Requests that point at a table, save rows, and make the table later. The rows can point at rows that come later too.
+priv const MADE_LATER: [(str, str); 4] = [
+    ("create table A (n int unique, b references B optional); insert into A set n = 1; create table B (m int unique); insert into B set m = 5; update A set b = one(B where m = 5) where n = 1", "changed 3"),
+    ("create table A (n int, b references B optional on delete cascade); insert into A set n = 1; insert into A set n = 2; create table B (m int, a references A optional); insert into B set m = 5, a = one(A where n = 2); update A set b = one(B where m = 5) where n = 1", "changed 4"),
+    ("create table Before (n int); insert into Before set n = 9; create table A (n int, b references B optional, c references C optional); insert into A set n = 1; create table C (m int); insert into C set m = 1; update A set c = one(C where m = 1) where n = 1; insert into Before set n = 10; create table B (m int, unique (m)); insert into B set m = 2; delete from Before where n = 9", "changed 7"),
+    ("create table A (n int, b references B optional); insert into A set n = 1; create table B (m int); insert into B set m = 1; drop table A with data; drop table B with data", "changed 2"),
+]
+
+test "whole: a request can point at a table that it makes later, and a replay does the same again" {
+    let wrong = ""
+    for (text, answer) in MADE_LATER {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            create("/db", small())?
+            let before = {
+                let db = open("/db", small())?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert send_whole(mut s, TOWN, true)?.starts_with("changed")
+                let said = send_whole(mut s, text, true)?
+                if said != answer { wrong = "$wrong ## $said, not $answer, to $text" }
+                whole_state(db, mut s)?
+            }
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            assert whole_state(db, mut s)? == before
+        }
+    }
+    assert wrong == ""
+}
+
+test "whole: a table that's pointed at and never made can't be saved" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let expects = hemolith.schema.apply(schema, [.ExpectTable("Later"), new_table("A", [ref_field("b", ["Later"], .Restrict)], [], .None)], 777)?
+                hemolith.run.Changes.restructure(expects.schema, expects.steps, hemolith.run.Cutoff {})?
+                let number = number_of_table(expects.schema, "Later")
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("table_not_made", number.to_u64()))
+                hemolith.run.Changes.undo()
+                // Making it is all that was missing.
+                begin_now()?
+                hemolith.run.Changes.restructure(expects.schema, expects.steps, hemolith.run.Cutoff {})?
+                let made = hemolith.schema.apply(expects.schema, [new_table("Later", [int_field("n")], [], .None)], 777)?
+                assert number_of_table(made.schema, "Later") == number
+                hemolith.run.Changes.restructure(made.schema, made.steps, hemolith.run.Cutoff {})?
+                save_it()?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}

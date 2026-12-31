@@ -155,6 +155,7 @@ MISTAKES = [
      "if work.is_gone(far_table, across.other) { 0 } else { across.other }", "across.other"),
     ("a deleted row is still a target", "reads.blood",
      "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", ""),
+    ("a table that's pointed at and never made is saved", "finish.blood", "if t.version == 0 { fail refused(\"table_not_made\", t.number.to_u64()) }", "let _ = t"),
     # References
     ("a reference to nothing is saved", "finish.blood",
      "            if is_first { missing = .Some((each, to)) }", "            let _ = is_first"),
