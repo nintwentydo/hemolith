@@ -15,6 +15,9 @@ priv struct Conn {
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
+    /// The last time limit that this went past, and how many bytes still count for it. See [[receive_more]].
+    priv passed: u64 = 0,
+    priv overtime: u64 = 0,
     /// Which thread this is, and so which of [[Shared.progress]] is its own.
     priv thread: u64 = 0,
 }
@@ -52,12 +55,21 @@ priv fn receive(fd: std.os.Fd, mut c: Conn, until: u64, phase_limit: u32, shared
 }
 
 /// Waits for more of a request that has begun. A client that always has some ready would never run out of time in [[receive]], so this looks at
-/// that first. What completes the request still counts, even if its time is up once that's been read.
+/// that first.
+///
+/// **What had arrived by then still counts.** The server can be late itself, with the login for example, and that isn't the client's fault. But
+/// it only finds out once for each limit how much that is, and nothing after that counts.
 priv fn receive_more(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     // Nothing that isn't running yet starts any more, so there's no point in reading the rest.
     if phase(shared) >= FINISHING { return .Stopping }
-    if std.sys.Clock.now() >= until { return .Late }
-    receive(fd, mut c, until, FINISHING, shared)
+    if std.sys.Clock.now() < until { return receive(fd, mut c, until, FINISHING, shared) }
+    let left = if c.passed == until { c.overtime } else { std.sys.Net.readable(fd) ?? 0 }
+    if left == 0 { return .Late }
+    let before = c.rx.len()
+    let got = receive(fd, mut c, until, FINISHING, shared)
+    c.passed = until
+    c.overtime = left.saturating_sub(c.rx.len() - before)
+    got
 }
 
 /// Whether trying again may work: nothing was ready, or a signal got in the way.

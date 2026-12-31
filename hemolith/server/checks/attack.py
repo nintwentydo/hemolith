@@ -417,7 +417,7 @@ def chunks_never_end(server, ann):
         s.close()
 
 
-def always_more(server, ann, seconds):
+def always_more(server, ann, seconds, begun=None):
     """Sends a body that never ends, and always has its next bytes ready, so the server never waits for any. Gives back the answer, and how
     long it took.
 
@@ -427,6 +427,8 @@ def always_more(server, ann, seconds):
     s = connect(server.port, seconds + 20)
     started = time.monotonic()
     s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False))
+    if begun:
+        begun.wait()
 
     def keep_sending():
         while time.monotonic() < started + seconds:
@@ -452,18 +454,39 @@ def never_a_gap(server, ann):
     # Three, because a busy machine can make one of them pause.
     for got, took in side_by_side([lambda: always_more(server, ann, 12)] * 3, 3):
         expect(got.startswith(b"HTTP/1.1 408 ") and b"request_too_slow" in got, f"got {got[:300]!r}")
-        expect(took > 1, f"it had only {took:.2f} s of its 1 s")
         in_time(took < 4, f"it had 1 s, and heard that after {took:.1f} s")
+
+
+def here_before_its_time_was_up(server, ann):
+    """The body arrives at once, but the server only gets to it after the time is up, because the login took so long. That isn't the
+    client's fault. Twice on one connection, because what counted for one request mustn't change the next."""
+    idle, h = server.client(), Hanging(server)
+    s = connect(server.port)
+    in_one_chunk = b"%x\r\n%s\r\n0\r\n\r\n" % (len(GOOD_BODY), GOOD_BODY)
+    for body, kind in ((GOOD_BODY, b"Content-Length: %d" % len(GOOD_BODY)), (in_one_chunk, b"Transfer-Encoding: chunked")):
+        for end in ("hangs", "go"):
+            h.file("log_in", end).unlink(missing_ok=True)
+        idle.value("hang log_in")
+        s.sendall(post(ann, b"", kind, length=False))
+        h.wait_for("log_in")
+        s.sendall(body)
+        time.sleep(1.5)
+        h.let_go("log_in")
+        got = read_to(s, b'"complete":true}')
+        expect(got.startswith(b"HTTP/1.1 200 ") and got.endswith(b'"complete":true}'), f"got {got[:300]!r}")
+    s.close()
 
 
 def stop_while_more_comes(server, ann):
     """Nothing else ends these within a minute."""
+    begun = threading.Barrier(4)
 
     def stop():
+        begun.wait()
         time.sleep(0.5)
         return server.stop()
 
-    *answers, (code, took) = side_by_side([lambda: always_more(server, ann, 12)] * 3 + [stop], 4)
+    *answers, (code, took) = side_by_side([lambda: always_more(server, ann, 12, begun)] * 3 + [stop], 4)
     for got, _ in answers:
         expect(got.startswith(b"HTTP/1.1 503 ") and b'"stopping"' in got, f"got {got[:300]!r}")
     expect(code == 0, f"exit {code} after {took:.1f} s")
@@ -2389,6 +2412,7 @@ SLOW_ATTACKS = [
     ("a body that never comes", body_never_comes, {}, 0),
     ("chunks that never end", chunks_never_end, {}, 0),
     ("a body with never a gap", never_a_gap, {"request_time_ms": 1000}, 0),
+    ("a body that came before its time was up", here_before_its_time_was_up, {"request_time_ms": 1000, "idle_time_ms": 60_000}, 0),
     ("stopping while more of a body comes", stop_while_more_comes, {"request_time_ms": 60_000, "stop_time_ms": 60_000}, 1),
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),

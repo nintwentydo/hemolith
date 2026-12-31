@@ -147,7 +147,7 @@ priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
 priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut outcome: Outcome, shared: Shared) -> Next
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
-    let read = try read_head(fd, mut c, started + settings.head_time_ms * MS, shared)
+    let read = try read_head(fd, mut c, started + head_ms(settings) * MS, shared)
     // Before anything is refused, a bad head included.
     c.head_only = asks_for_head(c.rx.view_of())
     let (head, end) = read?
@@ -205,6 +205,9 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
     .Run(Ready { work: Work { by: login, allowed, kind, request, once, until, place: 0 }, keep: head.keep_alive })
 }
 
+/// How long a head may take. It's part of the request, so never longer than all of that.
+priv fn head_ms(s: Settings) -> u64 { std.num.min(s.head_time_ms, s.request_time_ms) }
+
 /// The head at the front of `c.rx`, and where it ends.
 priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (http.RequestHead, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
@@ -221,7 +224,7 @@ priv fn read_head(fd: std.os.Fd, mut c: Conn, until: u64, shared: Shared) -> (ht
         match receive_more(fd, mut c, until, shared) {
             .More => (),
             .Closed => fail .Left,
-            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${s.head_time_ms} ms."),
+            .Late => fail refuse(408, .Limit, "head_too_slow", "The headers have to arrive within ${head_ms(s)} ms."),
             .Stopping => fail .Refused(Refusal { status: 503, error: server_stopping() }),
         }
     }
