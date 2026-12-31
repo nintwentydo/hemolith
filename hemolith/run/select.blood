@@ -17,16 +17,24 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
     r.group = 0
     let groups: u64 = 0
     if s.gathers { groups = gather(p, mut r, s)? } else { start(p, mut r, s.body)? }
-
-    let k = new_keeper(s.columns.len(), s.order.len(), s.limit, s.offset)
-    if s.stops_early && !s.gathers { expect(p, mut r, s.body, k.most) }
+    let (sorted, leading) = if s.gathers { (false, 0u64) } else { order_given(p, r, s.body) }
+    let order: [SortKey] = if sorted { s.order[0..0] } else { s.order }
+    let k = new_keeper(s.columns.len(), order.len(), s.limit, s.offset)
+    let stops_early = s.stops_early && (order.is_empty() || k.most == 0 && s.lazy)
+    if !s.gathers {
+        if stops_early { expect(p, mut r, s.body, k.most) }
+        // Only the row after the last one that's wanted can say that the rest aren't.
+        if leading > 0 && s.lazy { expect(p, mut r, s.body, k.most.saturating_add(1)) }
+        may_give_up(p, mut r, s.body)
+    }
     let seen = new_seen()
     let refused: Phase = .Neither
     let why: Option<Error> = .None
     let start_of_row = mark(r)
     let row: Vec<Cell> = Vec.with_capacity(k.stride)
+    let done: Vec<bool> = []
     let turn: u64 = 0
-    while !(s.stops_early && k.count >= k.most) {
+    while !(stops_early && k.count >= k.most) {
         release(mut r, start_of_row)
         if s.gathers {
             if turn >= groups { break }
@@ -40,8 +48,37 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
                     _ => fail wrong_kind(mut r),
                 }
             }
-        } else if !next(p, mut r, s.body)? { break }
+        } else if !next(p, mut r, s.body)? {
+            if !gave_up(r, s.body) { break }
+            // The index was no help, so it looks at every row instead, and sorts them.
+            scan_instead(p, mut r, s.body)
+            let_go(mut r, seen_weight(seen) + keeper_weight(k))
+            seen = new_seen()
+            order = s.order
+            leading = 0
+            stops_early = false
+            k = new_keeper(s.columns.len(), order.len(), s.limit, s.offset)
+            refused = .Neither
+            why = .None
+            r.out.items.clear()
+            r.out.bytes.clear()
+            continue
+        }
         if refused is .Values { continue }
+        if s.lazy && !order.is_empty() {
+            match rank(k, p, mut r, order, s.columns, leading, mut row, mut done)? {
+                .Past => {
+                    if leave_list(mut r, s.body) { continue }
+                    break
+                },
+                .Unwanted => continue,
+                .Wanted => {},
+            }
+            finish_row(p, mut r, s.columns, mut row, done)?
+            keep_row(mut k, p, mut r, order, row, .Out, Mark { items: 0, bytes: 0 })?
+            if k.most > most_rows.saturating_add(s.offset) && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
+            continue
+        }
         row.clear()
         let from = mark(r)
         if (try eval_all(p, mut r, s.columns, mut row)) is .Err(_) {
@@ -54,25 +91,25 @@ priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keep
             if !is_new { continue }
         }
         if !(refused is .Neither) { continue }
-        if !s.order.is_empty() {
+        if !order.is_empty() {
             r.columns.clear()
             for i in 0..row.len() { r.columns.push(row[i]) }
             let from = mark(r)
-            if (try eval_keys(p, mut r, s.order, mut row)) is .Err(_) {
+            if (try eval_keys(p, mut r, order, mut row)) is .Err(_) {
                 why = .Some(hold_back(mut r, from)?)
                 refused = .Order
                 continue
             }
         }
-        if is_wanted(k, p, mut r, s.order, row)? {
-            keep_row(mut k, p, mut r, s.order, row, .Out, Mark { items: 0, bytes: 0 })?
+        if is_wanted(k, p, mut r, order, row)? {
+            keep_row(mut k, p, mut r, order, row, .Out, Mark { items: 0, bytes: 0 })?
             if k.most > most_rows.saturating_add(s.offset) && k.count > most_rows.saturating_add(s.offset) { fail too_many_rows(mut r, most_rows) }
         }
     }
     raise(mut r, move why)?
     let_go(mut r, seen_weight(seen))
     release(mut r, start_of_row)
-    let rows = sorted_rows(k, p, mut r, s.order)?
+    let rows = sorted_rows(k, p, mut r, order)?
     if rows.len() > k.most { rows.truncate(k.most) }
     if rows.len() > s.offset && rows.len() - s.offset > most_rows { fail too_many_rows(mut r, most_rows) }
     (k, rows)
@@ -89,7 +126,7 @@ priv fn make_answer(mut r: Runner, s: ReadStep, schema: hemolith.schema.Schema, 
     let enums: Vec<hemolith.schema.EnumType> = []
     for i in 0..columns.len() { add_enums(schema, columns[i].kind, mut enums) }
     let count = rows.len().saturating_sub(s.offset)
-    let cells: Vec<Cell> = if s.order.is_empty() && s.offset == 0 && k.count == count {
+    let cells: Vec<Cell> = if k.stride == k.width && s.offset == 0 && k.count == count {
         move k.cells
     } else {
         let picked: Vec<Cell> = Vec.with_capacity(count * k.width)
@@ -147,7 +184,7 @@ priv fn gather(p: Plan, mut r: Runner, s: ReadStep) -> u64 needs { Rows, std.sys
         if !s.group.is_empty() {
             let before = mark(r)
             row.clear()
-            if (try eval_all(p, mut r, s.group, mut row)) is .Err(_) {
+            if (try loose_all(p, mut r, s.group, mut row)) is .Err(_) {
                 why = .Some(hold_back(mut r, before)?)
                 continue
             }

@@ -26,6 +26,7 @@ pub struct Ready {
     priv next: Option<hemolith.schema.Schema>,
     priv changes: bool,
     priv shortcuts: bool,
+    priv wary: bool,
     /// How many levels of rows it has.
     priv levels: u64,
     /// Whether anything in it needs a set, for `distinct` or groups.
@@ -53,6 +54,15 @@ pub fn check(request: hemolith.query.Request, text: [u8], known: view Structure,
 pub fn check_plainly(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
     let effort: u64 = 0
     check_as(request, text, known, params, now, false, may, mut effort)?
+}
+
+/// [[check]], for a request that gives up on every shortcut as soon as it can. A shortcut that turns out to be no help is dropped part way
+/// through, which otherwise takes a lot of rows. The answers have to be the same. It's for tests too.
+pub fn check_warily(request: hemolith.query.Request, text: [u8], known: view Structure, params: Params, now: i64, may: Need -> bool) -> Ready from { known } fails { Error } {
+    let effort: u64 = 0
+    let ready = check_as(request, text, known, params, now, true, may, mut effort)?
+    ready.wary = true
+    ready
 }
 
 /// Allows everything, for when nobody's logged in, such as in a test.
@@ -93,7 +103,7 @@ priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemol
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, levels, has_sets }
+            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, wary: false, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c

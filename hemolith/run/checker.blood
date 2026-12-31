@@ -33,6 +33,12 @@ priv struct Checker {
     /// Whether an earlier statement of this request changed any rows. If so, a reference can point at a
     /// row that's gone, or that isn't there yet.
     priv changed: bool,
+    /// How many ways in from the other side are being planned, one inside another. See [[from_afar]].
+    priv leads: u32,
+    /// How many there have been so far.
+    priv leads_tried: u32,
+    /// How many parts of conditions have been looked at to copy them for one.
+    priv leads_copied: u32,
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
@@ -134,6 +140,9 @@ priv fn new_checker(shortcuts: bool) -> Checker {
         sees_headings: false,
         in_rule: false,
         changed: false,
+        leads: 0,
+        leads_tried: 0,
+        leads_copied: 0,
         needs: [],
         named: [],
         problem: .None,

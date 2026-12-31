@@ -34,7 +34,7 @@ priv fn update(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, s
     split(c.plan, node, mut filters)
     let (_, values, order) = assignments(mut c, q, t, sets, false)?
     let ones = early_ones(c.plan, first_node)
-    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, [], any_order(), true)
     UpdateStep { ones, table: table_plan(mut c, q, t)?, one, body, values, order, at: name.span }
 }
 
@@ -47,7 +47,7 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     let node = condition(mut c, q, filter)?
     split(c.plan, node, mut filters)
     let ones = early_ones(c.plan, first_node)
-    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, any_order(), true)
+    let body = add_loop(mut c, q, 0, .Table(t.number), move filters, [], any_order(), true)
     DeleteStep { ones, table: t.number, one, body, cleared: reach(mut c, q, t.number, name.span)?, at: name.span }
 }
 

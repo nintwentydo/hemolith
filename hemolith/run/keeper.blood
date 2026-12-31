@@ -36,6 +36,57 @@ priv fn is_wanted(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [Cel
     false
 }
 
+/// What working out just enough of a row to place it says.
+@derive(Copy, Eq)
+priv enum Rank {
+    /// It could be in the answer. All of its sort keys are in the row now.
+    Wanted,
+    Unwanted,
+    /// Neither it nor anything after it is wanted.
+    Past,
+}
+
+/// Works out a row's sort keys one at a time, and stops as soon as there are enough better rows. Most rows of a long list go no further than
+/// the first key, so nothing else about them is worked out. This is only for a row that [[can_be_lazy]] allows.
+///
+/// `leading` is how many of the keys the rows come in order of. `done` says which columns it had to work out.
+priv fn rank(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], columns: [u32], leading: u64, mut row: Vec<Cell>, mut done: Vec<bool>) -> Rank needs { Rows, std.sys.Clock } fails { Stop } {
+    row.clear()
+    done.clear()
+    for _ in 0..columns.len() {
+        row.push(.Missing)
+        done.push(false)
+    }
+    if k.most == 0 { return .Unwanted }
+    let is_better = k.last is .None
+    for i in 0..order.len() {
+        let cell: Cell = .Missing
+        if p.nodes[order[i].value.to_u64()].op is .Heading(at) {
+            let j = at.to_u64()
+            if !done[j] {
+                row[j] = eval(p, mut r, columns[j])?
+                done[j] = true
+            }
+            cell = row[j]
+        } else { cell = eval(p, mut r, order[i].value)? }
+        row.push(cell)
+        if is_better { continue }
+        let .Some(last) = k.last else { continue }
+        let compared: u64 = 0
+        let best = k.cells[last * k.stride + k.width + i]
+        let o = order_way(order_long(p, r, cell, best, mut compared), cell, best, order[i].descending)
+        pay_for_bytes(mut r, compared)?
+        if o is .Greater { return if i < leading { .Past } else { .Unwanted } }
+        if o is .Less { is_better = true }
+    }
+    if is_better { .Wanted } else { .Unwanted }
+}
+
+/// Works out the columns that [[rank]] had no need of.
+priv fn finish_row(p: Plan, mut r: Runner, columns: [u32], mut row: Vec<Cell>, done: Vec<bool>) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..columns.len() { if !done[i] { row[i] = eval(p, mut r, columns[i])? } }
+}
+
 /// Compares two cells, and counts how many bytes that could have taken.
 @inline
 priv fn order_long(p: Plan, r: Runner, a: Cell, b: Cell, mut compared: u64) -> Ordering {
@@ -72,6 +123,17 @@ priv fn keep_row(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], row: [
     hold_other(mut r, k.stride * std.mem.size_of<Cell>())?
     if order.is_empty() || k.most == std.u64.MAX { return }
     if k.count >= k.most.saturating_mul(2).saturating_add(FIRST_ROWS) { drop_worst(mut k, p, mut r, order, place, from)? }
+    // From here on, a row has to be better than one of these.
+    if k.count == k.most && k.last is .None { k.last = .Some(worst_row(k, p, mut r, order)?) }
+}
+
+priv fn worst_row(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> u64 needs { std.sys.Clock } fails { Stop } {
+    let worst: u32 = 0
+    let compared: u64 = 0
+    for i in 1..k.count { if compare_rows(k, p, r, order, i.to_u32(), worst, mut compared) is .Greater { worst = i.to_u32() } }
+    pay_for_bytes(mut r, compared)?
+    pay_for(mut r, k.count / 16)?
+    worst.to_u64()
 }
 
 /// The numbers of the rows in order, best first. Rows that tie stay in the order they came.

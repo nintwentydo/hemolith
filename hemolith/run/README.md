@@ -50,7 +50,41 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 - **A plan never changes an answer.** `check_plainly` makes a request that looks at
   every row and takes no shortcuts. Its answers are the same, in the same order
   wherever the request asks for one. Without `order by`, rows can come in any order.
+  `check_warily` takes the shortcuts, but gives each one up as soon as it can. Both are
+  for tests.
 - **`error.code()` never changes.** The message can.
+
+## Shortcuts
+
+Nobody has to ask for these. `Ready.explain` says which ones a request gets.
+
+- **A condition on another table can come first.** For
+  `Post where author.name = 'a'`, it finds the author, then reads only their posts. It
+  works through `exists` too, so friends of friends starts from the friends.
+- **Two rows that are both known.** For `exists(friends where id = $them)`, it wants
+  the links between two people. It reads both people's links side by side, and stops when
+  the shorter list ends.
+- **The start of an order.** If an index gives rows in order of `at`, a request for the
+  newest ten by `at, id` reads a few rows, sorts the ones that tie, and stops.
+- **The newest few of several groups.** For the newest posts by a person's friends, it
+  reads the newest few of each friend and stops when no other post can be newer.
+- **A list that's the same for every row** is read once and kept.
+- **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
+
+Each one only chooses which rows to read. Every condition is still checked on every row,
+so a shortcut can find a row too many without harm, but never one too few. Three rules
+are easy to break:
+
+- **A row past the limit can still refuse the request**, by dividing by zero for
+  example. So nothing stops early unless no later row could refuse.
+- **After a change in the same request, a reference can point at a row that's gone.** The
+  shortcuts that start from another row aren't taken then.
+- **A shortcut that turns out to be no help is given up**, so a request never reads more
+  than about twice the rows it would have read without.
+
+`checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
+them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on
+purpose and makes sure that a check notices.
 
 ## Stop a request
 
@@ -124,8 +158,8 @@ blood bench hemolith/run
 | `checker.blood`, `names.blood`, `expressions.blood`, `calls.blood`, `reads.blood`, `writes.blood`, `structure.blood` | checking a request |
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
-| `choose.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `select.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
+| `runner.blood`, `loops.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |

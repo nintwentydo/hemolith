@@ -21,6 +21,9 @@ priv enum Cell {
     Json(Stretch),
     /// A row, or its ID.
     Ref(hemolith.value.RowRef),
+    /// The same, for a row that a route goes through. Its number is known, and it hasn't been read to find its ID. Only [[loose]] gives
+    /// one, and [[settle]] turns it into a `Ref`.
+    At(RowAt),
     List(ListPlace),
 }
 
@@ -142,6 +145,11 @@ priv fn push_identity(mut out: Vec<u8>, c: Cell, bytes: [u8]) fails { hemolith.v
             out.push_u32_le(x.table)
             out.push_u64_le(x.id.hi)
             out.push_u64_le(x.id.lo)
+        },
+        .At(x) => {
+            out.push(3u8)
+            out.push_u32_le(x.table)
+            out.push_u64_le(x.number)
         },
         .List(_) => out.push(2u8),
     }

@@ -13,6 +13,9 @@ priv struct Runner {
     priv followed: Followed,
     /// Values that only have to last until the row they were worked out for is done.
     priv short: Held,
+    /// The numbers of the last few rows that a route's rows were compared with. 0 is for one that isn't there.
+    priv noted: Vec<(hemolith.value.RowRef, u64)>,
+    priv next_noted: u64,
     /// Answers of small tables that are the same for every row: one place for each of `Plan.smalls`.
     priv known: Vec<Option<Cell>>,
     priv known_values: Held,
@@ -52,6 +55,8 @@ priv struct Runner {
     priv next_look: u64,
     /// Off for tests.
     priv shortcuts: bool,
+    /// On for tests, which need to see what happens when it gives up on a shortcut. See [[check_warily]].
+    priv wary: bool,
     /// Whether this request has changed any rows. If so, a reference can point at a row that's gone.
     priv changed: bool,
     /// Keeps anyone from choosing values that make a set slow.
@@ -86,6 +91,8 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         counted: [],
         followed: new_followed(limits.memory),
         short: new_held(SHORT_LIVED),
+        noted: [],
+        next_noted: 0,
         known: Vec.filled(r.plan.smalls.len(), Option<Cell>.None),
         known_values: new_held(KNOWN),
         keys: new_held(GROUP_KEYS),
@@ -109,6 +116,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         cutoff: Cutoff { until: limits.until, stop },
         next_look: 0,
         shortcuts: r.shortcuts,
+        wary: r.wary,
         changed: false,
         hash_key,
     }
@@ -396,6 +404,8 @@ priv fn keep(p: Plan, mut r: Runner, cell: Cell, place: Keep) -> Cell needs { st
         .Bytes(at) => .Bytes(keep_bytes(p, mut r, at, place)?),
         .Json(at) => .Json(keep_bytes(p, mut r, at, place)?),
         .List(at) => .List(keep_list(p, mut r, at, place)?),
+        // Only a group's key can wait to be looked up.
+        .At(_) => if place is .Keys { cell } else { fail wrong_kind(mut r) },
         _ => cell,
     }
 }
@@ -616,6 +626,7 @@ priv fn end_step(mut r: Runner) {
     empty_held(mut r.keys)
     empty_held(mut r.out)
     empty_followed(mut r.followed)
+    r.noted.clear()
 }
 
 priv fn empty_held(mut h: Held) {
@@ -626,6 +637,7 @@ priv fn empty_held(mut h: Held) {
 /// Forgets everything that was read, because a statement has changed the rows.
 priv fn forget(mut r: Runner) {
     empty_followed(mut r.followed)
+    r.noted.clear()
     for i in 0..r.known.len() { r.known[i] = .None }
     r.known_values.items.clear()
     r.known_values.bytes.clear()

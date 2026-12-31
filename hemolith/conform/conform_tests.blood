@@ -5,7 +5,7 @@ namespace hemolith.conform
 priv fn replies(lines: Vec<str>, shortcuts: bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { hemolith.run.ReadError } {
     let store = hemolith.run.MemoryStore.new()?
     let known = hemolith.run.Structure.unknown()
-    let all: Vec<str> = [std.text.from_utf8_lossy(answer_line(mut store, mut known, line, shortcuts).view_of()) for line in lines]
+    let all: Vec<str> = [std.text.from_utf8_lossy(answer_line(mut store, mut known, line, if shortcuts { .All } else { .None }).view_of()) for line in lines]
     hemolith.run.MemoryStore.release(move store)
     all
 }

@@ -10,7 +10,7 @@
 /// ```
 ///
 /// `--no-shortcuts` makes every request look at every row and follow every route. The answers have to be
-/// the same.
+/// the same. `--wary` makes them give up on every shortcut as soon as they can, and that can't change an answer either.
 ///
 /// | File | What it has |
 /// | --- | --- |
@@ -28,13 +28,16 @@ priv const LIMITS: hemolith.run.Limits = hemolith.run.Limits { work: 1_000_000, 
 
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        let shortcuts = true
+        let shortcuts: Shortcuts = .All
         for arg in std.os.args() {
-            if arg != "--no-shortcuts" {
-                std.sys.Stdio.eprintln("The only option is --no-shortcuts, and this isn't it: $arg")
-                return 2
+            match arg {
+                "--no-shortcuts" => shortcuts = .None,
+                "--wary" => shortcuts = .Wary,
+                _ => {
+                    std.sys.Stdio.eprintln("The only options are --no-shortcuts and --wary, and this isn't either: $arg")
+                    return 2
+                },
             }
-            shortcuts = false
         }
         serve(shortcuts) catch { e => {
             std.sys.Stdio.eprintln("This stopped early: ${why(e)}")
@@ -43,6 +46,10 @@ pub fn main() -> u8 {
         0
     }
 }
+
+/// Which shortcuts a request may take.
+@derive(Copy, Eq)
+priv enum Shortcuts { All, None, Wary }
 
 /// Why the program itself can't go on. A refusal isn't one of these.
 priv enum Trouble { Pipe(std.sys.IoError), LineTooLong, Store(hemolith.run.ReadError) }
@@ -56,14 +63,14 @@ priv fn why(t: Trouble) -> str {
 }
 
 /// Answers lines until there are no more.
-priv fn serve(shortcuts: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn serve(shortcuts: Shortcuts) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let store = hemolith.run.MemoryStore.new() catch { e => fail .Store(e) }
     let result = try answer_lines(mut store, shortcuts)
     hemolith.run.MemoryStore.release(move store)
     result?
 }
 
-priv fn answer_lines(mut store: hemolith.run.MemoryStore, shortcuts: bool) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn answer_lines(mut store: hemolith.run.MemoryStore, shortcuts: Shortcuts) needs { std.sys.Stdio, std.sys.Clock, std.sys.Random } fails { Trouble } {
     let lines = std.io.StdinLineReader.new(std.io.Options.bounded(MAX_LINE_BYTES))
     // It stays from one line to the next, as it would in a server. Each request brings it up to date.
     let known = hemolith.run.Structure.unknown()
@@ -93,7 +100,7 @@ priv struct Refusal {
 priv fn refusal(code: str, move message: str) -> Refusal { Refusal { code: code.clone(), message, at: .None, blockers: [] } }
 
 /// The answer to one line. `store` becomes a new one if the line opens a database.
-priv fn answer_line(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } {
+priv fn answer_line(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: Shortcuts) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } {
     // Kept for a refusal, which says where in the text the problem is.
     let request: str = ""
     match (try carry_out(mut store, mut known, line, shortcuts, mut request)) {
@@ -102,7 +109,7 @@ priv fn answer_line(mut store: hemolith.run.MemoryStore, mut known: hemolith.run
     }
 }
 
-priv fn carry_out(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: bool, mut request: str) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+priv fn carry_out(mut store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, line: [u8], shortcuts: Shortcuts, mut request: str) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     check_line(line)?
     let c = std.json.Cursor.new(line)
     if member(c, "open")? is .Some(database) {
@@ -166,11 +173,14 @@ priv fn insert_rows(schema: hemolith.schema.Schema, tables: std.json.Cursor) nee
 }
 
 /// Runs one request. `known` is the structure that the last one left.
-priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, text: str, params: hemolith.run.Params, shortcuts: bool) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, text: str, params: hemolith.run.Params, shortcuts: Shortcuts) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     let request = hemolith.query.parse(text) catch { e => fail unreadable(e) }
-    if !shortcuts {
+    if !(shortcuts is .All) {
         update(store, mut known)?
-        return ask_plainly(store, hemolith.run.check_plainly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) })?
+        let ready = if shortcuts is .Wary {
+            hemolith.run.check_warily(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) }
+        } else { hemolith.run.check_plainly(request, text, known, params, now(), hemolith.run.anything) catch { e => fail refused(e) } }
+        return ask_directly(store, ready)?
     }
     let question = hemolith.run.Question { request, text, params, now: now(), limits: LIMITS }
     provide { hemolith.run.Tables.InMemory(store) } {
@@ -183,8 +193,8 @@ priv fn ask(store: hemolith.run.MemoryStore, mut known: hemolith.run.Structure, 
     }
 }
 
-/// The same with no shortcuts. Only this command wants that, so `hemolith.run` has no single call for it.
-priv fn ask_plainly(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
+/// The same, for a request that's been checked in some other way. Only this command wants that, so `hemolith.run` has no single call for it.
+priv fn ask_directly(store: hemolith.run.MemoryStore, ready: hemolith.run.Ready) -> std.bytes.Bytes needs { std.sys.Clock, std.sys.Random } fails { Refusal } {
     provide { hemolith.run.Tables.InMemory(store) } {
         if ready.changes() {
             hemolith.run.change(ready, LIMITS) { move done => (try answer_json(done.answer, done.changed)).ok() } catch { e => fail refused(e) }

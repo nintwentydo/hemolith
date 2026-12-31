@@ -209,7 +209,8 @@ pub fn Answer.item(a: Answer, list: ListPlace, at: u64, part: u64) -> Shown from
 
 priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
     match cell {
-        .Missing => .Missing,
+        // [[keep]] never lets an `At` into an answer.
+        .Missing | .At(_) => .Missing,
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),
