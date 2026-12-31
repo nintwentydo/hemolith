@@ -415,6 +415,11 @@ class HandWrittenLedger(unittest.TestCase):
             with self.subTest(do=do, sent=sent):
                 self.expect(wanted, [1], parent, (do, ["n"], sent, 4, refusal(code)), kinds=kinds)
 
+    def test_a_structure_that_keeps_changing(self):
+        swaps = [(["swap"], ["n"], 1 + n, 2 + n, [[n + 1]]) for n in range(3)]
+        for sent, answered, wanted in ((1.5, 4.5, "yes"), (3.5, 4.5, "no")):
+            self.expect(wanted, [1, 2, 3], *swaps, (self.PARENT, ["n"], sent, answered, refusal("structure_changed")), kinds=["the structure didn't keep changing"] if wanted == "no" else [])
+
     def test_a_blocked_delete(self):
         # It's only blocked once the last statement has run. Reading a strict row's parent comes before that, and the parent is gone.
         before = [(self.PARENT, ["n"], 1, 2, [[1]]), (["kid", "Strict", 1, 9, 1], ["n"], 3, 4, [[2]])]

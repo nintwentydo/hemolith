@@ -363,6 +363,8 @@ CODES = {"parent": {"unique_clash"}, "kid": {"unique_clash", "not_one"}, "tie": 
 
 def may_be_refused_with(wants):
     codes = {"unknown_field"} if wants["read"] == ["tables", True] else set()
+    if wants.get("do"):
+        codes.add("structure_changed")  # `in_time` checks that it did.
     if wants["read"][0] == "tables" and any("delete" in what and "parent" in what for what, *_ in wants.get("do", ())):
         codes.add("missing_row")
     return codes.union(*(CODES.get(what, ()) for what, *_ in wants.get("do", ())))
@@ -506,6 +508,12 @@ class Replay:
                 if place is not None and place < furthest:
                     self.wrong(NOT_IN_TIME, "a saved write is missing from what was read later" if place % 1 else "a write came before something that had ended",
                                f"The second was sent after the first was over, and its place is {place}, before {furthest}. Places with .5 are reads after that ticket.", who, unit)
+                continue
+            if unit.error and unit.error["code"] == "structure_changed":
+                # The server gives up on a write once the structure has changed under it a few times in a row, and says so.
+                during = [n for n in range(int(low[number][0]) + 1, int(newest) + 1) if any(what in RESTRUCTURES for what, *_ in self.order[n].wants["do"])]
+                if len(during) < 2:
+                    self.wrong(WRONG, "the structure didn't keep changing", f"It ran after ticket {int(low[number][0])} and no later than {newest}, and the structure changed at {during}.", unit)
                 continue
             if place is None:
                 self.found.counts["answers that say no ticket"] += 1

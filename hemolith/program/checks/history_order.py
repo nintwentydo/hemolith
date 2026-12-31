@@ -30,7 +30,7 @@ TOO_LITTLE = "too little"  # The run didn't stress what it's meant to.
 # All that a server says about one try when it's well, and somebody ends it now and then. Any other error is news.
 HEALTHY = {"stopping"}
 # Errors about one try, which say nothing about the write.
-SOON = {"stopping", "too_busy", "too_many_connections", "too_many_bodies", "out_of_time", "cancelled", "database_unavailable"}
+SOON = {"stopping", "too_busy", "too_many_connections", "too_many_bodies", "out_of_time", "cancelled", "database_unavailable", "structure_changed"}
 WHOLE = '"complete":true}'
 NEVER = float("inf")
 
