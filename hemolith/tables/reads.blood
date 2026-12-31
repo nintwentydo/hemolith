@@ -1,0 +1,281 @@
+/// What `Rows` asks for. Nothing here changes anything.
+///
+/// Each batch follows the same rule: the first item always goes in, and the rest only while there's room.
+namespace hemolith.tables
+
+priv fn need_table(plan: Plan, number: u32) -> u64 fails { hemolith.run.ReadError } { plan.table_at(number) ?? fail fault("no_such_table", number.to_u64()) }
+
+priv fn need_index(plan: Plan, number: u32) -> u64 fails { hemolith.run.ReadError } { plan.index_at(number) ?? fail fault("no_such_index", number.to_u64()) }
+
+fn rows_spot(t: u64) -> u64 { t * 3 }
+fn ids_spot(t: u64) -> u64 { t * 3 + 1 }
+fn used_spot(t: u64) -> u64 { t * 3 + 2 }
+
+/// The first row number above `after`, or `.None` if there can't be one.
+@inline
+priv fn first_above(after: Option<u64>) -> Option<u64> {
+    match after {
+        .None => .Some(1),
+        .Some(n) => if n >= MOST_ROWS { .None } else { .Some(n + 1) },
+    }
+}
+
+/// Puts a saved row in the batch. False if there's no such row.
+@inline
+priv fn add_row(m: Here, mut d: Desk, tree: u64, spot: u64, number: u64, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    batch.start_row()
+    let start = batch.bytes.len()
+    let key = number_key(number)
+    if !d.trees.get_onto(m, tree, spot, key, mut batch.bytes)? { return false }
+    end_row(number, start, mut batch)?
+    true
+}
+
+/// Cuts off what's after the row form, now that a whole saved row is in the batch.
+@inline
+priv fn end_row(number: u64, start: u64, mut batch: hemolith.run.RowBatch) fails { hemolith.run.ReadError } {
+    let found: Option<(u64, std.Uuid)> = if open_saved(batch.bytes.view_of()[start..]) is .Some(saved) { .Some((saved.row.len(), saved.id)) } else { .None }
+    let .Some((len, id)) = found else {
+        batch.start_row()
+        fail damaged_row(number)
+    }
+    batch.bytes.truncate(start + len)
+    batch.end_row(number, id)
+}
+
+fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    let is_first = true
+    let next = first_above(after)
+    while next is .Some(from) {
+        next = .None
+        let long: Option<(u64, hemolith.pages.LongValue)> = .None
+        let more = false
+        let bad: Option<u64> = .None
+        d.trees.walk(m, rows_tree(table), rows_spot(t), number_key(from), .None, .Forwards, A_FEW) { key, value =>
+            if !is_first && !batch.has_room() { more = true; return false }
+            let .Some(number) = number_in(key) else { bad = .Some(0); return false }
+            match value {
+                .Long { value: v } => { long = .Some((number, v)); false },
+                .Short { bytes } => {
+                    batch.start_row()
+                    let start = batch.bytes.len()
+                    batch.bytes.push_bytes(bytes)
+                    if (try end_row(number, start, mut batch)).is_err() { bad = .Some(number); return false }
+                    is_first = false
+                    true
+                },
+            }
+        }?
+        if bad is .Some(number) { fail damaged_row(number) }
+        if more { return true }
+        // A long row is loaded once the walk has let go of the tree. Then we carry on after it.
+        if long is .Some((number, v)) {
+            d.trees.load(m, rows_tree(table), rows_spot(t), v, mut d.value)?
+            batch.start_row()
+            let start = batch.bytes.len()
+            batch.bytes.push_bytes(d.value)
+            end_row(number, start, mut batch)?
+            is_first = false
+            next = first_above(.Some(number))
+        }
+    }
+    false
+}
+
+fn read_get(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], mut batch: hemolith.run.RowBatch) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    for i in 0..numbers.len() {
+        if i > 0 && !batch.has_room() { return }
+        if !add_row(m, mut d, rows_tree(table), rows_spot(t), numbers[i], mut batch)? { batch.add_absent() }
+    }
+}
+
+fn read_find(m: Here, plan: Plan, mut d: Desk, table: u32, ids: [std.Uuid], mut batch: hemolith.run.RowBatch) needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    for i in 0..ids.len() {
+        if i > 0 && !batch.has_room() { return }
+        let .Some(number) = find_number(m, mut d, t, table, ids[i])? else {
+            batch.add_absent()
+            continue
+        }
+        if !add_row(m, mut d, rows_tree(table), rows_spot(t), number, mut batch)? { fail damaged_row(number) }
+        if batch.id(batch.len() - 1) != ids[i] { fail damaged_row(number) }
+    }
+}
+
+/// The number of the row with this ID, if it's there.
+fn find_number(m: Here, mut d: Desk, t: u64, table: u32, id: std.Uuid) -> Option<u64> needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let key = id_key(id)
+    let found = d.trees.get(m, ids_tree(table), ids_spot(t), key, mut d.value)?
+    if !found { return .None }
+    let .Some(number) = number_in(d.value) else { fail fault("damaged_entry", ids_tree(table)) }
+    .Some(number)
+}
+
+fn read_number(m: Here, plan: Plan, mut d: Desk, table: u32, id: std.Uuid) -> Option<u64> needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    find_number(m, mut d, t, table, id)?
+}
+
+fn read_highest(m: Here, plan: Plan, mut d: Desk, table: u32) -> Option<u64> needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let t = need_table(plan, table)?
+    let last: Option<u64> = .None
+    let is_bad = false
+    d.trees.walk(m, rows_tree(table), rows_spot(t), [], .None, .Backwards, 1) { key, _value => last = number_in(key); is_bad = last.is_none(); false }?
+    if is_bad { fail damaged_row(0) }
+    last
+}
+
+/// The note it leaves is the last entry it gave. Entries can come and go between two calls, and this still says where to carry on.
+fn read_range(m: Here, plan: Plan, mut d: Desk, index: u32, keys: hemolith.run.KeyRange, backwards: bool, mut place: hemolith.run.Place, mut batch: hemolith.run.NumberBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let i = need_index(plan, index)?
+    if plan.indexes[i].job is .Points(_) { fail fault("not_an_index", index.to_u64()) }
+    if place.bytes.len() > 0 && place.bytes.len() < 8 { fail fault("bad_place", 0) }
+    d.from.clear()
+    d.from.push_bytes(keys.from)
+    d.to.clear()
+    let ends = keys.to.is_some()
+    if keys.to is .Some(to) { d.to.push_bytes(to) }
+    if !place.bytes.is_empty() {
+        if backwards {
+            if !ends || std.bytes.cmp(place.bytes, d.to) is .Less {
+                d.to.clear()
+                d.to.push_bytes(place.bytes)
+                ends = true
+            }
+        } else if !(std.bytes.cmp(place.bytes, d.from) is .Less) {
+            // Just after the last entry, whether or not it's still there.
+            d.from.clear()
+            d.from.push_bytes(place.bytes)
+            d.from.push(0)
+        }
+    }
+    if ends && !(std.bytes.cmp(d.from, d.to) is .Less) { return false }
+    let is_first = true
+    let more = false
+    let is_bad = false
+    let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, if backwards { .Backwards } else { .Forwards }, A_FEW) { key, _value =>
+        if !is_first && !batch.has_room() { more = true; return false }
+        let .Some(number) = last_number(key) else { is_bad = true; return false }
+        batch.add(number)
+        place.bytes.clear()
+        place.bytes.push_bytes(key)
+        is_first = false
+        true
+    }?
+    if is_bad { fail fault("damaged_entry", plan.indexes[i].tree) }
+    more
+}
+
+/// How a target starts a key in the tree of links to it.
+@inline
+fn push_target(mut out: Vec<u8>, several: bool, table: u32, number: u64) {
+    if several { out.push_u32_be(table) }
+    out.push_u64_be(number)
+}
+
+/// Whether a reference's own field can point at rows of this table.
+fn can_point_at(index: IndexPlan, table: u32) -> bool { if index.parts[0].kind is .Reference(targets) { targets.contains(table) } else { false } }
+
+fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run.RowAt, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let i = need_index(plan, index)?
+    let _ = need_table(plan, target.table)?
+    let .Points(points) = plan.indexes[i].job else { fail fault("not_a_reference", index.to_u64()) }
+    if target.number == 0 || target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
+    // Entries for a row that this request deleted stay until it finishes.
+    if d.work.is_gone(target.table, target.number) { return false }
+    let .Some(first) = first_above(after) else { return false }
+    d.from.clear()
+    push_target(mut d.from, points.several, target.table, target.number)
+    let ends = after_all(d.from, mut d.to)
+    let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
+    d.from.push_u64_be(first)
+    let far = points.far.is_some()
+    let far_table = if far && plan.indexes[i].parts[0].kind is .Reference(_) { far_table_of(plan, i, points) } else { 0 }
+    let is_first = true
+    let more = false
+    let is_bad = false
+    let work = d.work
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW) { key, value =>
+        if !is_first && !batch.has_room() { more = true; return false }
+        let .Some(number) = last_number(key) else { is_bad = true; return false }
+        is_first = false
+        if !far {
+            batch.add(number)
+            return true
+        }
+        let .Short { bytes } = value else { is_bad = true; return false }
+        let .Some(across) = across_in(bytes) else { is_bad = true; return false }
+        batch.add_link(number, if work.is_gone(far_table, across.other) { 0 } else { across.other })
+        true
+    }?
+    if is_bad { fail fault("damaged_entry", plan.indexes[i].tree) }
+    more
+}
+
+/// The table at the other end of a link. An end only ever points to one.
+priv fn far_table_of(plan: Plan, i: u64, points: Points) -> u32 {
+    let .Some(slot) = points.far else { return 0 }
+    for at in plan.tables[plan.indexes[i].table].references {
+        if plan.indexes[at].parts[0].slot == slot { return if plan.indexes[at].parts[0].kind is .Reference(targets) { targets[0] } else { 0 } }
+    }
+    0
+}
+
+/// Goes from one target to the next. A target can have millions of links, so after each run of entries it jumps to the next one.
+fn read_targets(m: Here, plan: Plan, mut d: Desk, index: u32, table: u32, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
+    let i = need_index(plan, index)?
+    let _ = need_table(plan, table)?
+    let .Points(points) = plan.indexes[i].job else { fail fault("not_a_reference", index.to_u64()) }
+    if !can_point_at(plan.indexes[i], table) { return false }
+    let at: u64 = if points.several { 4 } else { 0 }
+    d.to.clear()
+    let ends = false
+    if points.several {
+        d.from.clear()
+        d.from.push_u32_be(table)
+        ends = after_all(d.from, mut d.to)
+    }
+    let is_first = true
+    let more = false
+    let next = first_above(after)
+    while next is .Some(first) {
+        next = .None
+        d.from.clear()
+        push_target(mut d.from, points.several, table, first)
+        let is_bad = false
+        // How many entries in a row were for a target that's been dealt with.
+        let repeats: u64 = 0
+        let last: u64 = first - 1
+        let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
+        let work = d.work
+        d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW) { key, _value =>
+            if key.len() != at + 16 { is_bad = true; return false }
+            let .Some(number) = number_in(key[at..at + 8]) else { is_bad = true; return false }
+            if number == last {
+                repeats += 1
+                if repeats < WORTH_A_JUMP { return true }
+                next = first_above(.Some(number))
+                return false
+            }
+            if work.is_gone(table, number) { last = number; repeats = 0; return true }
+            if !is_first && !batch.has_room() { more = true; return false }
+            batch.add(number)
+            is_first = false
+            last = number
+            repeats = 0
+            true
+        }?
+        if is_bad { fail fault("damaged_entry", plan.indexes[i].tree) }
+        if more { return true }
+    }
+    false
+}
+
+/// A jump goes down the tree again, which takes about as long as looking at this many entries that have been copied already.
+priv const WORTH_A_JUMP: u64 = 256
+
+/// How many entries to copy to begin with, when there's no telling how many there are.
+const A_FEW: u64 = 64
