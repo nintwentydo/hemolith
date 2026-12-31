@@ -931,6 +931,11 @@ def too_many_connections(server, ann):
         raise Wrong("a write got in")
     except Refused as e:
         expect((e.code, e.error["maybe_done"], e.settled, e.maybe_done) == ("too_many_connections", False, False, True), f"got {e}, with {e.settled} and {e.maybe_done}")
+    s = connect(server.port)
+    send(s, b"HEAD /health HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    got, end = read_all(s)
+    expect(b" 503 " in got and got.endswith(b"\r\n\r\n"), f"HEAD got {got!r}, {end}")
+    s.close()
     # One that leaves makes room for one more.
     held.pop().close()
     time.sleep(0.2)
@@ -1131,6 +1136,46 @@ def healthy(server):
     s.close()
     expect(b'{"status":"up"}' in got, f"health said {got!r}")
     return took_since(started)
+
+
+def head_has_no_body(server, ann):
+    """An answer to HEAD never has a body, and that goes for refusals too. Its headers are the ones that a GET would get."""
+
+    def ask(request):
+        s = connect(server.port)
+        send(s, request)
+        got, end = read_all(s)
+        s.close()
+        head, blank, body = got.partition(b"\r\n\r\n")
+        expect(blank and end == "closed", f"{request[:60]!r} got {got[:300]!r}, {end}")
+        return re.sub(rb"\r\nDate: [^\r]*", b"", head), body
+
+    host = b"Host: localhost\r\n"
+    for what, code, rest in (
+        ("one that worked", b"up", b" /health HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n"),
+        ("a path that takes POST", b"", b" /query HTTP/1.1\r\n" + host + b"\r\n"),
+        ("a path that isn't there", b"", b" /nothing HTTP/1.1\r\n" + host + b"\r\n"),
+        ("another host", b"", b" /health HTTP/1.1\r\nHost: example.com\r\n\r\n"),
+        ("an old version", b"http_version", b" /health HTTP/1.0\r\n\r\n"),
+        ("a bad header", b"bad_http", b" /health HTTP/1.1\r\nno colon\r\n\r\n"),
+        ("a bad name for the request", b"", b" /health HTTP/1.1\r\n" + host + b"Hemolith-Request: a b\r\n\r\n"),
+        ("a head that's too big", b"head_too_big", b" /health HTTP/1.1\r\n" + host + b"A: " + b"x" * 20_000 + b"\r\n\r\n"),
+        ("a head that never ends", b"head_too_slow", b" /health HTTP/1.1\r\n" + host),
+    ):
+        head, body = ask(b"HEAD" + rest)
+        usual, usual_body = ask(b"GET" + rest)
+        expect(code in usual_body and b"\r\nContent-Length: %d" % len(usual_body) in usual, f"{what}: GET got {usual!r} {usual_body!r}")
+        expect(body == b"", f"{what}: HEAD got a body: {body!r}")
+        expect(head == usual, f"{what}: HEAD got {head!r}, and GET got {usual!r}")
+    head, body = ask(b"HE")
+    expect(b" 408 " in head and body == b"", f"half a method got {head!r} {body!r}")
+    # What comes after it on the same connection isn't taken for its body.
+    s = connect(server.port)
+    send(s, b"HEAD /health HTTP/1.1\r\n" + host + b"\r\nGET /health HTTP/1.1\r\n" + host + b"Connection: close\r\n\r\n")
+    got, _ = read_all(s)
+    s.close()
+    first, _, rest = got.partition(b"\r\n\r\n")
+    expect(first.startswith(b"HTTP/1.1 200 ") and rest.startswith(b"HTTP/1.1 200 ") and rest.endswith(b'{"status":"up"}'), f"HEAD and then GET got {got!r}")
 
 
 def few_files(server, ann):
@@ -1625,6 +1670,7 @@ SLOW_ATTACKS = [
     ("a failure part way", failing_part_way, {}, 0),
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
+    ("HEAD never has a body", head_has_no_body, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),

@@ -10,6 +10,8 @@ priv struct Conn {
     /// Bytes that have arrived and aren't used yet.
     priv rx: std.bytes.Bytes,
     priv tx: std.bytes.Bytes,
+    /// Whether the request that's being answered is a `HEAD`. Its answer has the headers that a `GET` would get, and no body.
+    priv head_only: bool = false,
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
