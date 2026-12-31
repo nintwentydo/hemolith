@@ -4,8 +4,7 @@ namespace hemolith.engine
 priv const PASSWORD: str = "long enough for a test"
 
 /// A server with one admin, ann.
-priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error, hemolith.access.Error } {
-    let options = Options { database: small_options() }
+fn with_ann(options: Options) -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error, hemolith.access.Error } {
     set_up("/srv", options)?
     let state = hemolith.access.State.new()?
     match move state.add_admin_without_login("ann", .Some(PASSWORD))? { .Some(p) => { let _ = hemolith.access.Password.into_text(move p) }, .None => () }
@@ -20,9 +19,12 @@ priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sy
 }
 
 /// Runs a request the way the server does, with permissions that it looked up earlier. Gives the code of its error.
-priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allowed, kind: hemolith.server.RequestKind, query: str, once: Option<hemolith.server.Once>) -> Option<str>
+fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allowed, kind: hemolith.server.RequestKind, query: str, once: Option<hemolith.server.Once>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } { ask_in(e, "shop", by, allowed, kind, query, once) }
+
+fn ask_in(e: Engine, name: str, by: hemolith.access.Login, allowed: hemolith.access.Allowed, kind: hemolith.server.RequestKind, query: str, once: Option<hemolith.server.Once>) -> Option<str>
     needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
-    let request = hemolith.wire.Request { database: "shop", query: query.clone() }
+    let request = hemolith.wire.Request { database: name.clone(), query: query.clone() }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = try e.run(hemolith.server.Work { by, allowed: allowed.clone(), kind, request, once, until: std.u64.MAX, place: 0 }, mut answer) { mut _ => .None }
     if ran is .Err(why) { return .Some(why.code.clone()) }
@@ -32,7 +34,7 @@ priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allow
 
 test "a write for a database that's gone leaves nothing behind in a new one with the same name" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let (e, ann) = with_ann()?
+        let (e, ann) = with_ann(Options { database: small_options() })?
         defer e.close()
         e.create_database("shop")?
         let .Some(early) = e.allowed(ann, "shop") else { assert false; return }
@@ -54,7 +56,7 @@ test "a write for a database that's gone leaves nothing behind in a new one with
 
 test "a late request doesn't hear why another database with the same name can't be opened" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let (e, ann) = with_ann()?
+        let (e, ann) = with_ann(Options { database: small_options() })?
         defer e.close()
         e.create_database("shop")?
         let .Some(early) = e.allowed(ann, "shop") else { assert false; return }
@@ -71,7 +73,7 @@ test "a late request doesn't hear why another database with the same name can't 
 test "closing names the databases that nobody could close properly, and says nothing after a good day" {
     for is_good in [true, false] {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-            let (e, _) = with_ann()?
+            let (e, _) = with_ann(Options { database: small_options() })?
             let made = try { e.create_database("shop")?; e.create_database("other")? }
             let numbers: Vec<u32> = e.places.all.with { mut all => [all[i].number for i in 0..all.len_linear()] }
             // As if its disk had failed, and it couldn't be opened again.
@@ -89,7 +91,7 @@ test "closing names the databases that nobody could close properly, and says not
 
 test "the files of a database that couldn't be made are left to one keeper" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let (e, _) = with_ann()?
+        let (e, _) = with_ann(Options { database: small_options() })?
         defer e.close()
         let (number, _) = e.take_number()?
         e.is_made(number)

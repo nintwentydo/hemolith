@@ -111,9 +111,9 @@ priv fn note_path(p: Progress, path: Path) {
 
 /// Notes that a request has ended, and then adds its own line to the log. It has to be in this order, or there could be
 /// a line about it after that one.
-priv fn end_and_log(p: Progress, log: Log, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
+priv fn end_and_log(p: Progress, log: Log, mut line: std.bytes.Bytes, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
     end(p)
-    write_log(log, number, took_ns, o)
+    write_log(log, mut line, number, took_ns, o)
 }
 
 /// Notes until when a request may run, which isn't known before its body has been read.

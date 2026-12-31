@@ -7,6 +7,8 @@ priv struct Watch {
     is_late: std.sync.Atomic<bool>,
     /// How often [[Watching]] has been asked for the time. Only looks do that.
     looks: std.sync.Atomic<u64>,
+    /// How often [[CutByReading]] has been asked for part of a file.
+    reads: std.sync.Atomic<u64>,
     /// The look to cut it short at, counting from 1. 0 is never.
     cut_at: std.sync.Atomic<u64>,
     by_time: std.sync.Atomic<bool>,
@@ -15,7 +17,7 @@ priv struct Watch {
 }
 
 priv fn new_watch() -> Watch {
-    Watch { stop: std.sync.Atomic.new(false), is_late: std.sync.Atomic.new(false), looks: std.sync.Atomic.new<u64>(0), cut_at: std.sync.Atomic.new<u64>(0), by_time: std.sync.Atomic.new(false), wall: std.sync.Atomic.new<u64>(1000) }
+    Watch { stop: std.sync.Atomic.new(false), is_late: std.sync.Atomic.new(false), looks: std.sync.Atomic.new<u64>(0), reads: std.sync.Atomic.new<u64>(0), cut_at: std.sync.Atomic.new<u64>(0), by_time: std.sync.Atomic.new(false), wall: std.sync.Atomic.new<u64>(1000) }
 }
 
 // Blood only uses an atomic that it gets as itself.
