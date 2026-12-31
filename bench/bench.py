@@ -511,6 +511,7 @@ class Bench:
         if not capture(["docker", "images", "-q", TOOLS]).strip() or self.args.again:
             say("building the tools image")
             run(["docker", "build", "-q", "-t", TOOLS, DRIVER_DIR], stdout=subprocess.DEVNULL)
+        say("building the client")
         run([os.path.join(DRIVER_DIR, "build.sh"), self.args.cache, self.bin], env=os.environ | {"CORES": self.args.work_cores})
         say("driver built")
         self._spec = None
@@ -533,6 +534,7 @@ class Bench:
             if new["source"] and new["source"] == old.get("source") and not self.args.again:
                 say(f"{db['name']} is already built from this source, commit {old['commit'][:12]}")
                 return
+            say(f"building {db['name']}, which takes a few minutes")
             run(["blood", "build", db["program"], "--release", "-o", path + ".part"], cwd=os.path.dirname(HERE))
             os.replace(path + ".part", path)
             new["id"] = file_id(path)
