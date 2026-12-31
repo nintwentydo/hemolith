@@ -706,6 +706,7 @@ pub fn Write.seal_bytes<S: PageReader + std.Copy>(move w: Write<S>, mut space: S
     }
     free_pages(mut space, w.refused)
     let sealed = Sealed { number: w.number, names, pages, replaced: std.mem.take(mut w.replaced), loaded: std.mem.replace(mut w.loaded, Bits.new()) }
+    go_on_from(mut space, sealed)
     SealedBytes { sealed, bytes, unused: std.mem.take(mut w.memory) }
 }
 

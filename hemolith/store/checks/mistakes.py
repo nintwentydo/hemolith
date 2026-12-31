@@ -26,7 +26,7 @@ TIMEOUT = 150
 STORE, TIDY, WRITE, OPEN, SESSION, LOAD, ROOTS, DROP = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load', 'roots', 'drop'))
 CACHE = 'hemolith/cache/changes.blood'
 LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
-PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN, PAGES_VIEW, PAGES_DROP = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run', 'view', 'drop'))
+PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN, PAGES_VIEW, PAGES_DROP, PAGES_SPACE = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run', 'view', 'drop', 'space'))
 
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
@@ -49,6 +49,9 @@ LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.
 SQUEEZE_TURN = '    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }\n    defer s.store.file_turn.release(1)\n'
 HELD_BACK_LOG = 'used > room + last_quarter(limit, patience)'
 HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32'
+OURS = '        } else {\n            (sp.live.has(n) || sp.coming.has(n) || loaded.has(n)) && !sp.leaving.has(n)\n'
+GOES_BY_SAFE = '        } else if number - 1 == sp.newest {\n            sp.live.has(n) || loaded.has(n)\n        } else {\n            sp.busy.has(n)\n'
+PUBLISHES, FORGETS = (f'pub fn Space.{name}(mut sp: Space, s: Sealed) {{\n' for name in ('publish', 'forget'))
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
 # What it does wrong, the tests that have to notice and the seeds they get if it isn't the usual eight, then (file, code, code to put there instead) for each
@@ -413,7 +416,6 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a delete can use a dropped tree's number", "drop: a tree's number", '', [(WRITE, '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n    check_tree(tree)?\n', '-> bool needs { std.sys.Fs } fails { Error } {\n    check_size(w, s)?\n')]),
     ("a save does the work of an upkeep that's only late", 'drop: if upkeep is only late', '', [(WRITE, 'if s.never_kept() {', 'if s.nobody_keeps() {')]),
     ("damage that shows when a part gets its page numbers stops the database", 'drop: a dropped tree with two', '', [(DROP, '        Error.Page { error } => { s.set_aside(tree, error); return .Changed },\n', '')]),
-    ("damage that only shows when a part is done again keeps the database from opening", 'drop: opening leaves', '', [(DROP, '    seal_bytes(s.store, s.reader(), move parked)?\n}', '    seal_bytes(s.store, s.reader(), move parked) catch { _ => fail Error.Stopped }\n}')]),
     ("damage in a dropped tree holds up those from before it", 'drop: a damaged tree keeps', '', [(DROP, '        s.set_aside(tree, e)\n', '        s.set_aside(tree, e)\n        if !is_disk { break }\n')]),
     ("a tree waits because another one had its number", 'drop: a tree that went', '', [(PAGES_DROP, 'if !skip.contains(tree) {', 'if !skip.any({ t => t.name == name }) {')]),
     ("a tree that readers can't see yet waits for one that can't be read", 'drop: a page that the disk', '', [(DROP, 'if from <= number { if left_out', 'if from <= number || left_out { if left_out')]),
@@ -435,6 +437,17 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("takes pages from a tree that was never dropped", 'pages/a dropped tree goes', '', [(PAGES_DROP, '    if name < DROPPED { return }\n', '')]),
     ("takes pages from a tree in the write that drops it", 'pages/a dropped tree goes', '', [(PAGES_DROP, 'if w.trees[t].was.entries > 0 {', 'if w.trees[t].now.entries > 0 {')]),
     ("believes a dropped tree's page that says it's newer than the write", "pages/a page that says it's newer", '', [(PAGES_DROP, 'if !ok || born > w.number || count', 'if !ok || count')]),
+    # Which pages a write may let go of.
+    ("a write that isn't safe yet hides that a page has gone already", 'twice:', '', [(PAGES_SPACE, OURS, GOES_BY_SAFE)]),
+    ("the same, for a part of a dropped tree", 'drop: opening never', '', [(PAGES_SPACE, OURS, GOES_BY_SAFE)]),
+    ("the next write can let go of the same page again", 'pages/waiting: a write', '', [(PAGES_SPACE, ' && !sp.leaving.has(n)', '')]),
+    ("the next write can't let go of what the last one made", 'pages/waiting: a write', '', [(PAGES_SPACE, ' || sp.coming.has(n)', '')]),
+    ("the next write can't let go of what the last one loaded", 'pages/waiting: a write can let', '', [(PAGES_SPACE, '    sp.coming.add_all(s.loaded)\n', '')]),
+    ("a write to the map counts as one to the trees", 'pages/waiting: the space', '', [(PAGES_SPACE, '    if s.number <= sp.newest { return }\n', '')]),
+    ("a write that's published still counts as waiting", 'pages/waiting: the space', '', [(PAGES_SPACE, PUBLISHES + '    stop_waiting_for(mut sp, s)\n', PUBLISHES)]),
+    ("a write that's forgotten still counts as waiting", 'pages/waiting: ', '', [(PAGES_SPACE, FORGETS + '    stop_waiting_for(mut sp, s)\n', FORGETS)]),
+    ("what a published write let go of still counts as gone", 'pages/waiting: the space', '', [(PAGES_SPACE, '    for r in s.replaced { let _ = sp.leaving.remove(r.page.to_u64()) }\n', '')]),
+    ("what a published write loaded still counts as waiting", 'pages/waiting: the space', '', [(PAGES_SPACE, '    for n in pages_in(s.loaded, .None) { let _ = sp.coming.remove(n) }\n', '')]),
     ('leaves those zeros for a save to flush', 'pace: a file that grows', '', [(TIDY, '>= 2 * s.store.burst_pages() {', '>= 2 * s.store.burst_pages() && false {')]),
 ]
 

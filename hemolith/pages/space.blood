@@ -122,12 +122,16 @@ pub struct Space {
     priv newest: u64,
     /// Which parts of `live` have changed since the last save.
     priv changed: Bits,
+    /// What writes that are sealed but not published yet have made, and what they've let go of. With `live`, that says which pages the next
+    /// write's trees use.
+    priv coming: Bits,
+    priv leaving: Bits,
 }
 
 /// For a new file.
 pub fn Space.new(layout: Layout) -> Space {
     let first = layout.first()
-    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: first, from: first, held: [], newest: 0, changed: Bits.new() }
+    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: first, from: first, held: [], newest: 0, changed: Bits.new(), coming: Bits.new(), leaving: Bits.new() }
     for n in 0u64..first { let _ = sp.busy.add(n) }
     sp
 }
@@ -206,6 +210,9 @@ priv fn keep_or_free(mut sp: Space, r: Replaced, before: u64) {
 /// pointers lead to one page, or one leads to a page that has moved on. Letting go anyway would free a page that another tree
 /// uses, now or once it's handed out again.
 ///
+/// The answer can't depend on which of the writes before it are published. When a database is opened, its log is done again one write at
+/// a time, and a write that was fine at first but is refused then would keep the database shut for good.
+///
 /// It can't tell if the page belongs to another tree that this write didn't change, or if another entry has the same long value.
 /// Pages don't say whose they are.
 priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bits) fails { Error } {
@@ -216,20 +223,33 @@ priv fn check_replaced(sp: Space, number: u64, replaced: [Replaced], loaded: Bit
         let ours = if number <= sp.newest {
             // A write to the map, which has pages of its own.
             sp.map.has(n)
-        } else if number - 1 == sp.newest {
-            sp.live.has(n) || loaded.has(n)
         } else {
-            // It may have started from a write that's sealed but not published, so its pages may not count as live yet.
-            sp.busy.has(n)
+            (sp.live.has(n) || sp.coming.has(n) || loaded.has(n)) && !sp.leaving.has(n)
         }
         if !ours || (i > 0 && pages[i - 1] == n) { fail damaged(n.to_u32()) }
     }
+}
+
+/// From now on, writes start from this one. A write to the map changes no tree, so nothing starts from it.
+priv fn go_on_from(mut sp: Space, s: Sealed) {
+    if s.number <= sp.newest { return }
+    for p in s.pages { let _ = sp.coming.add(p.at.page.to_u64()) }
+    sp.coming.add_all(s.loaded)
+    for r in s.replaced { let _ = sp.leaving.add(r.page.to_u64()) }
+}
+
+/// Undoes [[go_on_from]], once a write is published or forgotten.
+priv fn stop_waiting_for(mut sp: Space, s: Sealed) {
+    for p in s.pages { let _ = sp.coming.remove(p.at.page.to_u64()) }
+    for n in pages_in(s.loaded, .None) { let _ = sp.coming.remove(n) }
+    for r in s.replaced { let _ = sp.leaving.remove(r.page.to_u64()) }
 }
 
 /// Makes a sealed write the newest state. Do this when readers are first allowed to see it.
 ///
 /// If several are sealed before they're published, publish them in order.
 pub fn Space.publish(mut sp: Space, s: Sealed) {
+    stop_waiting_for(mut sp, s)
     for p in s.pages {
         let _ = sp.live.add(p.at.page.to_u64())
         mark_changed(mut sp, p.at.page)
@@ -239,8 +259,7 @@ pub fn Space.publish(mut sp: Space, s: Sealed) {
         mark_changed(mut sp, n.to_u32())
     }
     for r in s.replaced {
-        // If the write before this one wasn't published yet when this was sealed, it may have let go of the same page. That one
-        // is waiting already, or free, and may even be someone else's by the time a second wait is over.
+        // `seal` has checked that it's there. If it weren't, somebody else could have it by now.
         if !sp.live.remove(r.page.to_u64()) { continue }
         mark_changed(mut sp, r.page)
         keep_or_free(mut sp, r, s.number)
@@ -248,8 +267,9 @@ pub fn Space.publish(mut sp: Space, s: Sealed) {
     sp.newest = s.number
 }
 
-/// Forgets a sealed write that was never published. Its pages can be used again.
+/// Forgets a sealed write that was never published. Its pages can be used again. If others were sealed after it, forget those first.
 pub fn Space.forget(mut sp: Space, s: Sealed) {
+    stop_waiting_for(mut sp, s)
     for p in s.pages { free_page(mut sp, p.at.page) }
     for n in pages_in(s.loaded, .None) { free_page(mut sp, n.to_u32()) }
 }

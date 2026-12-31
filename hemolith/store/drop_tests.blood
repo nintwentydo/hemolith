@@ -698,9 +698,9 @@ test "drop: a dropped tree with two places that lead to one page stops nothing e
     }
 }
 
-/// If the write before it isn't safe yet, a part can't tell that a page has gone already, and it gets its record all the same. Opening can
-/// tell. If that made it fail, the database would never open again.
-test "drop: opening leaves out a part that only went well because of when it ran" {
+/// Opening does the log again one write at a time. So a part that would be refused then has to be refused the first time, even if the parts
+/// before it aren't safe yet.
+test "drop: opening never leaves out a part that went well" {
     provide { std.sys.MemFs } {
         let options = Options { log_limit: 1 << 40, ..tight() }
         let (tried, stayed) = (0u64, 0u64)
@@ -709,6 +709,7 @@ test "drop: opening leaves out a part that only went well because of when it ran
                 with_big_tree(options)?
                 if !lead_twice(page, true) { continue }
                 tried += 1
+                let live: u64 = 0
                 {
                     let db = open<Error>("/db", options, big_step_again)?
                     defer db.close()
@@ -723,15 +724,19 @@ test "drop: opening leaves out a part that only went well because of when it ran
                         parts += 1
                         assert parts < 200
                     }
+                    // The last part comes after that step, so there has to be one more to wait for.
+                    s.wait_for(hand_in_step(s, 4)?)?
+                    live = db.stats().live
                     Drive.set_faults(Faults { power: 1 })
                 }
                 Drive.cut(0)
                 Drive.set_faults(Faults {})
-                for _ in 0u64..2 {
+                for round in 0u64..2 {
                     let db = open<Error>("/db", options, big_step_again)?
                     defer db.close()
                     let s = db.open_session()?
                     defer s.close()
+                    assert round > 0 || db.stats().live == live
                     let _ = clear_all(s)?
                     let n = s.read()?
                     defer n.close()
