@@ -1644,8 +1644,9 @@ class Recording(unittest.TestCase):
             s.ended(server, 5 + server / 10)
         s.again(first, 7, 8, seen({12: ([1], [1])}), 3)
         s.again(second, 7, 8, seen({12: ([1, 2], [1, 2])}), 3)
-        s.read(9, 10, {12: ([1, 2], [1, 2])}, server=3)
+        s.read(9, 13, {12: ([1, 2], [1, 2])}, server=3)
         counts = s.found().counts
+        self.assertEqual(counts["seconds for the slowest answer"], 4)
         self.assertEqual({k: counts[k] for k in ("units", "units that happened", "units that overlapped an earlier one", "repeats that got the first answer again", "tries with no whole answer", histories.FROM_LATER, histories.CUT_SHORT)},
                          {"units": 3, "units that happened": 3, "units that overlapped an earlier one": 0, "repeats that got the first answer again": 2, "tries with no whole answer": 1, histories.FROM_LATER: 1, histories.CUT_SHORT: 1})
 

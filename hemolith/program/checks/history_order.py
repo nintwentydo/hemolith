@@ -375,6 +375,8 @@ def count_units(units, history, found):
             if t.error:
                 c["refusals"] += 1
                 c["refused with " + t.error["code"]] += 1
+    # A server that hangs breaks no promise about transactions, so it isn't a problem here. It's worth seeing all the same.
+    c["seconds for the slowest answer"] = max((t.answered - t.sent for t in history.tries if t.answered is not None), default=0) // 1_000_000_000
     found.busy = {u.client for u in units.values() if u.state == "happened"} - {0}  # Number 0 only sets up, and looks at the end.
     c["clients"] = len(found.busy)
     for line in history.servers:
