@@ -95,7 +95,7 @@ MISTAKES = [
      [("hemolith/store/store.blood", "    if s.core.is_stopped() { return false }\n    if (try", "    if s.core.is_stopped() { return true }\n    if (try")],
      ("databases.py", "--only", "failed_at_the_stop"), "its disk fails at the stop, it ended with 0"),
     ("nobody remembers that a database's disk failed before the stop",
-     [("hemolith/engine/keep.blood", "if !is_told { e.leave_unfinished(number) }", "if false && !is_told { e.leave_unfinished(number) }")],
+     [("hemolith/engine/keep.blood", "            e.leave_unfinished(number)\n            if is_proven {", "            if is_proven {")],
      ("databases.py", "--only", "failed_at_the_stop"), "its disk failed a while before the stop, it ended with 0"),
     ("a request goes to whichever database has the name by then",
      [("hemolith/engine/layer.blood", "            if !is_same {", "            if false && !is_same {")],
