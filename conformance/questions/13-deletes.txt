@@ -304,6 +304,90 @@ delete one from Shipment where number = 1
 ~ i10 {"shipment": "@s2"}
 ~ i11 {"shipment": "@s2"}
 
+=== An update finds rows by a row that was just deleted by its ID
+why: Note 1 points at post 1, which the first statement deletes. Until the request ends the reference is still there and can still be compared, so the update finds note 1 and moves it to post 2. Then nothing blocks the delete.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [0, "@p1"]
+--- ask
+delete from Post where id = $p1; update Note set about = $p2 where about = $p1
+--- params
+{"p1": "@p1", "p2": "@p2"}
+--- changed 2
+--- after
+- p1
+~ n1 {"about": "@p2"}
+
+=== An update finds rows by a row that was just deleted by what points at it
+why: The same, but the delete finds post 1 through note 1. The first update has to find note 1 by the post that's gone. If it finds nothing, the request still succeeds, and x stays 0.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [0, "@p1"]
+--- ask
+delete from Post where exists(notes where id = $n1); update Note set x = 1 where about = $p1; update Note set about = $p2 where true
+--- params
+{"p1": "@p1", "p2": "@p2", "n1": "@n1"}
+--- changed 3
+--- after
+- p1
+~ n1 {"x": 1, "about": "@p2"}
+
+=== A delete finds rows by a row that was just deleted
+why: Both notes about post 1 go after it does, so nothing is left to block it. Note 3 is about post 2, so it stays.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [1, "@p1"]
+n2 [2, "@p1"]
+n3 [3, "@p2"]
+--- ask
+delete from Post where id = $p1; delete from Note where about = $p1
+--- params
+{"p1": "@p1"}
+--- changed 3
+--- after
+- p1
+- n1
+- n2
+
+=== An update finds rows by a row that isn't there yet
+why: The note is about a post that the last statement adds. Until then the reference can still be compared, so the update finds the note. If it finds nothing, the request still succeeds, and x stays 0.
+reading: row-gone, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+table Note x about
+--- ask
+insert into Note set x = 0, about = $new; update Note set x = 1 where about = $new; insert into Post set id = $new, n = 1
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 3
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "n": 1}
++ Note {"x": 1, "about": "019b0000-0000-7000-8000-00000000000a"}
+
 === Reading through a reference to a row that's gone
 why: Comment 1 is on post p1, by both of its references. Once p1 is deleted there's no row left to read, for its ID or anything else. The references are still there, so the last request can find them and clear them, and then nothing blocks the delete.
 reading: row-gone, blocked-at-end, several-tables
@@ -970,3 +1054,100 @@ insert into Person set id = $new, name = 'Di'
 --- params
 {"new": "019b0000-0000-7000-8000-00000000000a"}
 --- refuse divide_by_zero
+
+=== A deleted row is still found after a look inside exists
+why: Each ask looks at a person from inside exists, deletes that person, then changes Di. A program that remembers its place in Person could then look in the wrong one. In the first ask Ann is a friend of Bo's, so Bo's post is seen. Posts 1 and 3 are Ann's: 1 + 1 + 1 + 2 + 2 + 1 = 8. In the second, post 4 is Cy's, and without Cy Bo has no friends left: 1 + 1 + 1 + 1 + 1 + 1 + 2 = 8.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Person (name text unique, age int);
+create table Post (n int unique, author references Person optional inverse posts, seen int optional);
+create table Knows (a references Person, b references Person, between a and b inverse friends)
+--- rows
+table Person name age
+A ["Ann", 40]
+B ["Bo", 30]
+C ["Cy", 20]
+D ["Di", 10]
+table Post n author seen
+p1 [1, "@A", null]
+p2 [2, "@B", null]
+p3 [3, "@A", null]
+p4 [4, "@C", null]
+table Knows a b
+k1 ["@A", "@B"]
+k2 ["@B", "@C"]
+k3 ["@C", "@D"]
+--- ask
+update Post set seen = 1 where exists(author.friends where name = 'Ann');
+delete one from Person where name = 'Ann';
+update one Person set age = 50 where name = 'Di';
+update Post set seen = 7 where author = $ann;
+update Post set author = null where author = $ann;
+delete from Knows where id = $k1
+--- params
+{"ann": "@A", "k1": "@k1"}
+--- changed 8
+--- after
+- A
+- k1
+~ D {"age": 50}
+~ p1 {"author": null, "seen": 7}
+~ p2 {"seen": 1}
+~ p3 {"author": null, "seen": 7}
+--- ask
+update Post set seen = 2 where n = 4 and exists(Person where name = 'Cy' and age = 20);
+delete one from Person where name = 'Cy';
+update one Person set age = 60 where name = 'Di';
+update Post set seen = seen + 1 where author = $cy;
+update one Person set age = 10 + count(friends) where name = 'Bo';
+update Post set author = null where author = $cy;
+delete from Knows where id = $k2 or id = $k3
+--- params
+{"cy": "@C", "k2": "@k2", "k3": "@k3"}
+--- changed 8
+--- after
+- C
+- k2
+- k3
+~ B {"age": 10}
+~ D {"age": 60}
+~ p4 {"author": null, "seen": 3}
+
+=== A row added and deleted in one request can still be pointed at
+why: Di is added and deleted before the post is written. The post points at a row that isn't there, so it has to be found by that ID and changed before the request ends. The second ask leaves it pointing at a deleted row, and the third reads through it.
+reading: row-gone, blocked-at-end, count-changed
+--- schema
+create table Person (name text unique);
+create table Post (n int unique, author references Person optional inverse posts)
+--- rows
+table Person name
+A ["Ann"]
+table Post n author
+p1 [1, "@A"]
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 9, author = $new;
+update Post set author = one(Person where name = 'Ann') where author = $new
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 4
+--- after
++ Post {"n": 9, "author": "@A"}
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 10, author = $new
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000b"}
+--- refuse delete_blocked
+blocked by Post.author 1
+--- ask
+insert into Person set id = $new, name = 'Di';
+delete one from Person where name = 'Di';
+insert into Post set n = 11, author = $new;
+select author.name from Post where n = 11;
+delete one from Post where n = 11
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000c"}
+--- refuse missing_row
