@@ -10,6 +10,8 @@ stop. Then every one of them has to end soon, and not only once its own time is 
                        on all the while.
   a server that stops  Every client hears `stopping`, and the server ends with 0. With 1 it would say that something hangs.
 
+One kind isn't here, because it does go on: a write with an ID and a mistake in it, behind a long one. Its refusal waits for its turn.
+
 Either way none of the writes is saved. A write with an ID can be sent again, with the same bytes, and then it happens once.
 
   no rows          A read that looks at everything and finds nothing.

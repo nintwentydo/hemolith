@@ -282,6 +282,8 @@ priv fn refusal_bytes(e: hemolith.wire.Error) -> Vec<u8> {
 
 /// Saves a refusal from before anything ran, and gives what to send. An earlier copy of the write could have been told something
 /// else, and then that's what this one gets.
+///
+/// It waits for its turn behind other writes, and nothing stops that wait: not `hint`, and not the request's time limit.
 priv fn keep_refusal(key: hemolith.run.WriteKey, e: hemolith.wire.Error) -> Vec<u8> needs { hemolith.run.Changes } fails { hemolith.wire.Error } {
     let bytes = refusal_bytes(e)
     let kept = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key, reply: bytes.clone() }) catch { why => fail not_kept(why) }
