@@ -178,7 +178,12 @@ struct Pace {
     /// How many pages it had to write when it began, and how many have been written since.
     work: u64,
     done: u64,
-    /// A write waited for a tidy-up that never came. Until somebody calls `upkeep` again, writes do them.
+    /// For how long writes have waited for a tidy-up while none was running, in nanoseconds, since the last one that worked. It's for all
+    /// writes together, because a request may give up long before it has waited for a second by itself.
+    idle: u64,
+    /// One of the writes that are waiting keeps that count. So a second is a second, however many of them there are.
+    is_counted: bool,
+    /// Writes waited for a tidy-up that never came. Until somebody calls `upkeep` again, they do them.
     is_overdue: bool,
 }
 

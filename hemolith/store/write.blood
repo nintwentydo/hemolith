@@ -51,36 +51,48 @@ priv const MS: u64 = 1_000_000
 priv const A_WHILE: u64 = 3_600_000 * MS
 /// How long a write that's held back sleeps before it looks again.
 priv const NAP: u64 = 5 * MS
-/// How long a write waits for a tidy-up that should be running and isn't. Then something's wrong with whoever calls `upkeep`.
-priv const OVERDUE: u64 = 1000 * MS
+/// How long writes wait for a tidy-up that should be running and isn't. Then something's wrong with whoever calls `upkeep`, or the disk is
+/// full and tidy-ups don't work.
+const OVERDUE: u64 = 1000 * MS
 
 /// Waits for the turn, for about `wait` nanoseconds, and says whether it got it.
 ///
-/// While the data file is too far behind, it waits **without** the turn. So nobody waits behind this one, and it can still give up in time.
+/// While the data file is too far behind, it waits **without** the turn. So nobody waits behind this one, and it can still give up.
 /// It never refuses a write, not even on a full disk: it only waits while a tidy-up is running, or for `OVERDUE` if none is.
 priv fn Session.take_turn(s: Session, wait: u64) -> bool fails { Error } {
     let left = wait
-    let idle: u64 = 0
     loop {
         // Nothing here can tell the time, so what this takes isn't counted. See `begin_within`.
         let got = s.store.turn.acquire_timeout(1, std.time.nanos(left))
         // Whoever has the turn might be stuck behind the disk, so somebody who's still waiting is told too.
         if s.store.is_stopped() { if got { s.store.turn.release(1) }; fail Error.Stopped }
         if !got { return false }
-        if idle >= OVERDUE || !s.is_behind() { s.waited.store(0, .Relaxed); return true }
+        if !s.is_behind() { s.waited.store(0, .Relaxed); return true }
         s.store.with_desk { mut d => d.held_back += 1 }
         s.store.turn.release(1)
-        while idle < OVERDUE {
+        loop {
             if left == 0 { return false }
             let nap = std.num.min(left, NAP)
-            let _ = s.store.never.acquire_timeout(1, std.time.nanos(nap))
+            s.nap(nap)
             left -= nap
-            let _ = s.waited.fetch_add(nap, .Relaxed)
             if s.store.is_stopped() { fail Error.Stopped }
             if !s.is_behind() { break }
-            if !s.store.with_desk({ mut d => d.pace.is_running }) { idle += nap }
         }
-        if idle >= OVERDUE { s.store.with_desk { mut d => d.pace.is_overdue = true }; continue }
+    }
+}
+
+/// A short sleep for a write that's held back.
+priv fn Session.nap(s: Session, nap: u64) {
+    let counts = s.store.with_desk { mut d => let is_first = !d.pace.is_counted; d.pace.is_counted = true; is_first }
+    let _ = s.store.never.acquire_timeout(1, std.time.nanos(nap))
+    let _ = s.waited.fetch_add(nap, .Relaxed)
+    if !counts { return }
+    s.store.with_desk { mut d =>
+        d.pace.is_counted = false
+        if !d.pace.is_running {
+            d.pace.idle = d.pace.idle.saturating_add(nap)
+            if d.pace.idle >= OVERDUE { d.pace.is_overdue = true }
+        }
     }
 }
 

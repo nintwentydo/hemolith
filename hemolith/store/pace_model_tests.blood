@@ -24,7 +24,7 @@ priv enum PAt {
 }
 
 @derive(Eq, Hash, Copy)
-priv struct PWho { priv at: PAt, priv more: u8, priv is_through: bool, priv pages: u8 }
+priv struct PWho { priv at: PAt, priv more: u8, priv pages: u8 }
 
 @derive(Eq, Hash)
 priv struct PState {
@@ -37,6 +37,8 @@ priv struct PState {
     priv running: bool,
     priv work: u8,
     priv done: u8,
+    /// Writes waited for a second and no tidy-up came. That's over once one works, and `overdue` is over once the keeper is back.
+    priv late: bool,
     priv overdue: bool,
     /// The disk went wrong. Nothing gets written after that, and everyone has to hear about it.
     priv stopped: bool,
@@ -75,7 +77,7 @@ priv fn p_due(s: PState) -> bool { s.used >= P_LIMIT || s.unwritten >= P_MOST - 
 
 priv fn p_behind(s: PState) -> bool {
     let most = if s.running { P_LIMIT / 2 + 3 * P_LIMIT / 2 * s.done / (s.work + 1) } else { 2 * P_LIMIT }
-    s.used > most || s.unwritten >= P_MOST
+    (s.used > most || s.unwritten >= P_MOST) && !(s.late && !s.running)
 }
 
 /// Whether this one can do anything now.
@@ -117,15 +119,15 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
     match w.at {
         .Start => w.at = .InLine,
         .InLine => { s.turn = true; w.at = .Checks },
-        .Checks => if w.is_through || !p_behind(s) || m.flaw == .NeverHeldBack { w.is_through = false; w.pages = m.pages; w.at = .Puts } else { s.turn = false; w.at = .Naps },
-        .Naps => { if p_behind(s) { w.is_through = true; s.overdue = true }; w.at = .InLine },
+        .Checks => if !p_behind(s) || m.flaw == .NeverHeldBack { w.pages = m.pages; w.at = .Puts } else { s.turn = false; w.at = .Naps },
+        .Naps => { if p_behind(s) { s.late = true; s.overdue = true }; w.at = .InLine },
         .Puts => if s.unwritten < P_MOST { s.unwritten += 1; w.pages -= 1; if w.pages == 0 { w.at = .Logs } } else { s.file += 1; w.at = .Squeezes },
         .Squeezes => { if !s.stopped { s.unwritten -= 1 }; if m.flaw != .SqueezeKeepsTheFile { s.file -= 1 }; w.at = .Puts },
         .Logs => {
             s.used += 1
             s.turn = false
             w.more -= 1
-            w.at = if s.overdue && p_due(s) { .Asks } else { .Done }
+            w.at = if (s.overdue || s.late) && p_due(s) { .Asks } else { .Done }
         },
         .Asks => {
             if !p_due(s) { w.at = .Done }
@@ -136,7 +138,7 @@ priv fn p_go(m: Paced, mut s: PState, who: u64) {
         .WaitsForFile => w.at = .Asks,
         .Blocks => { p_begin(mut s); w.at = .Writes },
         .Writes => if s.done < s.work && !s.stopped { s.done += 1; if s.unwritten > 0 { s.unwritten -= 1 } } else { w.at = .Ends },
-        .Ends => { s.file -= 1; if m.flaw != .EndForgetsToSay { s.running = false }; w.at = .Done },
+        .Ends => { s.file -= 1; if m.flaw != .EndForgetsToSay { s.running = false }; if !s.stopped { s.late = false }; w.at = .Done },
         .Done => if is_keeper { s.overdue = false; w.at = .Asks } else { w.at = .Start },
     }
     s.all[who] = w
@@ -156,9 +158,9 @@ priv fn p_all_saved(m: Paced, s: PState) -> bool { for i in 0u64..m.writers.to_u
 
 impl verify.Model<PState, PMove> for Paced {
     fn init(m: Self, mut out: Vec<PState>) {
-        let all = [PWho { at: .Start, more: m.each, is_through: false, pages: 0 } for _ in 0u8..m.writers]
-        all.push(PWho { at: .Done, more: 0, is_through: false, pages: 0 })
-        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, overdue: false, stopped: false })
+        let all = [PWho { at: .Start, more: m.each, pages: 0 } for _ in 0u8..m.writers]
+        all.push(PWho { at: .Done, more: 0, pages: 0 })
+        out.push(PState { all, turn: false, file: 0, used: 0, unwritten: 0, running: false, work: 0, done: 0, late: false, overdue: false, stopped: false })
     }
 
     fn actions(m: Self, s: PState, mut out: Vec<PMove>) {
@@ -176,7 +178,7 @@ impl verify.Model<PState, PMove> for Paced {
 
     fn check(m: Self, s: PState, mut out: Vec<verify.FailureId>) {
         if s.file > 1 { out.push(verify.FailureId.invariant("file", .Custom("two at once write to the file"))); return }
-        // If the keeper went away, everyone who has waited long enough adds one. If it's slow, that can happen more than once.
+        // If the keeper went away, everyone who was waiting adds one before the first of them starts a tidy-up. If it's slow, that can happen more than once.
         if m.keeper != .Slow && s.used > 2 * P_LIMIT + (if m.keeper == .Prompt { 1u8 } else { m.writers }) { out.push(verify.FailureId.invariant("log", .Custom("the log is far longer than it should be"))); return }
         for i in 0u64..s.all.len() { if s.all[i].at == .Blocks { out.push(verify.FailureId.invariant("turn", .Custom("someone waits for a tidy-up with the turn"))); return } }
     }
