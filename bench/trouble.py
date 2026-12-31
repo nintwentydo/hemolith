@@ -30,6 +30,9 @@ MISTAKES = {
     "lost-write": [("time", "insert_order", [LOST, "'orders'"])],
     "half-order": [("time", "place_order", [LOST, "'order_lines'"])],
     "wrong-product": [("time", "place_order", [LOST, "'line_products'"])],
+    "swapped-lines": [("time", "place_order", ["some new order line"])],  # after these two, every count and sum is right
+    "wrong-stock": [("time", "place_order", ["products have the wrong stock"])],
+    "no-row": [("check", None, [WRONG, "WRONG reachable_3"]), ("time", "reachable_3", ["wrong answers", "while it warmed up"])],
     "lost-update": [("time", "update_order", [LOST, "'orders on hold'"])],
     "slow-start": [("time", "order_by_id", ["still speeding up"])],
     "busy-client": [("time", "order_by_id", ["the client's cores were full"])],
@@ -119,8 +122,8 @@ class Kinds:
         self.judge("nothing", b.time, [], ["place_order"])
         for name, places in MISTAKES.items():
             for step, workload, words in places:
-                if any(w.removeprefix("WRONG ") in cannot for w in words) or name == "busy-client" and db.get("embedded"):
-                    print(f"not tried: {db['name']}, {name}, because it can't be asked that, or its own work is in the client")
+                if any(w.removeprefix("WRONG ") in cannot for w in words) or name in ("busy-client", "no-row") and db.get("embedded"):
+                    print(f"not tried: {db['name']}, {name}, because it can't be asked that, or it all happens in the client")
                     continue
                 self.judge(name, getattr(b, step), words, *([[workload]] if workload else []), plant=name, only_a_note=name in ONLY_A_NOTE, **({"settle": 90} if name == "slow-start" else {}))
         with neighbours(b.args.server_cores):
@@ -214,7 +217,7 @@ def main():
     # One order in 100 asks for too much, so a very short run may not have any. A result from this can't be taken for a measurement
     bench.PRESETS["planted"] = {"reads": (3, 1.0, 0.2), "writes": (3, 3.0, 0.2), "settle": 6}
     os.environ["PORT_SHIFT"] = str(args.port_shift)
-    for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+    for number in bench.STOPS:
         signal.signal(number, bench.told_to_stop)
     os.mkdir(args.out)
     bad = []
