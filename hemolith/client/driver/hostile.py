@@ -618,6 +618,7 @@ CASES = [
     ("a code that never means nothing happened", Server(reply(error(False, False, "saved_without_answer"), 409)), [write()], [], both(ends("unknown", "saved_without_answer", 1), maybe)),
     ("a write that's saved, and its answer couldn't be written", Server(reply(SAVED, 500)), [write()], [], both(ends("unknown", "saved_without_answer", 1), says("This write happened."), never_says("may or may not"))),
     ("a write that's saved, from a server that never had all of it", Server(early_save, whole=False), [write("add 1", parameters={"a": "x" * 8_000_000})], [], both(ends("unknown", "saved_without_answer", 1), maybe)),
+    ("a change to users that's saved, and its answer couldn't be written", Server(reply(SAVED, 500)), [CHANGE], [], both(ends("unknown", "saved_without_answer", 1), maybe)),
     ("a write that's saved, with no name", Server(raw(nameless(500, SAVED))), [write()], [ONE], both(ends("unknown", "wrong_reply"), maybe)),
     ("a write ID that came before with something else", Server(reply(error(False, False, "write_id_reused"), 409)), [write(write_id=OLD_ID)], [], both(ends("unknown", "write_id_reused", 1), never_says("may or may not", "This write happened"))),
     ("a saved reply that's damaged", Server(reply(error(False, True, "damaged_reply"), 500)), [write()], [], both(ends("unknown", "damaged_reply", 1), says("may or may not have happened"), never_says("This write happened"))),
@@ -649,6 +650,7 @@ CASES = [
     *((f"a type from a later version, and then {what}", Server(reply(NEW_TYPE + end)), [write()], ["tries=2"], both(ends("unknown", "bad_answer", 2), maybe)) for what, end in [
         ("nothing", b"}"), ("no mark at the end", b',"rows":[],"changed":0}'), ("a mark that says no", b',"rows":[],"complete":false}'), ("half its rows", b',"rows":['),
         ("an error", b',"rows":[],' + SETTLED[1:]), ("an error and the mark", b',"rows":[],"error":{},"complete":true}')]),
+    ("a type from a later version and then nothing, in a read", Server(reply(NEW_TYPE + b"}")), [read()], ["tries=2"], ends("no_answer", "bad_answer", 2)),
     ("a type from a later version, after a lost answer", Server(hang_up, reply(NEW_TYPE + b',"rows":[],"changed":0,"complete":true}')), [write()], ["tries=2"], both(ends("unknown", "unknown_column_type", 2), says("This write happened."))),
     ("a refusal with the library's own code", Server(reply(error(True, False, "unknown_column_type"), 409)), [write()], [], both(ends("unknown", "unknown_column_type", 1), maybe)),
     ("a 500 with the library's own code", Server(reply(error(False, True, "unknown_column_type"), 500)), [write()], [], both(ends("unknown", "unknown_column_type", 1), maybe)),

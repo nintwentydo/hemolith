@@ -321,7 +321,7 @@ priv fn refused(status: u16, move e: hemolith.wire.Error, retry_after_ms: Option
     Came {
         outcome: heard(status, e),
         trouble: trouble("", ""), was_full: status == 503 && e.code == FULL,
-        // The code is only for this. With another status, or a mark that says it surely didn't happen, it isn't believed.
+        // The server only has this code for this. It isn't believed with another status, or with `maybe_done` false.
         happened: status == 500 && e.code == "saved_without_answer" && e.maybe_done(),
         refusal: .Some(e), retry_after_ms: if status == 503 { retry_after_ms } else { .None },
     }
