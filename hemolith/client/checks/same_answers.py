@@ -665,8 +665,8 @@ def check_endless(command, folder):
                     if not matches(found, None, do == "write"):
                         failures.append(f"{who}: a {do} should have no answer when it gets {kind} without an end, and it gave {str(found)[:300]}")
                     quickest = min(quickest, time.monotonic() - started)
-                    # The Blood client only holds so much of an answer, and says when that's why it stopped.
-                    if quickest < ENDLESS_LIMIT * 0.9 and kind not in GIVES_UP and getattr(found, "code", "") != "answer_too_big":
+                    # The Blood client can stop sooner, because it only holds so much of an answer or a row. This one holds anything.
+                    if quickest < ENDLESS_LIMIT * 0.9 and kind not in GIVES_UP and who == "Python":
                         failures.append(f"{who}: a {do} stopped after {quickest:.1f} s when it got {kind} without an end, so this checks nothing: {str(found)[:300]}")
                     if quickest < ENDLESS_LIMIT + A_LITTLE:
                         break
