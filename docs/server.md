@@ -11,12 +11,14 @@ One program, one folder. Everything the server keeps is in the folder you give i
 | `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases, one on each line, and says why if one can't be used |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 **Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
+
+The folder's name and any name you give have to be UTF-8, without the character U+FFFD. If a database's name has a line break in it, the list shows that as `\u{a}`.
 
 To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. If something takes longer, such as a disk that doesn't answer, the log says what it's waiting for. Soon after that the server ends anyway, with 1. That's [the same as after a crash](#after-a-crash): what was saved is safe. With systemd, set `TimeoutStopSec=60`, or more if you have over 20 databases.
 
@@ -35,10 +37,20 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
+| `log_mb` | `64 MB` | How big each database's log gets before the server clears it. At most 16384. See [below](#a-bigger-log). |
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
-These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes`, `stop_time_ms` and `log_mb`. `hemolith/server/settings.blood` says what each one does.
+These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes` and `stop_time_ms`. `hemolith/server/settings.blood` says what each one does.
+
+### A bigger log
+
+**If long loads keep stopping, try `log_mb=256`.** Every change goes to the database's log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait. A bigger log puts that off, and costs this:
+
+- **Disk space.** The log can take up to four times `log_mb` for each database, and its files never get shorter.
+- **Time to start after a crash.** The server goes through the whole log before it listens.
+
+`hemolith/program/README.md` says what was measured.
 
 ## Memory
 
