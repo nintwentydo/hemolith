@@ -168,7 +168,7 @@ Skip any field you don't know, because a newer server can add some.
 
 With a `write_id` the whole answer is always held until the write is saved.
 
-**Read answers as soon as they come.** One that you haven't read takes memory that all clients share. If too much of it is taken, a request that's writing an answer over 1 MB gets `answers_busy`. A write never gets that once it's saved.
+**Read answers as soon as they come.** One that you haven't read takes memory that all clients share. If too much of it is taken, a request that's writing an answer over 1 MB gets `answers_busy`. A write never gets that once it's saved, and neither does a change to users, roles or databases.
 
 ## An error
 

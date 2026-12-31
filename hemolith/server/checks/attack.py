@@ -1547,7 +1547,7 @@ def no_room_for_answers(server, ann):
 
 
 def lists_nobody_reads(server, ann):
-    """A list of users can be long too, so it's counted and can be refused. The answer to a change can't be."""
+    """The answers to lists and changes can be long too, so they're counted and can be refused. A change that's refused isn't made."""
     c = server.client(timeout=30)
 
     def manage(**what):
@@ -1579,9 +1579,25 @@ def lists_nobody_reads(server, ann):
     got = manage(action="list_users")
     expect(got[:2] == (503, "answers_busy"), f"a long list without room got {got}")
     got = manage(action="revoke", role=roles[0], permissions=every("read"))
-    expect(got[:2] == (200, "ok") and got[2] > MB, f"a change with a long answer and no room for it got {got}")
+    expect(got[:2] == (503, "answers_busy"), f"a change with a long answer and no room for it got {got}")
     for w in waiting:
         w.close()
+    all_room_is_free(server)
+
+    def allowed():
+        _, body = c.post("/manage", b'{"action":"list_roles"}')
+        return next(len(r["permissions"]) for r in json.loads(body)["roles"] if r["name"] == roles[0])
+
+    expect(allowed() == 3 * 700, f"a change that was refused left {allowed()} of 2,100 permissions")
+    # Nor does one that can't be saved, once it had room for its answer.
+    c.value("disk n")
+    got = manage(action="revoke", role=roles[0], permissions=every("read"))
+    expect(got[:2] == (503, "not_saved"), f"a change that couldn't be saved got {got}")
+    all_room_is_free(server)
+    expect(allowed() == 3 * 700, f"a change that wasn't saved left {allowed()} of 2,100 permissions")
+    got = manage(action="revoke", role=roles[0], permissions=every("read"))
+    expect(got[:2] == (200, "ok") and got[2] > MB, f"a change with a long answer got {got}")
+    expect(allowed() == 2 * 700, f"a change that was saved left {allowed()} of 2,100 permissions")
 
 
 def every_thread_starts_first(server, ann):

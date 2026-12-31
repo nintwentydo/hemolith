@@ -180,7 +180,7 @@ priv fn list_meanwhile(plan: [(u64, Meanwhile)], wants_databases: bool) -> Went 
     let scene = a_scene(plan, wants_databases)?
     let number = scene.with() { s => look_at(s.users) { state => match try state.log_in("boss", ROOT) { .Ok(by) => by.number(), .Err(_) => 0 } } }
     let ready = ReadyToManage { wanted: if wants_databases { .ListDatabases } else { .ListRoles }, name: "boss", password: ROOT, number, keep: true }
-    let said = provide { Interrupted(scene) } { in_short(manage(ready, 0, { => .None })) }
+    let said = provide { Interrupted(scene) } { in_short(manage(ready, 0, { => .None }, { _ => .None })) }
     let script = scene.with() { s => s.script.with() { mut x => x.clone() } }
     std.sync.Shared.release_with(move scene) { move s =>
         let Scene { users, script } = move s
