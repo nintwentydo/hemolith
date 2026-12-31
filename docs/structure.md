@@ -28,7 +28,7 @@ alter table Shipment add column colour text
 
 ```text
 Refused: not_empty
-This only works on a table with no rows, because they'd have nothing in the new field. Give it a default, or make it optional.
+There are rows already, and they'd have nothing in Shipment.colour. Give it a default, or make it optional.
 ```
 
 ## Rename things
