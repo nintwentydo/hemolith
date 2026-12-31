@@ -44,7 +44,9 @@ from client import basic, check_marks, check_status
 
 ID = re.compile(rb"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 TIME = re.compile(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z")
-BY_CHANCE = (b'"code":"out_of_time"', b'"code":"too_busy"', b'"code":"management_busy"', b'"code":"structure_busy"', b'"code":"memory_busy"')
+BY_CHANCE = (b'"code":"out_of_time"', b'"code":"too_busy"', b'"code":"structure_busy"', b'"code":"memory_busy"')
+
+MANAGING = b'"code":"management_busy"'
 
 
 class Compared:
@@ -52,7 +54,7 @@ class Compared:
 
     def __init__(self, path):
         self.path, self.lock, self.same_ids, self.back, self.done, self.chance = Path(path), threading.Lock(), {}, {}, 0, 0
-        self.in_pieces = 0
+        self.in_pieces, self.is_over = 0, False
 
     def for_new(self, sent):
         """The bytes for the new build, with its own IDs in them."""
@@ -61,6 +63,8 @@ class Compared:
 
     def look(self, sent, old, new):
         with self.lock:
+            if self.is_over:
+                return
             self.done += 1
             if old == new:
                 return
@@ -129,6 +133,13 @@ class Both(Client):
         for s, data in zip(self.open, sent):
             s.sendall(data)
         old, new = (read_answer(s) for s in self.open)
+        # Only one of them may have been busy with another change to its users or databases. Nothing happened there, so it's asked again.
+        while (MANAGING in old) != (MANAGING in new):
+            time.sleep(0.01)
+            at = 0 if MANAGING in old else 1
+            self.open[at].sendall(sent[at])
+            again = read_answer(self.open[at])
+            old, new = (again, new) if at == 0 else (old, again)
         self.twins.compared.look(sent[0], old, new)
         if b"\r\nConnection: close\r\n" in old or not old or not new or b"\r\nConnection: close\r\n" in new:
             self.close()
@@ -151,6 +162,7 @@ class Twins:
 
     def __init__(self, new, databases=("shop",), before=None, compared=None, **settings):
         self.compared, self.old = compared, Real(before, databases, **settings)
+        compared.is_over = False
         self.copy = Path(tempfile.mkdtemp(prefix="hemolith-twin-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
         shutil.copytree(self.old.folder, self.copy, dirs_exist_ok=True)
         self.new = Real(new, there=(self.copy, self.old.passwords), **settings)
@@ -166,6 +178,9 @@ class Twins:
         return self
 
     def __exit__(self, *_):
+        # They stop one after the other, and an answer from between the two would say nothing.
+        with self.compared.lock:
+            self.compared.is_over = True
         for server in (self.old, self.new):
             server.__exit__()
         shutil.rmtree(self.copy, ignore_errors=True)
