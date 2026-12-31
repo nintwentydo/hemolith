@@ -81,16 +81,22 @@ priv fn sorted_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey]) -> Vec<
     if order.is_empty() { return rows }
     spend(mut r, k.count)?
     let cutoff = r.cutoff
-    // Comparing two rows counts as much as this many bytes, and long values add their own.
-    let compared: u64 = 0
+    // How much there was to do since the last look at the clock. Comparing two rows counts as much as this many bytes,
+    // and long values add their own.
+    let since: u64 = 0
+    let long: u64 = 0
     rows.sort_unstable_by { a, b =>
-        compared += BYTES_PER_UNIT
-        if compared >= ROWS_PER_LOOK * BYTES_PER_UNIT {
-            compared = 0
+        let read: u64 = 0
+        let o = compare_rows(k, p, r, order, a, b, mut read)
+        long += read
+        since += read + BYTES_PER_UNIT
+        if since >= ROWS_PER_LOOK * BYTES_PER_UNIT {
+            since = 0
             cutoff.check()?
         }
-        compare_rows(k, p, r, order, a, b, mut compared)
+        o
     } catch { e => fail cut_off(mut r, e) }
+    pay_for_bytes(mut r, long)?
     rows
 }
 
@@ -116,7 +122,7 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
     for row in rows {
         let at = row.to_u64() * k.stride
         let first = cells.len()
-        let had = packed.bytes.len()
+        let had = weight(packed)
         for i in 0..k.stride {
             // As in [[keep_row]], sorting by a column shares its copy.
             if i >= k.width && p.nodes[order[i - k.width].value.to_u64()].op is .Heading(column) {
@@ -126,7 +132,7 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
             }
             cells.push(pack(h, mut packed, from, k.cells[at + i]))
         }
-        pay_for_bytes(mut r, packed.bytes.len() - had)?
+        pay_for_bytes(mut r, weight(packed) - had)?
         // Both copies are there until the end.
         if bytes_held(r) + weight(h) + weight(packed) + cells.len() * std.mem.size_of<Cell>() > r.memory { fail out_of_memory(mut r) }
     }

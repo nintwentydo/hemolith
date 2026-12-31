@@ -293,9 +293,6 @@ priv fn different(mut c: Checker, q: Asked, f: Found, doing: str) needs { std.sy
 }
 
 priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) needs { std.sys.Clock } fails { Stop } {
-    plain(mut c, q, f, doing)?
+    different(mut c, q, f, doing)?
     if f.kind is .TableAndId(_) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}. Nothing says which table comes first, so $doing can't use one.") }
-    if !is_sortable(f.kind) {
-        fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and $doing can't use one.")
-    }
 }

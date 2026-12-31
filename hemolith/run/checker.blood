@@ -391,10 +391,6 @@ priv fn table_name(s: hemolith.schema.Schema, number: u32) -> str {
 /// Whether it's a number of any kind.
 priv fn is_number(t: Type) -> bool { t is .Int | .Decimal(_) | .Float }
 
-/// Whether `order by`, `min` and `max` can use it. Nothing says which table comes first, so an ID with its table
-/// can only be equal to another or not.
-priv fn is_sortable(t: Type) -> bool { can_differ(t) && !(t is .TableAndId(_)) }
-
 /// Whether `distinct` and `group by` can tell two of them apart.
 priv fn can_differ(t: Type) -> bool { !(t is .Json | .Row(_) | .List(_)) }
 

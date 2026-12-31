@@ -184,6 +184,7 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
     raise(mut r, move why)?
     let from: u64 = 0
     for i in 0..found.numbers.len() {
+        pay_for_bytes(mut r, ends[i] - from)?
         r.new_row.clear()
         r.new_row.push_bytes(bytes[from..ends[i]])
         from = ends[i]
@@ -245,7 +246,10 @@ priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schem
     let_go(mut r, numbers.len() * 8)
     spend(mut r, removed.saturating_add(cleared.len()))?
     mark_changed(mut r)
+    let list = cleared.len() * std.mem.size_of<RowAt>()
+    hold_other(mut r, list)?
     check_cleared(p, mut r, s, cleared)?
+    let_go(mut r, list)
     numbers.len()
 }
 
@@ -260,7 +264,7 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
             batch.reset(1, BATCH_BYTES)
             Rows.get(t.number, [cleared[i].number], mut batch) catch { e => fail read_failed(mut r, e) }
             if batch.len() != 1 || !batch.is_here(0) { fail broken_storage(mut r) }
-            check_time(mut r, batch.bytes.len() / BYTES_PER_UNIT)?
+            pay_for_bytes(mut r, batch.bytes.len())?
             hold_other(mut r, batch.bytes.len())?
             r.new_row.clear()
             r.new_row.push_bytes(batch.row(0))
