@@ -300,6 +300,40 @@ test "a row that has gone can still be pointed at until the request ends" {
     }
 }
 
+/// A delete stops at one of the rows it deletes, so nothing may trust where that row was. Until the request ends, other rows can still point at
+/// it. Each of these is one request, and another one reads what it saved.
+test "a row that has just been deleted isn't found where it was" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (one, two, note, new) = ("'${uid(1).text()}'", "'${uid(2).text()}'", "'${uid(3).text()}'", "'${uid(9).text()}'")
+        let setup = "create table P (n int); create table Note (about references P inverse notes, x int);
+            insert into P set id = $two, n = 2; insert into P set id = $one, n = 1;
+            insert into Note set id = $note, about = $one, x = 0; insert into Note set id = '${uid(4).text()}', about = $two, x = 0"
+        for deleted in ["id = $one", "n = 1", "exists(notes where id = $note)", "id = $one and exists(notes where id = $note)"] {
+            for (after, count, wanted) in [
+                ("update Note set x = 1 where about = $one; update Note set about = $two where true", 4u64, "1, 2 | 0, 2"),
+                ("update Note set about = $two, x = 5 where about = $one", 2, "5, 2 | 0, 2"),
+                ("update Note set about = $two, x = 5 where about = $one or x = 9", 2, "5, 2 | 0, 2"),
+                ("update Note set about = $two, x = count(P) + count(Note where about = $one) where about = $one", 2, "2, 2 | 0, 2"),
+                ("update Note set x = 7 where exists(Note where about = $one); delete from Note where about = $one", 4, "7, 2"),
+                ("delete from Note where about = $one", 2, "0, 2"),
+                ("delete from P where n = 5; delete from Note where about = $one", 2, "0, 2"),
+                ("insert into P set id = $new, n = 9; update Note set about = $new where about = $one; update Note set x = 3 where about = $new", 4, "3, 9 | 0, 2"),
+                ("update Note set about = $new where about = $one; update Note set x = 3 where about = $new; insert into P set id = $new, n = 9; update Note set x = x + 1 where about = $new", 5, "4, 9 | 0, 2"),
+            ] {
+                let request = "delete from P where $deleted; $after"
+                let see = "select x, about.n as n from Note order by id"
+                let said = both_say_afresh(setup, "$request; $see", Params.new())?
+                if said != "changed $count x, n | $wanted" { dbg("$request: $said") }
+                assert said == "changed $count x, n | $wanted"
+                let store = store_with(setup)?
+                defer MemoryStore.release(move store)
+                let _ = say(store, request, Params.new(), anything)
+                assert both_say(store, see, Params.new()) == "changed 0 x, n | $wanted"
+            }
+        }
+    }
+}
+
 test "a route never goes through a row that has gone" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // Three rows in a line, A to B to C, then forty links from A to rows that go, and one more to C.
