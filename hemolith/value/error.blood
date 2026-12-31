@@ -78,7 +78,7 @@ pub fn Error.message(e: Error) -> str {
         .Overflow => "The number is too big.",
         .Underflow => "The result is too small for a float to hold, and would have become 0.",
         .DivideByZero => "Can't divide by zero.",
-        .Inexact => "The exact result needs more digits than there's room for. Ask for a number of places to round it.",
+        .Inexact => "The exact result needs more digits than there's room for, and Hemolith doesn't round.",
         .WrongType => "That type of value doesn't work here.",
         .WrongTable => "That row is in a table this reference can't point to.",
         .NotComparable => "These two types can't be compared.",
