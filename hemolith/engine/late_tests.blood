@@ -25,10 +25,9 @@ priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allow
     let request = hemolith.wire.Request { database: "shop", query: query.clone() }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = try e.run(hemolith.server.Work { by, allowed: allowed.clone(), kind, request, once, until: std.u64.MAX, place: 0 }, mut answer) { mut _ => .None }
-    match ran {
-        .Ok(_) => .None,
-        .Err(why) => .Some(why.code.clone()),
-    }
+    if ran is .Err(why) { return .Some(why.code.clone()) }
+    // A reply that was kept from an earlier time is written like any other, so `run` doesn't fail.
+    match answer.refusal() { .Some(why) => .Some(why.code.clone()), .None => .None }
 }
 
 test "a write for a database that's gone leaves nothing behind in a new one with the same name" {
@@ -59,14 +58,12 @@ test "the files of a database that couldn't be made are left to one keeper" {
         defer e.close()
         let (number, _) = e.take_number()?
         e.is_made(number)
-        // Upkeep reads the list again just then, and finds a database that nobody is making.
+        // Upkeep can read the list again just then, and find a database that nobody is making. If not, nobody knows of it yet.
         e.fit_places()
-        e.add_removed(number)
-        let places: u64 = e.places.all.with { mut all =>
-            let n: u64 = 0
-            for i in 0..all.len_linear() { if all[i].number == number { n += 1 } }
-            n
+        for n in [number, number + 1] {
+            e.add_removed(n)
+            let places: Vec<bool> = e.places.all.with { mut all => [all[i].is_removed for i in 0..all.len_linear() if all[i].number == n] }
+            assert places == [true]
         }
-        assert places == 1
     }
 }

@@ -378,6 +378,49 @@ def removed_while_used(program):
         check(not list((server.data / "databases").iterdir()), "its files are still there")
 
 
+def removed_while_waiting(program):
+    """Somebody removes a database and makes another one with the same name, while a write to the old one waits for its turn. That write is
+    refused, and the new database mustn't remember it. Otherwise it would refuse the same write each time it's sent again."""
+    # One database can have three of the four turns, and the last one does the removing and making.
+    with Real(program, ("shop",), running=4, turn_wait_ms=60_000, work=10 ** 15) as server:
+        server.start()
+        admin = server.client()
+        tables = "create table T (n int unique); create table Stop (number int unique); create table Road (a references Stop inverse out, b references Stop inverse back, from a to b)"
+        for seconds in (4, 8, 16, 32):
+            admin.ask(tables if seconds == 4 else tables.partition("; ")[2], database="shop")
+            admin.ask("; ".join(f"insert into Stop set number = {n}" for n in range(10)), database="shop")
+            admin.ask("; ".join(f"insert into Road set a = one(Stop where number = {a}), b = one(Stop where number = {b})" for a in range(10) for b in range(10)), database="shop")
+            got, write = [], {"write_id": uuid7(), "time_limit_ms": 60_000, "database": "shop"}
+
+            def endless():
+                refusal(server.client(timeout=90).ask, "select count(*) as n from paths(Road, 12)", database="shop", time_limit_ms=seconds * 1000)
+
+            def late():
+                got.append(refusal(server.client(timeout=90).ask, "insert into T set n = 1", **write))
+
+            threads = [threading.Thread(target=endless) for _ in range(3)]
+            for t in threads:
+                t.start()
+            time.sleep(0.5)
+            threads.append(threading.Thread(target=late))
+            threads[-1].start()
+            time.sleep(0.5)
+            admin.manage("remove_database", database="shop")
+            admin.manage("create_database", database="shop")
+            admin.ask("create table T (n int unique)", database="shop")
+            has_waited = not got
+            for t in threads:
+                t.join()
+            if has_waited and got != [None]:
+                break
+        else:
+            return check(False, f"the write never waited until the new database was there, so this shows nothing. It got {got}")
+        check(got == ["unknown_database"], f"a write to a database that's gone got {got}")
+        again = refusal(admin.ask, "insert into T set n = 1", **write)
+        check(again is None and admin.value("select count(*) as n from T", database="shop") == 1, f"the same write sent again to the new database got {again}")
+        print(f"  the write waited while three requests of {seconds} s had the turns. It got {got[0]}, and it worked when it was sent again")
+
+
 def stuck_log(program):
     """Whatever reads the log has stopped reading, and disks fail. Nothing may wait for the log, not even stopping."""
     with Real(program, ("shop",), plug=True) as server:
@@ -653,6 +696,12 @@ def little_memory(program):
         server.start()
         check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
         print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+    # Each request that can run at once needs a bit of the cache, so the usual number of them has to leave this room.
+    with Real(program, ("a",), cache_mb=6) as server:
+        server.start()
+        c = server.client()
+        c.ask("create table T (n int); insert into T set n = 1", database="a")
+        check(c.value("select count(*) as n from T", database="a") == 1, "a database can't be used with cache_mb=6")
 
 
 def left_alone(program):
@@ -867,7 +916,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
 
 
 def main():

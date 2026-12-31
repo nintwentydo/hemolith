@@ -35,7 +35,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `time_limit_ms` | `30 seconds` | How long a request gets if it doesn't say |
 | `max_time_limit_ms` | `10 minutes` | The longest a request can ask for |
 | `connections` | `200` | Connections at once |
-| `running` | `86` | Requests running at once. One database can have three quarters of them, so one bad disk can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
+| `running` | `86` | Requests running at once. One database can have three quarters of them, so one whose disk hangs can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
@@ -50,7 +50,7 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 A cache usually takes its memory as it fills, but plan for all of them to be full.
 
-To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
+To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and nothing counts them together. With 86 at once, that could be 11 GB if they all took the most they can. With `running=64` it would be 8 GB. Each can take more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
 If all the caches together could take more than there is, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. A limit counts too, such as a container's, or `MemoryMax` on a systemd service or on a group around it. When the server reaches it, Linux ends the server on the spot. That's like any other [crash](#after-a-crash).
 

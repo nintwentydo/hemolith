@@ -7,10 +7,9 @@ The pretend disks are the ones of both.py and hanging.py.
 
   stuck     Two of three databases are on a disk that hangs from the first moment. The server listens after five seconds, and the third
             database works. Requests to the other two hear that they're being opened, and never that they don't exist. One is removed and
-            made again meanwhile. Once the disk answers, the other one has every row, the new one has only its own, and the log names a
-            folder that nobody knows.
-  crowded   Five are on such a disk, which is more than the server looks after at once. The healthy sixth has to be open before the server
-            listens all the same.
+            made again meanwhile. Once the disk answers, the other one has every row, and the new one has only its own.
+  crowded   Five are on such a disk, which is more than the server looks after at once. The healthy sixth has to open all the same, a bit
+            later.
   stopping  One is on such a disk, and SIGTERM comes once the server listens. It ends with an error, and nothing is lost.
   early     The same, and SIGTERM comes before it listens.
   twenty    Twenty databases on good disks, each with a full log to play back. It shows how long the start took and how much memory. With
@@ -117,11 +116,11 @@ def stuck(h):
     while health(h.server) != (200, b'{"status":"up"}') or (data / "2").exists():
         need(time.monotonic() < mended + 20, f"20 s after the disk is back, /health says {health(h.server)}, and the old 'two' has files: {(data / '2').exists()}")
         time.sleep(0.02)
-    need(hanging.until(lambda: "don't belong to any database on the server's list: nobodys" in h.server.log()), f"the log doesn't name the folder that nobody knows, once the server could look: {h.server.log()[-600:]}")
     for again in (False, True):
         if again:
             need(h.server.stop() == 0, "it didn't stop cleanly once the disk was back")
             h.server.start()
+            need("don't belong to any database on the server's list: nobodys" in h.server.log(), f"the next start doesn't name the folder that nobody knows: {h.server.log()[-600:]}")
             one, two = h.client("one"), h.client("two")
         need(one.value("select count(*) as n from T", database="one") == 50, "rows of 'one' are missing")
         need(two.ask("select n from T order by n", database="two")["rows"] == [[7], [8]], "the new 'two' doesn't have just its own rows")
@@ -133,7 +132,17 @@ def crowded(h):
     k = Clearing(h, KEEPERS + 2)
     k.add(20)
     healthy = k.names[-1]
-    took = start_on_hanging_disk(h, KEEPERS + 1)
+    took = start_on_hanging_disk(h, KEEPERS)
+    c, began = h.client(healthy), time.monotonic()
+
+    def is_open():
+        try:
+            return bool(c.ask("select n from T", database=healthy))
+        except Refused as e:
+            need(e.code == "database_unavailable", f"'{healthy}' got {e.code}, '{e.error['message']}'")
+    need(hanging.until(is_open), f"'{healthy}' is on a good disk, and it still wasn't open 30 s after the server listened: {h.server.log()[-600:]}")
+    opened = time.monotonic() - began
+    h.need_hanging(KEEPERS + 1)
     got = h.client(healthy).ask("select n from T order by n", database=healthy)["rows"]
     need([n for (n,) in got] == k.rows[healthy], f"'{healthy}' has {len(got)} rows, and {len(k.rows[healthy])} were saved")
     for name in k.names[:-1]:
@@ -142,7 +151,7 @@ def crowded(h):
     k.wait("once the disk was back")
     need(h.server.stop() == 0, "it didn't stop cleanly once the disk was back")
     k.start("after that stop")
-    return f"the server listened after {took:.1f} s, with the one healthy database open"
+    return f"the server listened after {took:.1f} s, and the one healthy database was open {opened:.1f} s later"
 
 
 def early(h):

@@ -20,6 +20,9 @@ priv const NO_DATABASE: u32 = 0
 /// After this long in line, nobody else can take the turn first.
 priv const PATIENT_NS: u64 = 50_000_000
 
+/// The most requests that can run at once for one database, if this many can run in all. So it's also the most sessions they need.
+pub fn most_for_one(running: u64) -> u64 { running - running / 4 }
+
 struct Turns {
     priv all: u64,
     priv line: std.sync.Mutex<Line>,
