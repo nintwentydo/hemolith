@@ -13,16 +13,27 @@ pub fn full_check(folder: str, work: str, options: hemolith.tables.Options, memo
     must_be_free(work)?
     let made: Vec<Made> = []
     made.push(make_folder(work)?)
-    let done = try load_and_compare(folder, work, options, memory, mut made)
+    let done = try load_inside(folder, work, options, memory, mut made)
     let left = take_back(made)
     if done is .Err(why) { fail with_leftovers(why, left) }
-    if left is .Some(what) { fail trouble(.Disk, "", 0, "There's nothing wrong with the export. But the throwaway database is in the way. $what") }
+    if left is .Some(what) { fail trouble(.Disk, "", 0, "There's nothing wrong with the export, but this couldn't tidy up after itself. $what") }
     done?
 }
 
-priv fn load_and_compare(folder: str, work: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = load_into(folder, work, options, memory, mut made)?
-    let db = hemolith.tables.open(work, options) catch { e => fail database_trouble(e) }
+/// Making a database can write over a file that turns up at that moment with one of its names. So it's made in a folder that only this
+/// run knows the name of, and nobody has a file there.
+priv fn load_inside(folder: str, work: str, options: hemolith.tables.Options, memory: u64, mut made: Vec<Made>) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let name = std.Uuid.v4() catch { _ => fail database_trouble(hemolith.tables.Error.NoRandomness) }
+    let inside = "$work/${name.text()}"
+    made.push(make_folder(inside)?)
+    let done = try load_and_compare(folder, inside, options, memory)
+    for file in database_files(inside) { made.push(file.clone()) }
+    done?
+}
+
+priv fn load_and_compare(folder: str, inside: str, options: hemolith.tables.Options, memory: u64) -> Summary needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = load(folder, inside, options, memory)?
+    let db = hemolith.tables.open(inside, options) catch { e => fail database_trouble(e) }
     let done = try check_loaded(db, folder)
     db.close()
     done?

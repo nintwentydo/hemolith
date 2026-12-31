@@ -4,7 +4,7 @@ namespace hemolith.export
 
 /// Something that happens once, just before one step on the disk.
 priv struct Moment {
-    /// The step, such as `flush /out`, `link /users.json` or `remove`.
+    /// The step, such as `flush /out` or `link /users.json`. `flush /out/*` is one inside that folder.
     step: str,
     act: Act,
     /// How that step fails, if it does.
@@ -29,7 +29,8 @@ priv enum Act {
 }
 
 priv fn Moment.happen(m: Moment, step: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if step != m.step || std.sys.Fs.exists(m.done)? { return }
+    let is_it = if m.step.ends_with("*") { step.starts_with(m.step[..m.step.len() - 1]) } else { step == m.step }
+    if !is_it || std.sys.Fs.exists(m.done)? { return }
     if m.nth > 1 {
         // One byte for each time so far.
         let seen = "${m.done}.seen"
@@ -191,7 +192,7 @@ test "clean-up: a full check only removes the database that it made" {
         assert export_said("$folder/db", out)? == "ok"
 
         let work = "$folder/one"
-        let said = provide { Interrupted(Moment { step: "flush $work", act: .Swap(work.clone()), fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
+        let said = provide { Interrupted(Moment { step: "flush $work/*", act: .Swap(work.clone()), fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
         must_say(said, ["disk", "What's at $work now is something else"])
         assert has_theirs("$work/theirs")
 
@@ -205,17 +206,25 @@ test "clean-up: a full check only removes the database that it made" {
         assert has_theirs("$folder/there/work/theirs")
 
         work = "$folder/two"
-        said = provide { Interrupted(Moment { step: "flush $work", act: .MakeFile("$work/theirs"), fails: .None, done: "$work.done" }) } { full_check_said(out, work) }
+        said = provide { Interrupted(Moment { step: "flush $work/*", act: .MakeFile("$work/theirs"), fails: .None, done: "$work.done" }) } { full_check_said(out, work) }
         must_say(said, ["There's nothing wrong with the export", "There's something else in $work, so"])
         assert has_theirs("$work/theirs") && std.sys.Fs.list(work)?.len() == 1
 
-        // Someone's file has the name of one of the database's, from before that was made.
+        // Someone's file has the name of one of the database's. It's there from the start, or turns up while the database is being made.
         for name in ["data", "log1", "data.new", "lock"] {
-            work = "$folder/$name"
-            said = provide { Interrupted(Moment { step: "look at $work", act: .MakeFile("$work/$name"), fails: .None, done: "$work.done" }) } { full_check_said(out, work) }
-            must_say(said, ["There's something else in $work"])
-            if !has_theirs("$work/$name") || std.sys.Fs.list(work)?.len() != 1 { let _ = dbg((name.clone(), said.clone())); assert false }
+            for step in ["look at", "flush"] {
+                work = "$folder/$step $name"
+                let step = if step == "flush" { "flush $work/*" } else { "look at $work" }
+                said = provide { Interrupted(Moment { step, act: .MakeFile("$work/$name"), fails: .None, done: "$work.done" }) } { full_check_said(out, work) }
+                must_say(said, ["There's nothing wrong with the export", "There's something else in $work, so"])
+                if !has_theirs("$work/$name") || std.sys.Fs.list(work)?.len() != 1 { let _ = dbg((name.clone(), said.clone())); assert false }
+            }
         }
+
+        // `load` by itself is for a folder that has none of those files.
+        std.sys.Fs.create_dir_mode("$folder/used", 0o755)?
+        std.sys.Fs.write("$folder/used/data.new", std.bytes.of_str("keep"))?
+        assert code_of(try load(out, "$folder/used", small(), MEMORY)) == "export_exists" && has_theirs("$folder/used/data.new")
 
         // The export turns out to be damaged before there's a database.
         std.sys.Fs.create_dir_mode("$folder/bad", 0o755)?
@@ -225,7 +234,7 @@ test "clean-up: a full check only removes the database that it made" {
         assert has_theirs("$work/data")
 
         work = "$folder/three"
-        said = provide { Interrupted(Moment { step: "flush $work", act: .Nothing, fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
+        said = provide { Interrupted(Moment { step: "flush $work/*", act: .Nothing, fails: .Some(FAILED), done: "$work.done" }) } { full_check_said(out, work) }
         assert said != "ok" && !std.sys.Fs.exists(work)?
     }
 }

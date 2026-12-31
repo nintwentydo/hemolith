@@ -605,7 +605,9 @@ def check_older(program, old, vault):
         for name in ("before", "during"):
             put_back(name)
             said = works(new, "load", new.data, "three", vault)
-            check("don't belong to any database" in said and "databases/2" not in said and ": 2." in said, f"{name}: nothing was said about folder 2: {said}")
+            check("don't belong to any database" in said and ": 2." in said, f"{name}: nothing was said about folder 2: {said}")
+            # Only the second list has it as something to delete, and it isn't the folder that the list means.
+            check(("The folder databases/2 stays" in said) == (name == "during"), f"{name}: wrong about whether folder 2 stays: {said}")
             made = sorted(p.name for p in databases.iterdir())
             refused(new, "same ID", "load", new.data, "four", broken)
             refused(new, "same ID", "full-check", broken)
