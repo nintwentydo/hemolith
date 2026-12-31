@@ -304,6 +304,90 @@ delete one from Shipment where number = 1
 ~ i10 {"shipment": "@s2"}
 ~ i11 {"shipment": "@s2"}
 
+=== An update finds rows by a row that was just deleted by its ID
+why: Note 1 points at post 1, which the first statement deletes. Until the request ends the reference is still there and can still be compared, so the update finds note 1 and moves it to post 2. Then nothing blocks the delete.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [0, "@p1"]
+--- ask
+delete from Post where id = $p1; update Note set about = $p2 where about = $p1
+--- params
+{"p1": "@p1", "p2": "@p2"}
+--- changed 2
+--- after
+- p1
+~ n1 {"about": "@p2"}
+
+=== An update finds rows by a row that was just deleted by what points at it
+why: The same, but the delete finds post 1 through note 1. The first update has to find note 1 by the post that's gone. If it finds nothing, the request still succeeds, and x stays 0.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [0, "@p1"]
+--- ask
+delete from Post where exists(notes where id = $n1); update Note set x = 1 where about = $p1; update Note set about = $p2 where true
+--- params
+{"p1": "@p1", "p2": "@p2", "n1": "@n1"}
+--- changed 3
+--- after
+- p1
+~ n1 {"x": 1, "about": "@p2"}
+
+=== A delete finds rows by a row that was just deleted
+why: Both notes about post 1 go after it does, so nothing is left to block it. Note 3 is about post 2, so it stays.
+reading: row-gone, blocked-at-end, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+p1 [1]
+p2 [2]
+table Note x about
+n1 [1, "@p1"]
+n2 [2, "@p1"]
+n3 [3, "@p2"]
+--- ask
+delete from Post where id = $p1; delete from Note where about = $p1
+--- params
+{"p1": "@p1"}
+--- changed 3
+--- after
+- p1
+- n1
+- n2
+
+=== An update finds rows by a row that isn't there yet
+why: The note is about a post that the last statement adds. Until then the reference can still be compared, so the update finds the note. If it finds nothing, the request still succeeds, and x stays 0.
+reading: row-gone, set-by-id
+--- schema
+create table Post (n int);
+create table Note (x int, about references Post inverse notes)
+--- rows
+table Post n
+table Note x about
+--- ask
+insert into Note set x = 0, about = $new; update Note set x = 1 where about = $new; insert into Post set id = $new, n = 1
+--- params
+{"new": "019b0000-0000-7000-8000-00000000000a"}
+--- changed 3
+--- after
++ Post {"id": "019b0000-0000-7000-8000-00000000000a", "n": 1}
++ Note {"x": 1, "about": "019b0000-0000-7000-8000-00000000000a"}
+
 === Reading through a reference to a row that's gone
 why: Comment 1 is on post p1, by both of its references. Once p1 is deleted there's no row left to read, for its ID or anything else. The references are still there, so the last request can find them and clear them, and then nothing blocks the delete.
 reading: row-gone, blocked-at-end, several-tables

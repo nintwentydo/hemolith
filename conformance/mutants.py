@@ -278,6 +278,8 @@ MISTAKES = [
     ("a list ignores its limit", "evaluate.py", "return cut(groups, node.limit, node.offset)", "return cut(groups, None, node.offset)"),
     ("a list of one value isn't a list", "evaluate.py", "return [show(v, type.items[0]) for v in value.first()]",
      "return [show(v, type.items[0]) for v in value.first()] if len(value.first()) != 1 else show(value.first()[0], type.items[0])"),
+    ("a change looks for rows through the row they point at", "database.py", "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n",
+     "        rows = [r for r in self.evaluator.table(plan.table)\n                if self.evaluator.value(plan.where, Frame({0: r})) is True]\n        ref = getattr(getattr(plan.where, \"right\", None), \"value\", None)\n        if isinstance(ref, Ref) and plan.where.sign == \"=\" and ref.id not in self.state.rows.get(ref.table, ()):\n            rows = []\n"),
     # Graph sources
     ("a link can be used again", "evaluate.py", "if link in edges:", "if link in edges[-1:]:"),
     ("a route can't come back to a place", "evaluate.py", "if link in edges:", "if link in edges or end in nodes:"),
