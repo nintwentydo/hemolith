@@ -7,7 +7,10 @@ The pretend disks are the ones of both.py and hanging.py.
 
   stuck     Two of three databases are on a disk that hangs from the first moment. The server listens after five seconds, and the third
             database works. Requests to the other two hear that they're being opened, and never that they don't exist. One is removed and
-            made again meanwhile. Once the disk answers, the other one has every row, and the new one has only its own.
+            made again meanwhile. Once the disk answers, the other one has every row, the new one has only its own, and the log names a
+            folder that nobody knows.
+  crowded   Five are on such a disk, which is more than the server looks after at once. The healthy sixth has to be open before the server
+            listens all the same.
   stopping  One is on such a disk, and SIGTERM comes once the server listens. It ends with an error, and nothing is lost.
   early     The same, and SIGTERM comes before it listens.
   twenty    Twenty databases on good disks, each with a full log to play back. It shows how long the start took and how much memory. With
@@ -46,9 +49,10 @@ from real import Real, Refused, build
 
 OPEN = 5.0            # How long the server waits for its databases. See program.blood.
 ALL = HANG_FLUSH | HANG_WRITE | HANG_OPEN
-KEEPERS, CLEAR = 4, 10.0  # How many databases are looked after at once, and how long they have to begin clearing their logs. Both are in program.blood.
+KEEPERS = 4           # How many databases are looked after at once. See keep.blood.
+CLEAR = 10.0          # How long they have to begin clearing their logs. See program.blood.
 MANY, ROWS, TIMES, CUTS = 20, 400, 7, 16
-hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), stopping=("data/databases/1",), early=("data/databases/1",), cleared=("data/databases",), hurry=("data/databases",))
+hanging.ON_IT.update(stuck=("data/databases/1", "data/databases/2"), crowded=tuple(f"data/databases/{n}" for n in range(1, KEEPERS + 2)), stopping=("data/databases/1",), early=("data/databases/1",), cleared=("data/databases",), hurry=("data/databases",))
 
 
 def health(server):
@@ -83,7 +87,9 @@ def start_on_hanging_disk(h, databases):
 
 
 def stuck(h):
+    (h.folder / "disks/data/databases/nobodys").mkdir()
     took = start_on_hanging_disk(h, 2)
+    need("Can't tell yet whether everything in" in h.server.log(), f"the log doesn't say that it couldn't look at every folder: {h.server.log()[-600:]}")
     touched = h.disks[1].hits
     need(health(h.server) == (200, b'{"status":"partly_up"}'), f"/health said {health(h.server)} while two databases can't be used")
     one, two = h.client("one"), h.client("two")
@@ -111,6 +117,7 @@ def stuck(h):
     while health(h.server) != (200, b'{"status":"up"}') or (data / "2").exists():
         need(time.monotonic() < mended + 20, f"20 s after the disk is back, /health says {health(h.server)}, and the old 'two' has files: {(data / '2').exists()}")
         time.sleep(0.02)
+    need(hanging.until(lambda: "don't belong to any database on the server's list: nobodys" in h.server.log()), f"the log doesn't name the folder that nobody knows, once the server could look: {h.server.log()[-600:]}")
     for again in (False, True):
         if again:
             need(h.server.stop() == 0, "it didn't stop cleanly once the disk was back")
@@ -119,6 +126,23 @@ def stuck(h):
         need(one.value("select count(*) as n from T", database="one") == 50, "rows of 'one' are missing")
         need(two.ask("select n from T order by n", database="two")["rows"] == [[7], [8]], "the new 'two' doesn't have just its own rows")
     return f"the server listened after {took:.1f} s, and the third database had {went}"
+
+
+def crowded(h):
+    """The healthy database has the highest number, so every keeper goes to the bad disk first."""
+    k = Clearing(h, KEEPERS + 2)
+    k.add(20)
+    healthy = k.names[-1]
+    took = start_on_hanging_disk(h, KEEPERS + 1)
+    got = h.client(healthy).ask("select n from T order by n", database=healthy)["rows"]
+    need([n for (n,) in got] == k.rows[healthy], f"'{healthy}' has {len(got)} rows, and {len(k.rows[healthy])} were saved")
+    for name in k.names[:-1]:
+        refused(f"a read of '{name}'", "database_unavailable", "is being opened", lambda: h.client(name).ask("select n from T", database=name))
+    h.disks.mend()
+    k.wait("once the disk was back")
+    need(h.server.stop() == 0, "it didn't stop cleanly once the disk was back")
+    k.start("after that stop")
+    return f"the server listened after {took:.1f} s, with the one healthy database open"
 
 
 def early(h):
@@ -450,7 +474,7 @@ def main():
                 return what(program, random.Random(given.seed))
             except (*both.GONE, Refused, SystemExit) as e:
                 raise Bad(f"{type(e).__name__} {e}") from None
-        jobs = [("stuck", lambda: on_disks(stuck)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early)),
+        jobs = [("stuck", lambda: on_disks(stuck)), ("crowded", lambda: on_disks(crowded)), ("stopping", lambda: on_disks(stopping)), ("early", lambda: on_disks(early)),
                 ("faster", lambda: on_good_disks(faster)),
                 ("cleared", lambda: on_disks(cleared, random.Random(given.seed))), ("hurry", lambda: on_disks(hurry, None))]
         with ThreadPoolExecutor(3) as pool:

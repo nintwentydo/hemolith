@@ -2,8 +2,8 @@
 //
 // Only so many requests run at once. One whose disk hangs keeps its turn until the disk is back, and nothing can take it away. So no
 // database may have all of them. **The last quarter of the turns is only for a database that holds less than half of what's still
-// free, rounded down.** The very last one is for a database that has none. With 64 turns, one database can have 48. If every one of
-// those hangs, the next can have 5, and the one after it 4. It takes eight databases that hang before another can't run anything.
+// free, rounded down.** The very last one is for a database that has none. With 86 turns, one database can have 65. If every one of
+// those hangs, the next can have 7, and the one after it 5. It takes nine databases that hang before another can't run anything.
 //
 // **A turn that's given back wakes the first in line that may have one.** Until that one is awake, any request that's already running can
 // take the turn first. That's quicker, because waking someone takes longer than many a request does. With 200 clients that each read one

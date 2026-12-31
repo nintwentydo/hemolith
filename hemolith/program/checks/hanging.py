@@ -42,7 +42,7 @@ from real import Incomplete, Real, Refused, build, uuid7
 # What's on the disk that hangs.
 ON_IT = {"crowds": ("data/databases/1", "data/databases/2"), "reads": ("data/databases/1",), "users": ("data/users",), "closing": ("data/databases/1",),
          "logs": ("logs",)}
-CROWD = 90      # Writes that wait at once. More than the 64 that can run.
+CROWD = 90      # Writes that wait at once. More than the 86 that can run.
 LIMIT = 1.0     # Their time limit, in seconds.
 SLACK = 2.0     # Seconds past a time limit that an answer may come, because a busy machine can stand still for a moment.
 STOP = 1.0      # `stop_time_ms`, in seconds.

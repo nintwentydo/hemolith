@@ -10,7 +10,7 @@ priv fn hog(t: Turns, database: u32) -> u64 needs { std.sys.Clock } {
 test "however many databases hang, the next one still gets a turn, until there are none left" {
     provide { std.sys.Clock.Live } {
         // How many turns there are, and how many each database gets when it takes all it can. Worked out with a few lines of Python.
-        let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (2, [2]), (4, [3, 1]), (8, [6, 1, 1]), (16, [12, 1, 1, 1, 1]), (64, [48, 5, 4, 2, 2, 1, 1, 1])]
+        let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (2, [2]), (4, [3, 1]), (8, [6, 1, 1]), (16, [12, 1, 1, 1, 1]), (64, [48, 5, 4, 2, 2, 1, 1, 1]), (86, [65, 7, 5, 3, 2, 1, 1, 1, 1])]
         for (all, want) in cases {
             let t = new_turns(all, 4)
             for i in 0..want.len() { std.test.assert_eq("$all turns, database $i", hog(t, i.to_u32()), want[i]) }

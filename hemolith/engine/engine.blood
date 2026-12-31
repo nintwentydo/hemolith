@@ -12,7 +12,7 @@
 /// let e = open_for_keepers("/srv/hemolith", Options {})?
 /// let shared = std.sync.Shared.new(move e)
 /// scope {
-///     let keeper = fork { shared.with { e => e.look_after() } }
+///     let keeper = fork { shared.with { e => e.look_after(0) } }
 ///     // It can wait here for a while, for as long as `e.is_opening()`.
 ///     provide { Databases(shared) } { hemolith.server.serve(settings) }
 ///     shared.with { e => e.stop(0) }
@@ -316,7 +316,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
         .Ok(opened) => Prepared { number, id, opened: move opened },
         .Err(why) => {
             e.is_made(number)
-            e.add_removed(number, "")
+            e.add_removed(number)
             fail why
         },
     }
@@ -324,7 +324,7 @@ priv fn Engine.make_one(e: Engine) -> Prepared needs { std.sys.Fs, std.sys.Rando
 
 /// Takes a number that no database had before, and a new ID. They're saved first, so after a power cut the server knows that it can
 /// delete the files.
-priv fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
+fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     e.turn.acquire(1)
     defer e.turn.release(1)
     e.be_sure()?
@@ -342,7 +342,7 @@ priv fn Engine.take_number(e: Engine) -> (u32, std.Uuid) needs { std.sys.Fs, std
 }
 
 /// From now on, a database that's still being made as far as the list knows is one that nobody is making.
-priv fn Engine.is_made(e: Engine, number: u32) { e.making.with { mut m => m.retain { n => n != number } } }
+fn Engine.is_made(e: Engine, number: u32) { e.making.with { mut m => m.retain { n => n != number } } }
 
 /// Makes an empty database. Once this returns it's there, even if the power goes, and requests can use it. If it fails, it was never
 /// there, unless the error is `MaybeSaved`. It's quick if [[Engine.prepare_database]] has just run.
@@ -419,15 +419,19 @@ priv fn Engine.keep_prepared(e: Engine, move p: Prepared) needs { std.sys.Fs } {
         let Prepared { number, opened, .. } = move x
         close_opened(move opened)
         e.is_made(number)
-        e.add_removed(number, "")
+        e.add_removed(number)
     }
 }
 
-/// Leaves the files of a database that never came to be for a keeper to delete.
-fn Engine.add_removed(e: Engine, number: u32, name: str) {
-    let p = Place.new(number, name)
-    p.is_removed = true
-    e.places.all.with { mut all => all.push_linear(move p) }
+/// Leaves the files of a database that never came to be for a keeper to delete. [[Engine.fit_places]] can have done that already. Two places
+/// with one number would let two keepers into the same folder.
+fn Engine.add_removed(e: Engine, number: u32) {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].number == number { gone(mut all[i]); return } }
+        let p = Place.new(number, "")
+        p.is_removed = true
+        all.push_linear(move p)
+    }
 }
 
 fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {

@@ -20,9 +20,9 @@ Stop the server before you run any of the others. While it's running, you can ma
 
 To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, and ends with 0.
 
-- **If you're in a hurry,** send `SIGTERM` a second time. Running requests end straight away, and the logs stay as they are. You lose nothing, and only the next start takes longer.
+- **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
 - **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. It's as safe as [a crash](#after-a-crash).
-- **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough.
+- **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If you've raised `stop_time_ms`, add as much to that.
 
 ## Settings
 
@@ -35,7 +35,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `time_limit_ms` | `30 seconds` | How long a request gets if it doesn't say |
 | `max_time_limit_ms` | `10 minutes` | The longest a request can ask for |
 | `connections` | `200` | Connections at once |
-| `running` | `64` | Requests running at once. Others wait a second for a turn, and then get `too_busy`. |
+| `running` | `86` | Requests running at once. One database can have three quarters of them, so one bad disk can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
@@ -86,7 +86,7 @@ There's a line for each request, with the time, the status, how long it took and
 
 It never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
-`GET /health` says `{"status":"up"}` if every database can be used, and `{"status":"partly_up"}` if one can't. Then the log says which one, and why. Both answers have the status 200, because starting the server again rarely helps. It needs no login.
+`GET /health` says `{"status":"up"}` if every database can be used, as far as the server knows, and `{"status":"partly_up"}` if one can't. Then the log usually says which one, and why. A disk that stops answering while a database is in use doesn't show here. Both answers have the status 200, because starting the server again rarely helps. It needs no login.
 
 ## After a crash
 
