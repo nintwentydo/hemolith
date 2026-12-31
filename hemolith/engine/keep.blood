@@ -242,11 +242,10 @@ struct CantOpen { why: str, can_pass: bool }
 
 priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, std.sys.Random } fails { CantOpen } {
     let folder = e.database_folder(number)
-    let is_right = match e.listed(number) { .Some(d) => is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why", can_pass: true } }, .None => false }
-    if !is_right {
-        fail CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
-    }
-    open_database(folder, number, e.options.database) catch { why => fail CantOpen { why: "$why", can_pass: can_pass(why) } }
+    let wrong = CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
+    let .Some(d) = e.listed(number) else { fail wrong }
+    if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why", can_pass: true } }) { fail wrong }
+    open_database(folder, number, e.options_for(d.id)) catch { why => fail CantOpen { why: "$why", can_pass: can_pass(why) } }
 }
 
 /// What the list says about a database.

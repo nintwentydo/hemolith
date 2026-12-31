@@ -29,6 +29,7 @@
 /// | `replies.blood` | the replies kept for writes that are sent again |
 /// | `record.blood` | what goes in the log, and doing it again |
 /// | `structure.blood` | moving to a new schema |
+/// | `rebuild.blood` | what a move does when it has to go through every row |
 /// | `check.blood` | the full check |
 /// | `past.blood` | what a database remembers about old IDs, for an export |
 /// | `load.blood` | filling a new database all at once, from an export |
@@ -38,6 +39,12 @@ pub struct Options {
     pub store: hemolith.store.Options = hemolith.store.Options {},
     /// How long the reply to a write is kept, so that the same write can be sent again. At least 1.
     pub keep_writes_hours: u64 = 24,
+    /// About how much memory to sort in when a change to the structure builds indexes. More than that goes through a file in the
+    /// database's folder.
+    pub sort_bytes: u64 = 67_108_864,
+    /// The name of that file. It only has it for a moment, but a crash can leave an empty file behind. Whoever clears up can only know
+    /// that it isn't somebody else's if nobody else could have thought of its name.
+    pub sort_name: str = "sort",
 }
 
 @derive(Eq)
@@ -81,10 +88,16 @@ pub struct Database {
     /// The first one is in use.
     priv keys: Vec<IdKey>,
     priv keep_ms: u64,
+    priv sorting: Sorting,
     /// For maps of things that people could choose.
     priv map_key: std.crypto.SipKey,
     /// Empty while a write has it. Whoever has the store's turn has this too.
     priv common: std.sync.Mutex<Vec<Common>>,
+    /// The newest structure that a session has read, or [[Plan.nothing]] before there is one. Working one out takes longer than most reads
+    /// do, so every session that needs it holds this same one. An older one goes when the last session that has it moves on or closes.
+    ///
+    /// It can be out of date, and that's fine: [[Session.start]] only uses one whose number is the moment's own.
+    priv newest: std.sync.Mutex<std.sync.Shared<Plan>>,
 }
 
 /// What writes remember between them, so that they don't have to look it up. Each write checks it against what it reads.
@@ -103,8 +116,9 @@ struct Common {
 pub linear struct Session {
     priv db: view Database,
     priv inner: hemolith.store.Session,
-    /// The structure of the last request. The next one nearly always has the same.
-    priv plan: Plan,
+    /// The structure of the last request here, or the newest one when this was opened. The next request nearly always has the same, and
+    /// [[Session.start]] makes sure. Nothing changes it, because other sessions have it too.
+    priv plan: std.sync.Shared<Plan>,
     priv desk: std.sync.Mutex<Vec<Desk>>,
 }
 
@@ -155,7 +169,7 @@ fn change_error(e: hemolith.run.ChangeError) -> Error {
 pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
     let made = try hemolith.store.create(folder, options.store)
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail store_error(e) } }
-    let store = open_store(folder, options.store)?
+    let store = open_store(folder, options)?
     defer store.close()
     let s = store.open_session() catch { e => fail store_error(e) }
     defer s.close()
@@ -164,9 +178,10 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, 
     set_up(s)?
 }
 
-priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
+priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
     let again = Replay.new()
-    let opened = try hemolith.store.open<hemolith.store.Error>(folder, options) { mut w, s, r => again.apply(mut w, s, r)? }
+    again.sorting = sorting_in(folder, options)
+    let opened = try hemolith.store.open<hemolith.store.Error>(folder, options.store) { mut w, s, r => again.apply(mut w, s, r)? }
     match move opened {
         .Ok(store) => store,
         .Err(e) => fail again.why ?? store_error(e),
@@ -177,14 +192,15 @@ priv fn open_store(folder: str, options: hemolith.store.Options) -> hemolith.sto
 pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
-    let store = open_store(folder, options.store)?
+    let store = open_store(folder, options)?
     errdefer store.close()
     let known = read_known(store)?
     let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }
     Database {
         store: move store, id: known.id, opened, keys: known.keys, map_key,
-        keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS,
+        keep_ms: std.num.clamp(options.keep_writes_hours, 1, MOST_HOURS) * HOUR_MS, sorting: sorting_in(folder, options),
         common: std.sync.Mutex.new([Common { maker, next: std.SecureMap.with_key(map_key), oldest: .None, structures: 0 }]),
+        newest: std.sync.Mutex.new(std.sync.Shared.new(Plan.nothing())),
     }
 }
 
@@ -194,8 +210,9 @@ priv const MOST_HOURS: u64 = 876_600
 
 /// Closes the files. Every session has to be closed first, which Blood checks.
 pub fn Database.close(move db: Database) needs { std.sys.Fs } {
-    let Database { store, common, .. } = move db
+    let Database { store, common, newest, .. } = move db
     let _ = std.sync.Mutex.into_inner(move common)
+    std.sync.Shared.release(std.sync.Mutex.into_inner(move newest))
     store.close()
 }
 
@@ -210,12 +227,14 @@ pub fn Database.page_looks(db: Database) -> (u64, u64) { db.store.page_looks() }
 
 pub fn Database.open_session(db: Database) -> Session from { db } fails { Error } {
     let inner = db.store.open_session() catch { e => fail store_error(e) }
-    Session { db, inner: move inner, plan: Plan.nothing(), desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }
+    let plan = db.newest.with { mut newest => newest.share() }
+    Session { db, inner: move inner, plan: move plan, desk: std.sync.Mutex.new(Vec.new_linear<Desk>()) }
 }
 
 pub fn Session.close(move s: Session) needs { std.sys.Fs } {
-    let Session { inner, desk, .. } = move s
+    let Session { inner, plan, desk, .. } = move s
     for d in move std.sync.Mutex.into_inner(move desk) { drop_desk(inner, move d) }
+    std.sync.Shared.release(move plan)
     inner.close()
 }
 
@@ -231,11 +250,14 @@ pub fn Session.tidy(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.t
 pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } { s.inner.upkeep() catch { e => fail store_error(e) } }
 
 /// The newest moment that's safe on the disk. This never waits for a write.
+///
+/// The structure's number is read out of the moment itself every time, so a structure that's been changed since is never used. No number
+/// is ever used twice while a database is open, even for a change that was undone.
 pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } fails { Error } {
     loop {
-        let known = s.plan.number
+        let known = s.plan.with { p => p.number }
         let snapshot = s.inner.read() catch { e => fail store_error(e) }
-        match move (try newer_plan(snapshot, known)) {
+        match move (try newer_plan(s.db, snapshot, known)) {
             .Ok(.None) => {
                 s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }
                 return Moment { s, snapshot: move snapshot }
@@ -243,7 +265,7 @@ pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } f
             .Ok(.Some(plan)) => {
                 // The next snapshot nearly always has the same structure. If not, this goes round again.
                 snapshot.close()
-                s.plan = plan
+                std.sync.Shared.release(std.mem.replace(mut s.plan, move plan))
             },
             .Err(e) => {
                 snapshot.close()
@@ -254,19 +276,40 @@ pub fn Session.start(mut s: Session) -> Moment from { s } needs { std.sys.Fs } f
 }
 
 /// The moment's plan, if its number isn't the one we know.
-priv fn newer_plan(n: hemolith.store.Snapshot, known: u64) -> Option<Plan> needs { std.sys.Fs } fails { Error } {
+priv fn newer_plan(db: Database, n: hemolith.store.Snapshot, known: u64) -> Option<std.sync.Shared<Plan>> needs { std.sys.Fs } fails { Error } {
     let meta = n.tree(META) catch { e => fail read_error(page_fault(e)) }
     let number = structure_number({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
     if number == known { return .None }
+    let newest = db.newest.with { mut newest => newest.share() }
+    if newest.with({ p => p.number }) == number { return .Some(move newest) }
+    std.sync.Shared.release(move newest)
     let newer = load_plan({ key, mut out => try meta.get(key, mut out) }) catch { e => fail read_error(e) }
-    .Some(newer)
+    .Some(share_plan(db, newer))
 }
 
-/// The structure that this moment's rows have.
-pub fn Moment.schema(m: Moment) -> view hemolith.schema.Schema from { m } { m.s.plan.schema }
+/// Shares a structure that was read from a moment, if it's newer than the one we have. It gives back the one to use, which is another
+/// session's if that one has worked out the same structure meanwhile.
+///
+/// **It has to come from a moment**, because then it was saved. What a request is changing the structure to never gets here.
+priv fn share_plan(db: Database, move plan: Plan) -> std.sync.Shared<Plan> {
+    let number = plan.number
+    let own = std.sync.Shared.new(plan)
+    let other = db.newest.with { mut newest =>
+        if newest.with({ p => p.number }) < number { std.mem.replace(mut newest, own.share()) } else { newest.share() }
+    }
+    if other.with({ p => p.number }) == number {
+        std.sync.Shared.release(move own)
+        return other
+    }
+    std.sync.Shared.release(move other)
+    own
+}
+
+/// A copy of the structure that this moment's rows have. Making one can take longer than a short request does.
+pub fn Moment.schema(m: Moment) -> hemolith.schema.Schema { m.s.plan.with { p => p.schema.clone() } }
 
 /// Which structure that is.
-pub fn Moment.structure(m: Moment) -> hemolith.run.StructureId { hemolith.run.StructureId { opened: m.s.db.opened, number: m.s.plan.number } }
+pub fn Moment.structure(m: Moment) -> hemolith.run.StructureId { hemolith.run.StructureId { opened: m.s.db.opened, number: m.s.plan.with { p => p.number } } }
 
 pub fn Moment.close(move m: Moment) {
     let Moment { snapshot, .. } = move m

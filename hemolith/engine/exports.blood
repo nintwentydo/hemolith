@@ -77,7 +77,7 @@ pub fn Engine.load_database(e: Engine, name: str, from: str) -> hemolith.export.
 fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolith.export.Summary needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let folder = e.database_folder(number)
     make_folder(folder, id)?
-    let all = hemolith.export.load_sorting_in(from, folder, e.options.database, SORT_BYTES, "$folder/${sort_name(id)}") catch { why => fail Error.Export { why } }
+    let all = hemolith.export.load(from, folder, e.options_for(id), SORT_BYTES) catch { why => fail Error.Export { why } }
     // `load` has flushed the files. This is for the names in the folder, because the file it sorted in has lost its own, and then for the
     // folder's name.
     flush_names(folder)?
@@ -86,7 +86,7 @@ fn Engine.load_files(e: Engine, number: u32, id: std.Uuid, from: str) -> hemolit
 }
 
 fn Engine.name_loaded(e: Engine, number: u32, id: std.Uuid, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
-    let opened = open_database(e.database_folder(number), number, e.options.database) catch { why => fail Error.NotMade { why } }
+    let opened = open_database(e.database_folder(number), number, e.options_for(id)) catch { why => fail Error.NotMade { why } }
     e.give_name(Prepared { number, id, opened: move opened, is_empty: false }, name)?
     // It's on the list now. If its folder couldn't be marked as well, an older list that's put back would have it deleted. The next start
     // sees to that, and until then this can't say that it's done.

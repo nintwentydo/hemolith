@@ -21,7 +21,7 @@ import random
 import uuid
 from collections import Counter
 
-from reshape import broken_rules, key_length, reshape, tables_to_read
+from reshape import broken_rules, key_length, reshape
 from shape import Shape
 from truth import LONGEST_KEY, Truth, to_sql
 
@@ -37,7 +37,7 @@ CUT = "cut short"
 # The clock can go back to more than a day before a write that was saved, and then that write comes again.
 WENT_BACK = ("a saved write came again on a clock that went back past it", "a write whose reply had gone came again on a clock that went back past it")
 BELOW = "a write that was never seen came from far ahead, with an ID below one whose reply had gone"
-GONE = "a write that heard its reply had gone came again on a clock that went back"
+GONE = "a write whose reply has certainly gone came again on a clock that went back"
 
 
 class Wrong(Exception):
@@ -64,9 +64,9 @@ class Runner:
         self.labels = {}            # the other way round
         self.ids = {}               # label: ID, from the first time anything mentions it
         self.keys = {}              # label: a write's ID
-        self.replies = {}           # a write's ID: its fingerprint and what it was told
-        self.floor = ""             # everything up to this write ID is known to be too old, apart from replies that are still there
-        self.gone = set()           # IDs of writes that were saved, and then heard that their reply has gone
+        self.replies = {}           # a write's ID: its fingerprint, what it was told, how often it had been opened, and when its day began
+        self.old = set()            # IDs from `replies` that were too old at a time when the layer could clear them away
+        self.floor = ""             # tables on the disk have certainly cleared every reply up to this ID
         self.made = {}              # table number: IDs that Hemolith made, undone ones too
         self.last_made = self.last_kept = ""
         self.clock = self.latest = START
@@ -96,18 +96,20 @@ class Runner:
         for want in right:
             if all(self.agrees(key, value, why) for key, value in want.items()):
                 self.counts["refused: " + why["code"]] += 1
+                self.counts["refused: one of several things that didn't fit"] += want.get("among", 1) > 1
                 return
         raise Wrong(f"{self.said[0]} was refused with {short(why)}, and it should have been {short(right) if right else 'fine'}")
 
     @staticmethod
     def agrees(key, value, why):
         match key:
-            case "can_wait":
+            case "can_wait" | "among":
                 return True
-            case "any_id":
-                return len(why["ids"]) == 1 and why["ids"][0] in value
-            case "any_ids":
-                return why["ids"] in value
+            case "moved_from":
+                # A field that changes type gets a new slot, which nobody knows yet after a refusal.
+                return why["slot"] is not None and why["slot"] not in value
+            case "new_index":
+                return why["index"] is not None and why["index"] not in value
             case "blockers":
                 return sorted(why["blockers"], key=lambda b: (b["table"], b["slot"])) == value
         return why[key] == value
@@ -176,7 +178,7 @@ class Runner:
         return CUT
 
     def on_begin(self, key=None, print=0, at=0, id=None, cut=None):
-        self.check_structure(self.tell("Start")["structure"])
+        self.start()
         kind, found, is_cut = self.ask_until(cut, "Begin", structure=None, opened=None)
         if is_cut:
             # It has no turn any more, so there's nothing to undo, and the next one doesn't have to wait.
@@ -184,7 +186,7 @@ class Runner:
             if cut[0] % 2 == 0:
                 self.tell("End")
                 self.look_around(False)
-                self.check_structure(self.tell("Start")["structure"])
+                self.start()
             self.tell("Begin", structure=None, opened=None)
         elif kind == "Refused":
             raise Wrong(f"Begin was refused with {found['why']}")
@@ -200,6 +202,22 @@ class Runner:
         if self.second:
             self.second.begin(self)
 
+    def start(self):
+        self.check_structure(self.tell("Start")["structure"])
+        if self.layer["expiry"] == "saved":
+            self.note_old()
+
+    def save_reply(self, key, reply):
+        if self.layer["expiry"] == "made":
+            self.note_old()
+        since = self.clock if self.layer["expiry"] == "saved" else id_ms(key["id"])
+        self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], since
+
+    def note_old(self):
+        """Tables in memory clear old replies when they read the clock, which is at each start. Those on the disk do it when they save
+        another. What the clock says at any other time doesn't matter, and neither does what it said before a reply was saved."""
+        self.old |= {id for id, (*_, since) in self.replies.items() if since < self.clock - DAY}
+
     def ask_earlier(self, id, print):
         kind, found = self.ask("Earlier", key={"id": id, "print": print})
         right = self.right_earlier(id, print)
@@ -211,45 +229,38 @@ class Runner:
         self.counts["write ID: " + got] += 1
         if id in self.replies and self.is_far_ahead(id):
             self.counts[WENT_BACK[got == "expired"]] += 1
-        self.counts[BELOW] += id not in self.replies and id <= self.floor and self.is_far_ahead(id)
-        self.counts[GONE] += id in self.gone and self.clock < self.latest
-        if got == "expired":
-            if id in self.replies:
-                self.gone.add(id)
-            if self.layer["expiry"] == "saved" or id in self.replies or id_ms(id) >= self.clock - DAY:
-                # The time in this ID is no reason to say so. So a reply has gone, either its own or one with a higher ID. A layer that goes
-                # by when it saved a reply never has another reason.
-                self.floor = max(self.floor, id)
+        if right == {"expired"}:
+            self.counts[BELOW] += id not in self.replies and self.is_far_ahead(id)
+            self.counts[GONE] += id in self.replies and self.clock < self.latest
+        if self.layer["expiry"] == "made" and got == "expired" and (id in self.replies or id_ms(id) >= self.clock - DAY):
+            # The time in this ID is no reason to say so. So a reply has gone, either its own or one with a higher ID. They go in order, so
+            # the lowest one that it could be has gone, whichever it was.
+            self.floor = max(self.floor, min(old for old in self.old if old >= id))
         self.counts["a write was told again after opening again"] += got == "same" and self.replies[id][2] < self.counts["opened again"]
         return got
 
     def right_earlier(self, id, print):
-        """What a layer can say about a write. A record that's more than a day old can have gone.
+        """What a layer can say about a write. Tables in memory clear every old reply at once, so there's only one right answer. Those on
+        the disk clear a few at a time, so an old one can still be there until a write hears that it isn't.
 
         Only a write that would be new can have an ID from too far ahead. The clock can have gone back since one was saved, and an app
         that hears that its ID is no good sends the write again with another. So one that has a reply, or could have had one that's
         gone, never hears that."""
         if uuid.UUID(id).version != 7:
             return {"bad_write_id"}
-        time, expiry, is_saved = id_ms(id), self.layer["expiry"], id in self.replies
-        if id in self.gone or id <= self.floor and (not is_saved or expiry == "made"):
-            # Nobody can tell whether that write ran, wherever the clock is. Layers clear a few replies at a time, so this only counts
-            # the ones that a write has heard about. A layer that goes by when it saved a reply can still have one below those, until a
-            # write hears that it has gone too.
+        expiry, is_saved = self.layer["expiry"], id in self.replies
+        # Without a reply, nobody can tell whether a write ran if one with a higher ID has gone.
+        is_old = id in self.old or not is_saved and any(id <= old for old in self.old)
+        # On the disk, replies go in order. So no write at or below the floor can still have its reply. That goes for one that isn't known to be
+        # old too: only a layer that lost its floor could have taken it as new, and it may have run before.
+        is_gone = is_old if expiry == "saved" else id <= self.floor
+        if is_gone or expiry == "made" and not is_saved and id_ms(id) < self.clock - DAY:
             return {"expired"}
         right = {"new"}
         if is_saved:
             right = {"same" if self.replies[id][0] == print else "different"}
-        if expiry == "saved":
-            # This layer goes by when it saved each record, and not by the time in the ID.
-            gone = {old for old, (_, _, _, kept) in self.replies.items() if kept < self.latest - DAY}
-            if id in gone or not is_saved and any(id <= old for old in gone):
-                right.add("expired")
-        elif expiry:
-            if not is_saved and time < self.clock - DAY:
-                return {"expired"}
-            if time < self.latest - DAY:
-                right.add("expired")
+        if is_old:
+            right.add("expired")
         if expiry and self.is_far_ahead(id) and "new" in right:
             right = right - {"new"} | {"bad_write_id"}
         return right
@@ -365,8 +376,7 @@ class Runner:
     def on_restructure(self, changes, cut=None):
         try:
             shape, rows, right = reshape(self.truth, changes)
-            right = right or [r for r in broken_rules(shape.changed([]).guess(), rows, self.truth.shape)
-                              if self.layer["key_limit"] or r["code"] != "key_too_long"]
+            right = right or broken_rules(shape.changed([]).guess(), rows, self.truth.shape, self.layer["key_limit"])
         except (AttributeError, KeyError, ValueError):
             return False            # it names something that isn't there
         was_there = sum(len(r) for r in rows.values())
@@ -379,11 +389,6 @@ class Runner:
                 self.end(undo=True, truth=True)
                 return
             raise Wrong(f"the driver made a change that can't work: {found['why']['detail']}")
-        if kind == "Refused" and found["why"]["code"] == "change_needs_every_row" and not self.layer["slow_changes"]:
-            name = next((t.name for t in self.truth.shape.tables if t.number in tables_to_read(self.truth, changes)), None)
-            if name is None:
-                raise Wrong(f"{short(changes)} was refused because it needs every row, and it doesn't")
-            right = [{"code": "change_needs_every_row"}]
         if self.step(kind, found, right, ("restructure", changes)):
             return
         wrong = shape.learn(found["structure"])
@@ -457,7 +462,7 @@ class Runner:
         self.note_finish()
         self.note_mix("everything saved")
         if key:
-            self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], self.clock
+            self.save_reply(key, reply)
         self.ask_second(None)
         restructured = self.request["restructured"]
         self.truth.commit()
@@ -525,7 +530,7 @@ class Runner:
             raise Wrong(f"keeping a refusal failed with {found['why']}")
         if found["word"] != "new":
             raise Wrong(f"keeping a refusal said {found['word']}, and nobody else had used the ID")
-        self.replies[key["id"]] = key["print"], reply, self.counts["opened again"], self.clock
+        self.save_reply(key, reply)
         self.last_kept = self.last_made     # A refusal can name any ID that was made so far.
         self.counts["refusals kept"] += 1
 
@@ -637,7 +642,7 @@ class Runner:
         self.changed = self.changed or restructured
         if self.layer.get("blind"):
             return
-        self.check_structure(self.tell("Start")["structure"])
+        self.start()
         self.look("afterwards")
         problems = self.tell("Check")["all"]
         if problems:

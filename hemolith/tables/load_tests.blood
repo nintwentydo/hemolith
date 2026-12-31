@@ -26,9 +26,9 @@ priv fn rows_to_copy(m: Moment) -> Vec<Copied> needs { std.sys.Fs } fails { hemo
 }
 
 /// What a test wants loaded.
-struct Source { schema: hemolith.schema.Schema, past: Past, rows: Vec<Copied>, used: Vec<(u32, std.Uuid)>, writes: Vec<std.Uuid> }
+struct Original { schema: hemolith.schema.Schema, past: Past, rows: Vec<Copied>, used: Vec<(u32, std.Uuid)>, writes: Vec<std.Uuid> }
 
-priv fn source_of(m: Moment) -> Source needs { std.sys.Fs } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
+priv fn source_of(m: Moment) -> Original needs { std.sys.Fs } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
     let used: Vec<(u32, std.Uuid)> = []
     for t in m.schema().tables() {
         // Two at a time, so that starting again partway is tried too.
@@ -42,11 +42,11 @@ priv fn source_of(m: Moment) -> Source needs { std.sys.Fs } fails { Error, hemol
     }
     let writes: Vec<std.Uuid> = []
     let _ = m.write_ids(.None, 1000, mut writes)?
-    Source { schema: m.schema().to_owned(), past: m.past()?, rows: rows_to_copy(m)?, used, writes }
+    Original { schema: m.schema(), past: m.past()?, rows: rows_to_copy(m)?, used, writes }
 }
 
 /// The IDs go in table by table from the back, because their order between tables doesn't matter.
-priv fn fill(mut l: Loading, from: Source) needs { std.sys.Fs } fails { LoadError } {
+priv fn fill(mut l: Loading, from: Original) needs { std.sys.Fs } fails { LoadError } {
     for (table, id) in from.used { l.add_used_id(table, id)? }
     let tables = from.schema.tables()
     for i in 0..tables.len() { for r in from.rows { if r.table == tables[tables.len() - 1 - i].number { l.add_id(r.table, r.id)? } } }
@@ -54,7 +54,7 @@ priv fn fill(mut l: Loading, from: Source) needs { std.sys.Fs } fails { LoadErro
     for id in from.writes { l.add_write_id(id)? }
 }
 
-priv fn load_it(folder: str, from: Source, memory: u64) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
+priv fn load_it(folder: str, from: Original, memory: u64) needs { std.sys.Fs, std.sys.Random } fails { LoadError } {
     let files = NewDatabase.create(folder, small()) catch { e => fail LoadError.Failed { error: e } }
     defer files.close()
     let l = files.start(from.schema.clone(), from.past, memory)?
@@ -70,7 +70,7 @@ priv fn is_same(a: [Copied], b: [Copied]) -> bool {
 }
 
 /// Fails unless the database in `folder` has just what was loaded, and all of it agrees.
-priv fn has_just(folder: str, from: Source) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
+priv fn has_just(folder: str, from: Original) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ReadError, hemolith.pages.Error, hemolith.value.Error } {
     let db = open(folder, small())?
     defer db.close()
     check_database(db)?
@@ -133,7 +133,7 @@ priv fn copied(schema: hemolith.schema.Schema, table: str, id: u64, given: [(str
 priv fn no_past() -> Past { Past { keys: [PastKey { key: [7u8; 16], stopped: 0 }], id_limit: 0, floor: .None } }
 
 /// Four rows that are fine.
-priv fn good_source() -> Source fails { hemolith.schema.Error, hemolith.value.Error } {
+priv fn good_source() -> Original fails { hemolith.schema.Error, hemolith.value.Error } {
     let schema = hemolith.schema.apply(hemolith.schema.Schema.new(), two_tables(), 0)?.schema
     let (one, two) = (number_of_table(schema, "One"), number_of_table(schema, "Two"))
     let rows: Vec<Copied> = [
@@ -143,11 +143,11 @@ priv fn good_source() -> Source fails { hemolith.schema.Error, hemolith.value.Er
         copied(schema, "Two", 4, [("one", ref_to(two, 4)), ("k", .Int(9))])?,
         copied(schema, "Knows", 5, [("a", ref_to(one, 2)), ("b", ref_to(one, 1))])?,
     ]
-    Source { schema, past: no_past(), rows, used: [(one, uid(77))], writes: [] }
+    Original { schema, past: no_past(), rows, used: [(one, uid(77))], writes: [] }
 }
 
 /// The same with one more row, after the others of its table.
-priv fn with_row(good: Source, extra: Copied) -> Source {
+priv fn with_row(good: Original, extra: Copied) -> Original {
     let next = good.clone()
     let at = next.rows.len()
     while at > 0 && next.rows[at - 1].table > extra.table { at -= 1 }
@@ -166,7 +166,7 @@ priv fn is_database(folder: str) -> bool needs { std.sys.Fs, std.sys.Random } fa
 }
 
 /// Loads something that's wrong, and gives what it was told. The folder can't be a database after that.
-priv fn refusal(from: Source) -> str needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
+priv fn refusal(from: Original) -> str needs { std.sys.Fs, std.sys.Random } fails { Error, std.sys.IoError } {
     let done = try load_it("/bad", from, 1000)
     if done is .Ok(_) { std.sys.Fs.remove_tree("/bad")?; return "loaded" }
     assert !is_database("/bad")?
@@ -206,16 +206,16 @@ test "load: rows that break any rule are refused, and leave no database" {
         let status = match s.table_named("One") { .Some(t) => match t.field_named("status") { .Some(f) => match f.kind { .Enum(n) => n, _ => 0 }, .None => 0 }, .None => 0 }
         assert refusal(with_row(good, copied(s, "One", 8, [("n", .Int(3)), ("status", .Enum(hemolith.value.EnumChoice { enum_type: status, choice: 1 }))])?))? == "loaded"
         assert refusal(with_row(good, copied(s, "One", 8, [("n", .Int(3)), ("status", .Enum(hemolith.value.EnumChoice { enum_type: status, choice: 5 }))])?))? == "unknown_choice $one 3 0"
-        assert refusal(Source { used: [(one, uid(77)), (one, uid(77))], ..good.clone() })? == "row_id_twice $one 0 0"
-        assert refusal(Source { used: [(one, uid(78)), (two, uid(78))], ..good.clone() })? == "loaded"
+        assert refusal(Original { used: [(one, uid(77)), (one, uid(77))], ..good.clone() })? == "row_id_twice $one 0 0"
+        assert refusal(Original { used: [(one, uid(78)), (two, uid(78))], ..good.clone() })? == "loaded"
     }
 }
 
 /// The same rows with one key that's in use, and others that stopped before it at these times.
-priv fn after(good: Source, limit: u64, stops: [u64]) -> Source {
+priv fn after(good: Original, limit: u64, stops: [u64]) -> Original {
     let keys: Vec<PastKey> = [PastKey { key: [7u8; 16], stopped: 0 }]
     for i in 0..stops.len { keys.push(PastKey { key: [(i & 255).to_u8(); 16], stopped: stops[i] }) }
-    Source { past: Past { keys, id_limit: limit, floor: .None }, ..good.clone() }
+    Original { past: Past { keys, id_limit: limit, floor: .None }, ..good.clone() }
 }
 
 /// The ID that the key made of this byte gives a row in that millisecond.
@@ -236,8 +236,8 @@ test "load: what's said about old IDs has to make sense" {
         assert refusal(after(good, limit, [3, 500]))? == "bad_past"
         assert refusal(after(good, limit, [500, 0]))? == "bad_past"
         assert refusal(after(good, 0, [1]))? == "bad_past"
-        assert refusal(Source { past: Past { keys: [], id_limit: 0, floor: .None }, ..good.clone() })? == "bad_past"
-        assert refusal(Source { past: Past { keys: [PastKey { key: [7u8; 16], stopped: 9 }], id_limit: limit, floor: .None }, ..good.clone() })? == "bad_past"
+        assert refusal(Original { past: Past { keys: [], id_limit: 0, floor: .None }, ..good.clone() })? == "bad_past"
+        assert refusal(Original { past: Past { keys: [PastKey { key: [7u8; 16], stopped: 9 }], id_limit: limit, floor: .None }, ..good.clone() })? == "bad_past"
         // As many as there can be, and one more. A database with that many still opens, and gives them back.
         let most = Vec.filled<u64>(MOST_PAST_KEYS - 1, 500)
         assert refusal(after(good, limit, most))? == "loaded"
@@ -249,10 +249,10 @@ test "load: what's said about old IDs has to make sense" {
         // An ID that Hemolith made leaves nothing behind when its row goes. So it can't be on the list of used ones.
         let past = after(good, limit, [500]).past
         let (early, late, unknown) = (made_by(0, one, 400), made_by(0, one, 600), made_by(9, one, 600))
-        assert refusal(Source { past: past.clone(), used: [(one, early)], ..good.clone() })? == "used_id_is_ours $one 0 0"
-        assert refusal(Source { past: past.clone(), used: [(one, made_by(7, one, 600))], ..good.clone() })? == "used_id_is_ours $one 0 0"
+        assert refusal(Original { past: past.clone(), used: [(one, early)], ..good.clone() })? == "used_id_is_ours $one 0 0"
+        assert refusal(Original { past: past.clone(), used: [(one, made_by(7, one, 600))], ..good.clone() })? == "used_id_is_ours $one 0 0"
         // The old key had stopped by then, and nobody had the last one.
-        assert refusal(Source { past: past.clone(), used: [(one, late), (one, unknown)], ..good.clone() })? == "loaded"
+        assert refusal(Original { past: past.clone(), used: [(one, late), (one, unknown)], ..good.clone() })? == "loaded"
     }
 }
 
@@ -261,7 +261,7 @@ test "load: a key that never made an ID isn't kept" {
         let good = good_source()?
         let first = Past { keys: [PastKey { key: [7u8; 16], stopped: 0 }], id_limit: 1000, floor: .None }
         // Loaded again and again, and nobody adds a row in between.
-        load_it("/db0", Source { past: first, ..good.clone() }, 1000)?
+        load_it("/db0", Original { past: first, ..good.clone() }, 1000)?
         for i in 0u64..3 {
             let db = open("/db$i", small())?
             defer db.close()
@@ -403,7 +403,7 @@ test "load: a write from before can't happen again, and one from after can" {
         let not_v7 = std.Uuid { hi: std.u64.MAX, lo: 1 }
         let lists: Vec<Vec<std.Uuid>> = [[write_key(1000, 5, 0).id], [write_key(999, 5, 0).id], [write_key(1002, 1, 0).id, write_key(1001, 1, 0).id], [write_key(1002, 1, 0).id, write_key(1002, 1, 0).id], [not_v7]]
         for bad in lists {
-            assert provide { std.sys.Clock.Fixed } { refusal(Source { writes: bad.clone(), ..from.clone() })? } == "bad_write_id 0 0 0"
+            assert provide { std.sys.Clock.Fixed } { refusal(Original { writes: bad.clone(), ..from.clone() })? } == "bad_write_id 0 0 0"
         }
     }
 }

@@ -15,10 +15,26 @@ pub struct Error {
     /// For `DeleteBlocked`: whether rows that this login can't read are in the way, too. There's nothing
     /// more to say about those.
     pub hidden_blockers: bool,
+    /// For a structure change that saved rows don't fit: which rows those are.
+    pub misfits: Option<Error.Misfits> = .None,
     /// Whether the changes may have been made all the same, because nobody can tell. When it's false,
     /// this request changed nothing. For a write with an ID, that covers every copy sent before it as
     /// well, so an app that hears false can forget about the write.
     pub maybe_done: bool,
+}
+
+/// Saved rows that a structure change can't keep, all for the reason that the error gives.
+@derive(Eq, Show)
+pub struct Error.Misfits {
+    pub table: str,
+    /// How many there are. For a clash, it's how many repeat what another row has.
+    pub count: u64,
+    /// The first few, up to [[MOST_MISFITS_SHOWN]], lowest ID first. It's empty for a clash, and for a login that
+    /// can't read the table.
+    pub first: Vec<std.Uuid> = [],
+    /// For a clash: the first few that repeat, each with the row it repeats. It's empty for a login that can't
+    /// read the table.
+    pub pairs: Vec<Clash> = [],
 }
 
 /// Rows that stop a delete, through one reference field.
@@ -139,7 +155,7 @@ priv fn nobody_knows(e: Error, has_id: bool) -> Error {
         .Stopped => "This request was stopped.",
         _ => "The storage refused this in a way that it never should: ${e.code()}.",
     }
-    let advice: str = if has_id { "Send it again with the same ID." } else { "Look for the changes before you try again." }
+    let advice: str = if has_id { "Send it again with the same ID." } else { "Look at the data before you try again. Not finding the change doesn't prove that it never happened." }
     Error { maybe_done: true, ..refusal(e.kind, .None, "$what Nobody knows whether this write was made. $advice") }
 }
 

@@ -78,7 +78,7 @@ priv struct NewRow { table: str, id: Option<std.Uuid>, values: Vec<hemolith.valu
 priv fn add(mut s: hemolith.tables.Session, rows: [NewRow]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error } {
     let m = s.start()?
     defer m.close()
-    let schema = m.schema().to_owned()
+    let schema = m.schema()
     provide { hemolith.tables.Tables.Stored(m) } {
         let known = hemolith.run.Structure.unknown()
         hemolith.run.Rows.structure(mut known) catch { e => fail hemolith.run.ChangeError.Failed(e) }
@@ -225,7 +225,7 @@ priv fn random_database(folder: str, seed: u64, count: u64) needs { std.sys.Fs, 
 priv fn schema_now(mut s: hemolith.tables.Session) -> hemolith.schema.Schema needs { std.sys.Fs } fails { hemolith.tables.Error } {
     let m = s.start()?
     defer m.close()
-    m.schema().to_owned()
+    m.schema()
 }
 
 /// Exports the database in a folder as it is now.

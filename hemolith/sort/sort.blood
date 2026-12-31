@@ -69,20 +69,31 @@ priv fn disk(e: std.sys.IoError) -> Error {
     if e.kind is .Other { code } && (code == std.os.ENOSPC || code == EDQUOT) { Error.DiskFull } else { Error.Disk { kind: e.kind } }
 }
 
-/// `path` is for the temporary file, and nothing else may use it. The file's name is removed as soon as it's open, so a crash leaves
-/// nothing behind. If a crash came before that, the next sorter with the same path clears it up.
+/// `path` is where to make the temporary file. If there's something there, it's somebody else's and stays the way it is, and the file gets
+/// a number after its name instead. Its name is removed as soon as it's open, so a crash leaves nothing behind. The only exception is a
+/// crash between those two, which leaves an empty file. Nothing removes that, because nobody can tell whose it is.
 ///
 /// `memory` is about how many bytes to keep in memory at once. It's a guide, because a big entry has to fit whatever it says.
 pub fn Sorter.open(path: str, memory: u64) -> Sorter needs { std.sys.Fs } fails { Error } {
-    let file = fresh(path)?
-    std.sys.Fs.remove(path) catch { e => { std.sys.Fs.close_quiet(move file); fail disk(e) } }
+    let name = path.clone()
+    let taken: u64 = 0
+    let file = loop {
+        // This only ever makes a new file, and never opens one that's there.
+        match move try std.sys.Fs.open(name, .ReadWriteCreateNew) {
+            .Ok(fd) => break fd,
+            .Err(e) => {
+                taken += 1
+                if !(e.kind is .Exists) || taken == MOST_NAMES { fail disk(e) }
+                name = "$path.$taken"
+            },
+        }
+    }
+    std.sys.Fs.remove(name) catch { e => { std.sys.Fs.close_quiet(move file); fail disk(e) } }
     Sorter { file, memory, bytes: [], marks: [], runs: [], end: 0, longest: 0, count: 0 }
 }
 
-priv fn fresh(path: str) -> std.os.Fd needs { std.sys.Fs } fails { Error } {
-    if (std.sys.Fs.exists(path) catch { e => fail disk(e) }) { std.sys.Fs.remove(path) catch { e => fail disk(e) } }
-    std.sys.Fs.open(path, .ReadWriteCreateNew) catch { e => fail disk(e) }
-}
+/// How many names to try for the temporary file. Only a crash at the wrong moment leaves one behind, so they can't run out by themselves.
+priv const MOST_NAMES: u64 = 100_000
 
 /// Adds an entry. After an error, all that's left is `give_up`.
 pub fn Sorter.add(mut s: Sorter, group: u64, key: [u8], value: [u8]) needs { std.sys.Fs } fails { Error } {

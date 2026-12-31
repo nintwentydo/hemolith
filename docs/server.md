@@ -72,7 +72,7 @@ A new database takes about 50 MB, even when it's empty. Most of that is two log 
 
 When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
-Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well, and so can dropping a table.
+Make room on the disk then. A little space is kept back for requests that only delete rows or drop things. So a small one may still work, but a big one can be refused as well.
 
 Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
 
@@ -92,7 +92,16 @@ There's a line for each request, with the time, the status, how long it took and
 2026-12-31T02:31:22.367Z request=2 status=200 code=ok ms=127.874 rows=0 bytes=29 user="ann"
 ```
 
-It never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
+**If a request hangs, it gets a line of its own** about 17 seconds after its time limit, and more while it lasts. The line says which request it is and which part of the server it's in:
+
+<!-- not run: nothing should hang -->
+```text
+Request 2 to /query is 17 s past its time limit. It has been in Database.run for 47 s.
+```
+
+**Something that's only slow can get this line too,** such as making a database on a slow disk. If the lines go on for some minutes, restart the server, because nothing else ends a request that hangs. Please report it too, with that line.
+
+The log never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
 
 `GET /health` says whether the server is up. It needs no login.
 

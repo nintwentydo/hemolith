@@ -226,6 +226,7 @@ class Create(Tree):
     uniques: tuple  # (names, where)
     checks: tuple
     ends: tuple
+    named: tuple = ()      # (the field it's named by, where)
 
 
 @dataclass(frozen=True)
@@ -235,6 +236,7 @@ class CreateIndex(Tree):
     table: str
     table_at: int
     fields: tuple
+    down: tuple = ()    # the ones that are desc
 
 
 def depth(tree):
@@ -574,8 +576,11 @@ class Parser:
     def statement(self):
         choices = {"select": self.select, "insert": self.insert, "update": self.update, "delete": self.delete,
                    "create": self.create}
+        if self.now.word in ("alter", "drop") or self.now.word == "create" and self.ahead().word == "type":
+            from .structure_text import statement       # It uses the classes above, so it can't be read any sooner.
+            return statement(self)
         if self.now.word not in choices:
-            self.fail("Start with select, insert, update, delete, create table or create index.")
+            self.fail("Start with select, insert, update, delete, create, alter or drop.")
         return choices[self.now.word]()
 
     def select(self):
@@ -670,7 +675,7 @@ class Parser:
         self.need("table")
         table = self.new_name("a table")
         self.need("(")
-        fields, uniques, checks, ends = [], [], [], []
+        fields, uniques, checks, ends, named = [], [], [], [], []
         while True:
             start, word, after = self.now.at, self.now.word, self.ahead().word
             if word == "unique":
@@ -682,6 +687,9 @@ class Parser:
                 checks.append(self.check())
             elif word in ("from", "between"):
                 ends.append(self.ends())
+            elif word == "named" and after == "by" and self.ahead(2).kind == "name":
+                self.take(), self.take()
+                named.append((self.name("a field").text, start))
             elif word == "constraint":
                 self.fail("A rule can't have a name yet.")
             else:
@@ -692,7 +700,7 @@ class Parser:
         if not fields:
             self.fail("A table needs at least one field.", table.at)
         return Create(at, self.last_end, table.text, table.at, tuple(fields), tuple(uniques), tuple(checks),
-                      tuple(ends))
+                      tuple(ends), tuple(named))
 
     def index(self, at):
         name, name_at = None, self.now.at
@@ -700,7 +708,20 @@ class Parser:
             name = self.new_name("an index").text
         self.need("on")
         table = self.name("a table")
-        return CreateIndex(at, self.last_end, name, name_at, table.text, table.at, self.names())
+        return CreateIndex(at, self.last_end, name, name_at, table.text, table.at, *self.index_fields())
+
+    def index_fields(self):
+        """The fields of an index, and which of them are desc."""
+        self.need("(")
+        found = self.several(self.index_field)
+        self.need(")")
+        return tuple(name for name, _ in found), tuple(name for name, down in found if down)
+
+    def index_field(self):
+        name, down = self.name("a field").text, self.eat("desc")
+        if not down:
+            self.eat("asc")
+        return name, down
 
     def names(self):
         self.need("(")
@@ -779,11 +800,10 @@ class Parser:
             while self.eat("|"):
                 tables.append(self.name("a table"))
             return word, tuple((t.text, t.at) for t in tables)
+        if word not in TYPES and word not in RESERVED:
+            return "named", ((token.text, token.at),)       # An enum type, if there's one with this name.
         if word not in TYPES:
-            close = get_close_matches({"integer": "int", "bigint": "int", "bool": "boolean", "varchar": "text",
-                                       "string": "text"}.get(word, word), TYPES, 1)
-            tip = f"Did you mean {close[0]!r}?" if close else f"Choose from {', '.join(TYPES)}."
-            self.fail(f"There's no type called {token.text!r}. {tip}", token.at)
+            self.fail(no_type(token.text), token.at)
         if word == "decimal":
             if self.now.word != "(":
                 self.fail("Say how many places, as in decimal(2).")
@@ -820,6 +840,14 @@ class Parser:
                 or self.now.word in TYPED and self.ahead().kind == "text"):
             return self.simple()
         self.fail("A starting value is a literal, or now() for a timestamp.")
+
+
+def no_type(name, own=()):
+    word = name.lower()
+    close = get_close_matches({"integer": "int", "bigint": "int", "bool": "boolean", "varchar": "text",
+                               "string": "text"}.get(word, word), (*TYPES, *own), 1)
+    tip = f"Did you mean {close[0]!r}?" if close else f"Choose from {', '.join((*TYPES, *own))}."
+    return f"There's no type called {name!r}. {tip}"
 
 
 def parse(text):

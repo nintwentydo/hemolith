@@ -2,7 +2,7 @@
 namespace hemolith.tables
 
 /// Enough rows for the trees to have a few levels and the sort to use its file.
-priv fn bigger_source() -> Source fails { hemolith.schema.Error, hemolith.value.Error } {
+priv fn bigger_source() -> Original fails { hemolith.schema.Error, hemolith.value.Error } {
     let from = good_source()?
     let (one, knows) = (number_of_table(from.schema, "One"), number_of_table(from.schema, "Knows"))
     let rows: Vec<Copied> = []
@@ -16,7 +16,7 @@ priv fn bigger_source() -> Source fails { hemolith.schema.Error, hemolith.value.
     from
 }
 
-priv fn is_whole(from: Source) -> bool needs { std.sys.Fs, std.sys.Random } {
+priv fn is_whole(from: Original) -> bool needs { std.sys.Fs, std.sys.Random } {
     let whole: Option<()> = try has_just("/copy", from)
     whole.is_some()
 }
@@ -25,7 +25,7 @@ priv fn is_whole(from: Source) -> bool needs { std.sys.Fs, std.sys.Random } {
 priv const MIXES: u64 = 6
 
 /// Loads again and again, with the power going at the next step each time, just before it or just after. Gives how many steps there are.
-priv fn cut_every_load(from: Source, before: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } fails { Error, LoadError, std.sys.IoError } {
+priv fn cut_every_load(from: Original, before: bool) -> u64 needs { std.sim.Disk, std.sys.Fs, std.sys.Random } fails { Error, LoadError, std.sys.IoError } {
     let (at, whole): (u64, u64) = (0, 0)
     loop {
         at += 1

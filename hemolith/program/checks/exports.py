@@ -19,6 +19,7 @@ what everything else is compared with, exactly:
   links      a link in every place where a command makes something. It has to leave what the link leads to alone
   in use     loads into a folder that someone uses for something else. It has to stay as it was
   warnings   what worked and still needs saying, such as a database with no tables. And names that aren't UTF-8, which are refused
+  reshaped   tables whose structure was changed while they had rows, over and over
   leftovers  files that an interrupted load left. The next load removes those, and nothing else
   own files  a changed byte in the server's own files. `check` has to notice, or nothing may be different
   killed     exports and loads killed at a random moment
@@ -713,6 +714,147 @@ def check_warnings(program, vault):
         check(sorted(p.name for p in new.folder.iterdir()) == before, "a name that isn't UTF-8 made a file")
 
 
+def check_reshaped(program, rng):
+    """Changes tables that have rows, and adds, changes and deletes rows in between. Some rows are still saved the way they were before
+    several of the changes, and an export has to give each one as it is now. Python makes the same changes to its own copy."""
+    grades, kinds = ["low", "mid", "high"], {"Shelf": {"name": "text"}, "Part": {"code": "text", "n": "int", "size": "int", "grade": "size", "shelf": "ref?"}, "Other": {"a": "int"}}
+    rows, count, looks = {"Shelf": {}, "Part": {}, "Other": {uuid7(): {"a": 1}}}, 0, 0
+    called = {mine: mine for mine in rows}  # what each one's table is called now
+
+    def any_value(name, kind):
+        nonlocal count
+        count += 1
+        if name in ("code", "name"):
+            return f"{count} {some_text(rng)[:50]}"
+        if name == "size":
+            return rng.randrange(-10**6, 10**6) if kind == "int" else Decimal(rng.randrange(-10**8, 10**8)).scaleb(-2)
+        return rng.choice(grades) if name == "grade" else value(rng, kind, list(rows["Shelf"]), None)
+
+    def ask(words, **given):
+        client.ask(words, {name: parameter(kind, v) for name, (kind, v) in given.items()})
+
+    def write(table, how_many):
+        """New rows, and then changes to a few old ones and the end of a few."""
+        mine = kinds[table]
+        for _ in range(how_many):
+            row, new = {name: any_value(name, kind) for name, kind in mine.items()}, uuid7()
+            ask(f"insert into {called[table]} set id = $i, " + ", ".join(f"{name} = ${name}" for name in mine), i=("ref", new), **{name: (mine[name], v) for name, v in row.items()})
+            rows[table][new] = row
+        for old in rng.sample(list(rows[table]), 3):
+            name = rng.choice(list(mine))
+            rows[table][old][name] = v = any_value(name, mine[name])
+            ask(f"update {called[table]} set {name} = $v where id = $i", i=("ref", old), v=(mine[name], v))
+        old = rng.choice(list(rows[table]))
+        ask(f"delete from {called[table]} where id = $i", i=("ref", old))
+        del rows[table][old]
+        for row in rows["Part"].values() if table == "Shelf" else ():
+            row["shelf"] = None if row["shelf"] == old else row["shelf"]
+
+    def change(words, kind=None, **to):
+        """Runs a change, and gives each part what it now has in each field. `kind` is the type of a field that's new or has another one."""
+        ask(words)
+        for name, now in to.items():
+            if now is None:
+                del kinds["Part"][name]
+            else:
+                kinds["Part"][name] = kind or kinds["Part"][name]
+            for row in rows["Part"].values():
+                if now is None:
+                    del row[name]
+                else:
+                    row[name] = now(row)
+        write("Shelf", 4)
+        write("Part", 12)
+
+    def renamed(old, new):
+        kinds["Part"][new] = kinds["Part"].pop(old)
+        for row in rows["Part"].values():
+            row[new] = row.pop(old)
+
+    def seen(client, database):
+        found = {}
+        for mine, table in called.items():
+            asked = [f"{name}.id as {name}" if kind.rstrip("?") == "ref" else name for name, kind in kinds[mine].items()]
+            found[table] = {row[0]: {name: exact(kind, v, False) for (name, kind), v in zip(kinds[mine].items(), row[1:])} for row in client.ask(f"select id, {', '.join(asked)} from {table}", database=database)["rows"]}
+        return found
+
+    def look(when):
+        """Exports what's there now, reads the files, loads them in the new server, and compares each with Python's copy."""
+        nonlocal client, looks
+        looks += 1
+        name, export, again = f"look{looks}", old.folder / f"export{looks}", old.folder / f"again{looks}"
+        expected = {called[mine]: all_there for mine, all_there in rows.items()}
+        same_tables(f"reshaped, the old server {when}", seen(client, "shop"), expected)
+        old.stop()
+        if looks > 1:
+            new.stop()
+        works(old, "check", old.data)
+        works(old, "export", old.data, "shop", export)
+        works(old, "full-check", export)
+        found, kinds_of = {}, {called[mine]: fields for mine, fields in kinds.items()}
+        for table in json.loads((export / "export.json").read_text("utf-8"))["tables"]:
+            read = [json.loads(line) for line in (export / table["file"]).read_bytes().splitlines()]
+            found[table["table"]] = {row.pop("id"): {field: exact(kinds_of[table["table"]][field], v, True) for field, v in row.items()} for row in read}
+        same_tables(f"reshaped, the files {when}", found, expected)
+        works(new, "load", new.data, name, export)
+        works(new, "check", new.data)
+        works(new, "export", new.data, name, again)
+        for path in sorted(p for p in export.rglob("*") if p.is_file() and p.name != "export.json"):
+            check(path.read_bytes() == (again / path.relative_to(export)).read_bytes(), f"reshaped: {path.name} is different the second time, {when}")
+        new.start()
+        same_tables(f"reshaped, the new server {when}", seen(new.client(timeout=120), name), expected)
+        old.start()
+        client = old.client(timeout=120)
+
+    with Real(program) as old, Real(program, databases=()) as new:
+        old.start()
+        client = old.client(timeout=120)
+        ask("create type Grade as enum ('low', 'mid', 'high'); create table Shelf (name text unique); "
+            "create table Part (code text unique, n int, size int, grade Grade, shelf references Shelf optional on delete set null); create table Other (a int); insert into Other set id = $i, a = 1", i=("ref", *rows["Other"]))
+        write("Shelf", 8)
+        write("Part", 30)
+        change("alter table Part add column price decimal(2) default 1.50", "decimal2", price=lambda row: Decimal("1.50"))
+        change("alter table Part add column note text optional", "text?", note=lambda row: None)
+        change("alter table Part alter column price set default 9.99")
+        # The same name again, for something else.
+        change("alter table Part drop column n with data; alter table Part add column n text default 'new'", "text", n=lambda row: "new")
+        grades.append("top")
+        change("alter type Grade add value 'top'")
+        look("before any row was written again")
+        grades.remove("mid")
+        change("update Part set grade = 'low' where grade = 'mid'; alter type Grade drop value 'mid'", grade=lambda row: "low" if row["grade"] == "mid" else row["grade"])
+        grades[grades.index("high")] = "best"
+        change("alter type Grade rename value 'high' to 'best'", grade=lambda row: "best" if row["grade"] == "high" else row["grade"])
+        change("alter table Part alter column size type decimal(2)", "decimal2", size=lambda row: Decimal(row["size"]).quantize(Decimal("0.01")))
+        change("update Part set note = '' where note is null; alter table Part alter column note drop optional, add unique (code, size), add check (size > -10000000)", "text", note=lambda row: row["note"] or "")
+        change("create index on Part (price desc, code); drop table Other with data; create table Other (a text)")
+        renamed("note", "remark")
+        change("alter table Part rename column note to remark")
+        ask("alter table Part rename to Item")
+        called["Part"] = "Item"
+        kinds["Other"], rows["Other"] = {"a": "text"}, {}
+        look("at the end")
+        # Now every row was written in the newest form. These leave them behind again.
+        change("alter table Item add column late int default 7, add column later text optional", "int", late=lambda row: 7)
+        kinds["Part"]["later"] = "text?"
+        for row in rows["Part"].values():
+            row.setdefault("later", None)
+        write("Part", 5)
+        look("after two more fields")
+        some = next(iter(rows["Part"].values()))
+        client = new.client(timeout=120)
+        for words in ("insert into Item set code = $c, size = 1, grade = 'top', remark = ''", "insert into Item set code = 'x', size = -10000000, grade = 'top', remark = ''",
+                      "insert into Item set code = 'x', size = 1, grade = 'mid', remark = ''", "insert into Item set code = 'x', size = 1, grade = 'top'"):
+            try:
+                client.ask(words, {"c": {"text": some["code"]}} if "$c" in words else {}, database="look3")
+                check(False, f"reshaped: this worked on the new server: {words}")
+            except Refused:
+                pass
+        client.ask("insert into Item set code = 'x', size = 1, grade = 'top', remark = ''", database="look3")
+        check(client.ask("select price, n, late from Item where code = 'x'", database="look3")["rows"] == [["9.99", "new", 7]], "reshaped: a new row gets other defaults")
+        return sum(map(len, rows.values()))
+
+
 def check_own_files(program, old, export, rng, times):
     """Changes one byte in a server's files. `check` has to notice, or the export that comes after has to be the same as before."""
     names = [p.relative_to(old.data) for p in sorted(old.data.rglob("*")) if p.is_file() and p.stat().st_size]
@@ -1075,6 +1217,8 @@ def main():
         if wants("warnings"):
             check_warnings(program, vault)
             print("warnings: all said")
+        if wants("reshaped"):
+            print("reshaped: compared", check_reshaped(program, rng), "rows of tables that were changed")
         if wants("own files"):
             check_own_files(program, old, export, rng, 60)
         if wants("older"):

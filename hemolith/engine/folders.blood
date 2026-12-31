@@ -18,9 +18,11 @@ priv fn new_mark(id: std.Uuid) -> str { "new.$id" }
 priv fn named_mark(id: std.Uuid) -> str { "database.$id" }
 priv fn removing_mark(id: std.Uuid) -> str { "removing.$id" }
 
-/// The file that a load sorts in. It's gone again at once, unless the server is killed in that moment. The ID is random, so nobody else
-/// has a file with this name.
+/// The file that a load or a new index sorts in. It's gone again at once, unless the server is killed in that moment. The ID is random,
+/// so nobody else has a file with this name.
 fn sort_name(id: std.Uuid) -> str { "sort.$id" }
+
+fn Engine.options_for(e: Engine, id: std.Uuid) -> hemolith.tables.Options { hemolith.tables.Options { sort_name: sort_name(id), ..e.options.database.clone() } }
 
 /// Whether there's anything with this name, a folder or not.
 priv fn is_there(path: str) -> bool needs { std.sys.Fs } fails { Error } { std.sys.Fs.exists(path) catch { why => fail disk_error(why) } }

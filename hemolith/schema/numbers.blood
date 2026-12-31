@@ -20,7 +20,8 @@ pub fn with_numbers(s: Schema, numbers: [TableNumber], next: u32) -> Schema fail
     if next == 0 { fail impossible("the next number to give out") }
     let to: std.Map<u32, u32> = std.Map.new()
     for each in numbers {
-        let at = find_table(s, each.table)?
+        let at = table_named_at(s, each.table)
+        if at == s.tables.len() { fail unknown(.UnknownTable, "", each.table, table_names(s)) }
         if to.contains(s.tables[at].number) { fail impossible("two numbers for one table") }
         to.insert(s.tables[at].number, each.number)
         if each.number >= next { fail impossible("a table number that hasn't been given out") }

@@ -193,8 +193,13 @@ test "a write ID that came with something else never reads as if that didn't hap
     let e = write_id_reused()
     assert e.kind == .Conflict && e.code == "write_id_reused"
     let message = e.message.lower()
-    for word in ["query", "parameters", "database", "login", "may have happened", "look at the data", "new write_id"] { assert message.contains(word) }
+    for word in ["query", "parameters", "database", "login", "row_limit", "exactly as it was", "may have happened, even if its changes aren't there now", "look at the data", "new write_id"] { assert message.contains(word) }
     for word in ["nothing", "didn't", "wasn't", "not ", "no change", "refused"] { assert !message.contains(word) }
+}
+
+test "a damaged reply doesn't say that looking at the data settles it" {
+    // Another write can have undone the change since. Whoever takes "it isn't there" for "it never happened" could do it twice.
+    assert damaged().message.contains("Not finding the change doesn't prove that it never happened")
 }
 
 test "a blocked delete says what's in the way, and whether there's more that this login can't see" {
@@ -208,6 +213,20 @@ test "a blocked delete says what's in the way, and whether there's more that thi
     out.clear()
     push_error(mut out, delete_blocked("x", [], false))
     assert std.text.from_utf8_lossy(out.view_of()).contains("\"details\":{\"blockers\":[],\"hidden_blockers\":false}")
+}
+
+test "a structure change that saved rows don't fit says which, unless the login can't read them" {
+    let (a, b) = (hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000001")?, hemolith.value.read_uuid("019b7e00-0000-7000-8000-000000000002")?)
+    let (one, two) = ("\"019b7e00-0000-7000-8000-000000000001\"", "\"019b7e00-0000-7000-8000-000000000002\"")
+    for (m, wanted) in [
+        (Misfits { table: "order \"line\"", count: 12, first: [a, b] }, "{\"table\":\"order \\\"line\\\"\",\"count\":12,\"first\":[$one,$two]}"),
+        (Misfits { table: "Person", count: 2, pairs: [(a, b), (b, a)] }, "{\"table\":\"Person\",\"count\":2,\"pairs\":[[$one,$two],[$two,$one]]}"),
+        (Misfits { table: "Person", count: std.u64.MAX }, "{\"table\":\"Person\",\"count\":\"9223372036854775807\"}"),
+    ] {
+        let out = std.bytes.Bytes.new()
+        push_error(mut out, Error.new(.Conflict, "does_not_fit", "x").with_misfits(m))
+        assert std.text.from_utf8_lossy(out.view_of()) == "{\"error\":{\"code\":\"does_not_fit\",\"message\":\"x\",\"settled\":false,\"maybe_done\":false,\"details\":{\"misfits\":$wanted}}}"
+    }
 }
 
 test "a list of blockers that's too long to send says how many aren't on it" {

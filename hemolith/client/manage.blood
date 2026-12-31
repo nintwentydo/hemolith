@@ -157,6 +157,7 @@ priv fn words_for(about: About, code: str, message: str) -> Option<str> {
         "unknown_user" => "There's no user $user that this login can manage.",
         "unknown_role" => if role is .Some(name) { "There's no role $name that this login can hand out." } else { "One of these roles isn't there, or this login can't hand it out." },
         "unknown_database" => if database is .Some(name) { "There's no database $name." } else { "One of these databases isn't there." },
+        "database_unavailable" => "${match database { .Some(name) => "The database $name", .None => "One of the databases" }} can't be used just now. The server's log says why.",
         "unknown_table" => if named(about.tables, message) is .Some(name) { "There's no table $name in that database." } else { "One of these tables isn't there." },
         "name_taken" => if !about.user.is_empty() { "There's already a user called $user. If this was sent before and nobody heard back, that may be yours. Its password can't be shown again, but you can replace it." }
             else if role is .Some(name) { "There's already a role called $name." }

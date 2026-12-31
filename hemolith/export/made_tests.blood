@@ -367,3 +367,17 @@ test "clean-up: what a killed command leaves is in the message of the next one" 
         for file in ["/next.partial", "/work", "/users.json.partial"] { assert has_theirs(file) }
     }
 }
+
+test "clean-up: a load never touches a file that somebody else put where it would sort" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        random_database("/db", 3, 60)?
+        assert export_said("/db", "/out")? == "ok"
+        std.sys.Fs.create_dir_mode("/new", 0o755)?
+        for name in ["sort", "sort.1"] { std.sys.Fs.write("/new/$name", std.bytes.of_str("mine, in $name"))? }
+        // So little memory that the entries have to go through a file.
+        let _ = load("/out", "/new", small(), 1000)?
+        for name in ["sort", "sort.1"] { assert std.sys.Fs.read_text("/new/$name")? == "mine, in $name" }
+        let db = hemolith.tables.open("/new", small())?
+        db.close()
+    }
+}

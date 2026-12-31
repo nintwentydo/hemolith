@@ -3,12 +3,15 @@
 /// Both use the same code as a request does. A rule that means one thing when a row is saved can't mean another when it's put back.
 namespace hemolith.run
 
+/// So much effort that nothing gets there. It's also counted in names, and that number has to fit too.
+priv const NO_LIMIT: u64 = std.u64.MAX / NAMES_PER_EFFORT
+
 /// [[check]], for the commands that make a whole structure. There's no login to refuse, and no limit on how much there is to check. A
 /// request has one, and a structure that was made by many requests can be past it. So this is only for a command on the machine.
 pub fn check_whole(request: hemolith.query.Request, text: [u8], known: view Structure) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
     let params = Params.new()
     let c = new_checker(false)
-    c.effort_left = std.u64.MAX
+    c.effort_left = NO_LIMIT
     let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden: [], may_restructure: true, params, now: 0 })
     make_ready(move c, move result, known, false)?
 }
@@ -22,7 +25,7 @@ pub fn table_rules(known: view Structure, table: u32) -> TableRules from { known
     let request = hemolith.query.parse_structure([]) catch { e => fail refusal(.Unsupported, .None, e.message) }
     let params = Params.new()
     let c = new_checker(false)
-    c.effort_left = std.u64.MAX
+    c.effort_left = NO_LIMIT
     let planned = try table_plan(mut c, Asked { request, text: [], everything: known.schema, hidden: [], may_restructure: true, params, now: 0 }, t)
     let result: Result<(Vec<Step>, Option<hemolith.schema.Schema>), Stop> = match planned { .Ok(_) => .Ok(([], .None)), .Err(why) => .Err(why) }
     TableRules { ready: make_ready(move c, move result, known, false)?, has_any: !t.checks.is_empty() }

@@ -33,6 +33,10 @@ def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
 
+def structure(words):
+    return ("structure.py", "--only", words, "--rows", "20000", "--cuts", "24")
+
+
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
@@ -198,6 +202,19 @@ MISTAKES = [
       "    std.sys.Clock.sleep(std.time.millis(50))\n    let later = look()\n",
       "    work: view hemolith.server.Work,\n    later: hemolith.access.Allowed,\n", "        number, later, work, request,", "    (if table % 2 == 0 { asked.later } else { asked.work.allowed }).may(match"),
      ("together.py", "--only", "permissions")),
+    ("a shared structure is used whatever its number is", "hemolith/tables/tables.blood",
+     "    if number == known { return .None }", "    if known != 0 { return .None }", ("together.py", "--only", "structure")),
+    ("the permissions of an earlier request are kept with its structure", (*[E + "place.blood"] * 4, *[E + "answer.blood"] * 7),
+     ("    spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,\n", "let Opened { db, tables, spare, .. } = move o\n", "    let _ = std.sync.Mutex.into_inner(move spare)\n", "spare: std.sync.Mutex.new([]),",
+      "    work: view hemolith.server.Work,\n", "read_work(o.number, options, work)\n", "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work)", "        number, work, request,",
+      "    let known = o.spare.with { mut spare => spare.pop() ?? hemolith.run.Structure.unknown() }\n", "if spare.len() < MOST_SPARE { spare.push(known) } }\n", "    asked.work.allowed.may(match"),
+     ("    spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,\n    rights: std.sync.Mutex<Vec<hemolith.access.Allowed>>,\n", "let Opened { db, tables, spare, rights, .. } = move o\n",
+      "    let _ = std.sync.Mutex.into_inner(move spare)\n    let _ = std.sync.Mutex.into_inner(move rights)\n", "spare: std.sync.Mutex.new([]), rights: std.sync.Mutex.new([]),",
+      "    work: view hemolith.server.Work,\n    rights: hemolith.access.Allowed,\n", "read_work(o.number, options, work, o.rights.with { mut kept => kept.pop() ?? work.allowed.clone() })\n",
+      "priv fn read_work(number: u32, options: Options, work: hemolith.server.Work, rights: hemolith.access.Allowed)", "        number, rights: rights.clone(), work, request,",
+      "    let known = o.spare.with { mut spare => spare.pop() ?? hemolith.run.Structure.unknown() }\n    let rights = asked.rights.clone()\n",
+      "if spare.len() < MOST_SPARE { spare.push(known) } }\n    o.rights.with { mut kept => if kept.len() < MOST_SPARE { kept.push(rights) } }\n", "    asked.rights.may(match"),
+     ("together.py", "--only", "permissions")),
     ("only the start looks at whether the caches fit in memory", E + "engine.blood",
      "    e.has_more.store(true, .Release)\n    e.is_made(number)\n", "    e.is_made(number)\n", databases("little_memory")),
     ("caches that just fit in memory get a warning", E + "place.blood", "    if most <= memory { return .None }", "    if most < memory { return .None }", databases("little_memory")),
@@ -210,6 +227,14 @@ MISTAKES = [
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
+    ("a refusal doesn't say which rows are in the way of a new structure", E + "words.blood",
+     "let r = if e.misfits is .Some(m) {", "let r = if e.misfits is .Some(m) && m.count == 0 {", structure("refusals")),
+    ("someone who can't read a table is told which of its rows are in the way", "hemolith/run/change.blood",
+     "    let is_hidden = has_number(unseen, number)\n", "    let is_hidden = has_number(unseen, number) && false\n", structure("refusals")),
+    ("the log forgets what a new structure means for the rows", "hemolith/tables/record.blood",
+     "    push_varint(mut r, steps.len())\n    for step in steps {", "    push_varint(mut r, 0)\n    for step in steps[..0] {", structure("cuts")),
+    ("a new structure is answered before it's in the log", S + "write.blood",
+     "    if (try log.wait(logged)).is_err() {", "    if logged < 6 && (try log.wait(logged)).is_err() {", structure("cuts")),
     ("a long line about folders that stay is cut off", E + "keep.blood",
      "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
     ("what happened is forgotten if it didn't fit", E + "keep.blood",

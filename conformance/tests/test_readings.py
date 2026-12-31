@@ -5,12 +5,13 @@ import unittest
 
 from conformance.reader import known_readings
 from conformance.reference.serve import Server
+from conformance.tests.structure_readings import StructureReadings
 from conformance.tests.test_language import ANA, BO, CY, Case, row_id
 
 LEFT = "create table A (n int);\n"
 
 
-class Readings(Case):
+class Readings(StructureReadings, Case):
     def table(self, code, *schemas):
         for schema in schemas:
             with self.subTest(schema):
@@ -192,7 +193,12 @@ class Readings(Case):
         self.table("bad_ends", LEFT + "create table B (a references A, b references A, from a to b, between a and b)")
         self.table("bad_rule", "create table A (a int unique, unique (a))", "create table A (a int, b int, unique (a, b), unique (b, a))",
                    "create table A (a int check (a > 1), check ((a>1)))", "create table A (a int, unique (id))", "create table A (a int, unique (a, id))")
-        self.table(None, "create table A (a int unique, b int, unique (a, b), check (a > 1), check (1 < a))")
+        self.table(None, "create table A (a int unique, b int, unique (a, b), check (a > 1), check (1 < a))",
+                   "create table A (a decimal(2), check (a > 1.0), check (a > 1.00))", "create table A (a date, check (a > date '2020-01-01'), check (a > '2020-01-01'))",
+                   "create table A (a bytes, check (a = 'ab'), check (a = 'AB'))", "create table A (a decimal(2), check (a > -0), check (a > -0.0), check (a > -0.00), check (a > -1), check (a > 1))")
+        # A zero is the only number where the minus changes nothing.
+        self.table("bad_rule", "create table A (a int, check (a > 0), check (a > -0))", "create table A (a decimal(1), check (a > -0.0), check (a > 0.0))",
+                   "create table A (a float, check (a > 0e0), check (a > -0e0))", "create table A (a float, check (a > -0.0E5), check (a > 0.0E5))")
 
     def test_index_words(self):
         table = "create table A (a int, b int, c json); create table B (a int); "
@@ -218,6 +224,23 @@ class Readings(Case):
         self.gives("select count(eggs) as a, first_egg.hen.n as b from Hen", [[1, 1]])
         self.gives("select count(layer) as a from Egg", [[1]])
         self.refuses("unknown_table", "create table A (b references B optional)", "create table A (b references B optional); select number from Item")
+        start = "create table A (n int, b references B optional inverse bs); "
+        self.refuses("unknown_table", start + "drop table A", start + "alter table A drop column b", start + "alter table A drop column b; create table C (n int)")
+        self.refuses("table_in_use", start + "create table B (n int); drop table B", start + "create table B (n int); drop table B; create table B (n int)")
+        # Only a new table can take a name that a reference waits for, and an enum type mustn't have it already.
+        self.refuses("duplicate_name", start + "alter table Tag rename to B", start + "alter table A rename to B", start + "create type B as enum ('x')",
+                     start + "create type S as enum ('x'); alter type S rename to B", start + "drop table A; create type B as enum ('x')")
+        self.refuses("unknown_table", "create type B as enum ('x'); " + start, "create type B as enum ('x'); " + start + "drop type B; create table B (n int)")
+        # A new type for a field can't wait.
+        self.refuses("unknown_table", *(f"alter table Tag alter column item type references {tables}; create table B (n int)" for tables in ("B", "Item | B")))
+        for text in (start + "drop table A; create table B (n int)", start + "alter table A drop column b; create table B (bs int)",
+                     start + "create table B (n int); alter table B rename to C; create table B (bs int)", start + "create table B (n int); alter table B rename to C; create type B as enum ('x')",
+                     "create type B as enum ('x'); drop type B; " + start + "create table B (n int)",
+                     "create table A (c references Tag); alter table A add column b references B optional; create table B (n int)",
+                     "create table B (n int); alter table Tag alter column item type references Item | B"):
+            with self.subTest(text):
+                self.setUp()
+                self.works(text)
 
     def test_row_id(self):
         self.gives(f"select id from Customer where id != '{ANA}' order by id desc", [[CY], [BO]])
@@ -657,6 +680,8 @@ class Readings(Case):
     def test_heading_text(self):
         reply = self.ask("select number, customer.name, qty +  1, sum(1 from tags), one(Post).title, (number), (customer.name) from Item limit 1")
         self.assertEqual([h for h, _ in reply["columns"]], ["number", "name", "qty +  1", "sum(1 from tags)", "title", "(number)", "(customer.name)"])
+
+    # The ones about changing the structure are in structure_readings.py.
 
     def test_every_reading_has_a_test(self):
         tested = {name[5:].replace("_", "-") for name in dir(self) if name.startswith("test_")} - {"every-reading-has-a-test"}

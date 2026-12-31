@@ -155,7 +155,7 @@ test "hostile: one thing over and over" {
         ("", "drop index on T (a);", "", "ok"),
         ("alter table T ", "drop check (a), ", "drop check (a)", "ok"),
         ("alter table T ", "alter column a add value '', ", "add named by a", "ok"),
-        ("create table T (a S, ", "named by a, ", "b S)", "duplicate_name"),
+        ("create table T (a S, ", "named by a, ", "b S)", "bad_rule"),
         ("create table T (a S", "(", "", "unknown_type"),
         ("create table T (a S", "()", ")", "unknown_type"),
         ("create table T (a ", "S ", ")", "expected"),

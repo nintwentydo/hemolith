@@ -256,3 +256,17 @@ test "folders: a removal says that it has begun before the first file goes, and 
         ]
     }
 }
+
+test "folders: a new index sorts in a file that only this database can have" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        tell_it(e, "first", "create table T (n int); insert into T set n = 1")?
+        std.sys.Fs.write("/steps", [])?
+        provide { Stepping() } { tell_it(e, "first", "alter table T add unique (n)")? }
+        let removed = [step.clone() for step in std.sys.Fs.read_text("/steps")?.split("\n") if step.starts_with("remove ")]
+        let id = e.list.with { mut l => l.all[0].id }
+        assert removed == ["remove /server/databases/1/${sort_name(id)}"]
+    }
+}

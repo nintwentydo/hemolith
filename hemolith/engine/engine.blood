@@ -424,10 +424,10 @@ fn Engine.add_removed(e: Engine, number: u32, name: str) {
 fn Engine.make_files(e: Engine, number: u32, id: std.Uuid) -> Opened needs { std.sys.Fs, std.sys.Random, std.sys.Clock } fails { Error } {
     let folder = e.database_folder(number)
     make_folder(folder, id)?
-    hemolith.tables.create(folder, e.options.database) catch { why => fail Error.NotMade { why } }
+    hemolith.tables.create(folder, e.options_for(id)) catch { why => fail Error.NotMade { why } }
     // `create` has flushed what's in the folder. This is for the folder's own name.
     flush_names("${e.folder}/databases")?
-    open_database(folder, number, e.options.database) catch { why => fail Error.NotMade { why } }
+    open_database(folder, number, e.options_for(id)) catch { why => fail Error.NotMade { why } }
 }
 
 /// Removes a database and everything in it. Once this returns, no request can start using it, even after a power cut. The ones that
