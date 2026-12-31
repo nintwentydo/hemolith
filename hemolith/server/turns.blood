@@ -10,7 +10,8 @@
 // row, giving every turn to whoever was first in line took a third to a half of the speed away. But whoever has waited for `PATIENT_NS`
 // comes before everyone who's younger, awake or not, so nobody is passed over for long.
 //
-// No more are woken than there are turns to take, whatever databases they wait for. Otherwise one turn could wake a thousand.
+// No more are woken than there are turns to take, whatever databases they wait for. Otherwise one turn could wake a thousand. So if
+// someone's awake already and hasn't looked yet, a turn that's given back wakes nobody else. When they look, they wake the next one.
 namespace hemolith.server
 
 /// Whose turns requests to `/manage` take. They wait for the disk that has the users. No database has this number.
@@ -187,15 +188,19 @@ fn Turns.take(t: Turns, database: u32, until: u64, phase_now: || -> u32) -> bool
     loop {
         let left = until.saturating_sub(std.sys.Clock.now())
         let woke = t.gates[mine].acquire_timeout(1, std.time.nanos(std.num.min(left, LOOK_NS)))
-        let has_turn = t.line.with { mut line =>
-            let now = std.sys.Clock.now()
-            let looked = line.look(t.all, mine, now >= until || phase_now() >= FINISHING, now)
-            t.open_gates(mut line)
-            // It was opened just after this stopped waiting for it, or just now. Whoever uses it next has to find it shut.
-            if looked.was_open && !woke { let _ = t.gates[mine].try_acquire(1) }
-            looked.has_turn
-        }
-        if has_turn is .Some(yes) { return yes }
+        if t.look(mine, woke, until, phase_now) is .Some(yes) { return yes }
+    }
+}
+
+/// Looks once whether there's a turn for whoever waits at this gate. `woke` is whether they came through it.
+fn Turns.look(t: Turns, gate: u64, woke: bool, until: u64, phase_now: || -> u32) -> Option<bool> needs { std.sys.Clock } {
+    t.line.with { mut line =>
+        let now = std.sys.Clock.now()
+        let looked = line.look(t.all, gate, now >= until || phase_now() >= FINISHING, now)
+        t.open_gates(mut line)
+        // It was opened just after they stopped waiting for it, or just now. Whoever uses it next has to find it shut.
+        if looked.was_open && !woke { let _ = t.gates[gate].try_acquire(1) }
+        looked.has_turn
     }
 }
 

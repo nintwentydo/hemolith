@@ -186,6 +186,42 @@ test "one turn that comes back wakes one request, however many databases wait" {
     assert line.to_open.len() == 1
 }
 
+test "the one who's woken is the first who may have the turn" {
+    let line = new_line(4, 8)
+    for _ in 0..3 { assert line.come(4, 1, 0).0 }
+    assert line.come(4, 2, 0).0
+    // Database 1 already has most of the turns, so it can't have the one that comes back, although it was first.
+    let _ = line.come(4, 1, 0)
+    let (_, second) = line.come(4, 3, 0)
+    let _ = line.come(4, 4, 0)
+    line.take_back(4, 1, 1)
+    assert line.to_open == [second ?? 99]
+}
+
+test "a gate that's opened for someone who's looking already is shut again before anyone else can use it" {
+    provide { std.sys.Clock.Live } {
+        let t = new_turns(4, 4)
+        let gate = t.line.with { mut line =>
+            for _ in 0..3 { assert line.come(4, 1, 0).0 }
+            assert line.come(4, 2, 0).0
+            let (_, gate) = line.come(4, 2, 0)
+            let (_, other) = line.come(4, 3, 0)
+            // This wakes the other one, and somebody quicker takes the turn.
+            line.take_back(4, 1, 1)
+            assert line.to_open == [other ?? 99] && line.come(4, 3, 1).0
+            // Now the first in line may have one. The other one hasn't looked yet, so nobody else is woken.
+            line.take_back(4, 2, 1)
+            assert line.to_open == [other ?? 99]
+            gate ?? 99
+        }
+        // The clock says that they've waited far too long, so they're given a turn while they look.
+        assert t.look(gate, false, std.u64.MAX, { => SERVING }) == .Some(true)
+        assert t.gates[gate].available_permits() == 0
+        assert t.line.with { mut line => line.spare_gates.contains(gate) }
+        t.end()
+    }
+}
+
 test "threads that wait, run and give up leave every turn free and every gate shut" {
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         let t = new_turns(5, 16)
@@ -243,7 +279,9 @@ test "someone who waits is woken when a turn comes back, and doesn't have to fin
                 let waits = fork {
                     if t.take(2, std.sys.Clock.now() + 60_000 * MS, { => SERVING }) { took.store(std.sys.Clock.now(), .Release); t.give_back(2) }
                 }
-                while (t.line.with { mut line => line.waiting.is_empty() }) { std.sys.Clock.sleep(std.time.millis(1)) }
+                // If they never get in line, they never get a turn either, and this fails below rather than waiting for ever.
+                let until = std.sys.Clock.now() + 30_000 * MS
+                while (t.line.with { mut line => line.waiting.is_empty() }) && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(1)) }
                 let back = std.sys.Clock.now()
                 t.give_back(1)
                 std.tasks.Task.join_ok(move waits)

@@ -38,7 +38,7 @@ priv fn what_is_left(shared: Shared) -> str {
     }
     let others = shared.open.load(.Acquire).saturating_sub(running)
     if others > 0 { parts.push("${others} more connection${if others == 1 { "" } else { "s" }}") }
-    if parts.is_empty() { parts.push("the upkeep of the server's own small database") }
+    if parts.is_empty() { parts.push("work of its own, such as upkeep") }
     std.text.join(parts, ", ")
 }
 
