@@ -88,9 +88,12 @@ to get wrong:
   has a second plan without those shortcuts, and `change.blood` decides which one runs:
   - An insert or an update looks up the rows it points at, if a later step has a shortcut
     to lose. If they're all there, the shortcuts stay.
-  - A delete ends them if another table refuses to lose the row (`on delete restrict`, which
-    is the default). So does a change to the structure. Both are quick to tell, but they can
-    be wrong about it: the rows after them are read the slow way for nothing.
+  - A delete ends them if something still points at a row that it took. `Changes.delete` says
+    so, because it has to look for that anyway.
+    A row in a table that the login can't read doesn't count, or the work would say that it's
+    there. Nothing that this login can ask goes through its links, so no answer depends on it.
+  - A change to the structure always ends them, even if every row is there. Then the rows
+    after it are read the slow way for nothing.
   - Once they've ended, they stay ended for the rest of the request.
   - Some loops have the same plan either way and still run slower while a reference could
     point at a missing row. `runs_slower` in `choose.blood` has to know about each of them,

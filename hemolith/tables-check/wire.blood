@@ -120,8 +120,8 @@ priv enum Answer {
     /// What `Start` and `Restructure` say. The number is 0 if it isn't known yet.
     Structure { structure: StructureSays },
     Inserted { id: str, number: u64 },
-    /// How many rows a delete removed, and which ones it cleared.
-    Deleted { removed: u64, cleared: Vec<Spot> },
+    /// How many rows a delete removed, which ones it cleared, and the tables that still point at one that it removed.
+    Deleted { removed: u64, cleared: Vec<Spot>, pointed_from: Vec<u32> },
     /// new, same, different or expired. `reply` came with `same`.
     Earlier { word: str, reply: Option<str> },
     Seen { seen: Seen },

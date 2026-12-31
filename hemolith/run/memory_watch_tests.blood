@@ -248,9 +248,9 @@ priv layer WatchedTables(watch: TablesWatch): Rows, Changes needs { Rows, Change
         note_change(watch, .Update)?
         Changes.update(table, number, row)?
     }
-    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } {
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>, mut pointed_from: Vec<u32>) -> u64 fails { ChangeError } {
         note_change(watch, .Delete)?
-        Changes.delete(table, numbers, most, cutoff, mut cleared)?
+        Changes.delete(table, numbers, most, cutoff, mut cleared, mut pointed_from)?
     }
     fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } {
         note_change(watch, .Restructure)?
