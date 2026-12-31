@@ -198,9 +198,10 @@ class Declarer:
                 self.way(target, name, way, at)
 
     def finish(self):
-        """A table that's still missing at the end of the request is a mistake."""
-        for target, at, _, _ in self.waiting:
-            raise self.checker.no_table(target, at)
+        """A table that a reference still names at the end of the request, and that isn't there, is a mistake."""
+        for target, at, *_ in self.waiting:
+            if any(target in f.type.tables for _, f in self.schema.references()):
+                raise self.checker.no_table(target, at)
 
     def ends(self, table, new):
         if not new.ends:

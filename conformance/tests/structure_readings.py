@@ -101,6 +101,18 @@ class StructureReadings:
         self.tries("converted_twice", "create table New (c int); alter table New alter column c type float")
         self.tries(None, "drop table Bin; drop table Item")
         self.tries("table_in_use", "drop table Bin; select n from Shop; drop table Item")
+        for drop, make, code, *others in (
+                ("drop table Bin", "create table Bin (n int)", "table_in_use", "drop column b", "alter column b type references Shop"),
+                ("drop type Status", "create type Status as enum ('open', 'shut')", "type_in_use", "drop column st", "alter column st type enum('shut', 'open')")):
+            for start in (drop, f"{drop}; {make}"):
+                self.tries(code, start)
+                for other in others:
+                    self.tries(None, f"{start}; alter table Item {other}")
+                    self.tries(code, f"{start}; select n from Shop; alter table Item {other}")
+        link = "insert into Bin set n = 1", ROW + ", b = one(Bin where n = 1)", "drop table Bin with data; alter table Item "
+        self.assertEqual(self.misfits("does_not_fit", *link[:2], link[2] + "alter column b type references Shop")["count"], 1)
+        self.tries("loses_data", *link[:2], link[2] + "drop column b")
+        self.shows([["open"]], ROW, "drop type Status; alter table Item alter column st type enum('shut', 'open'); select st from Item")
         for change, back in (("add unique (n)", "drop unique (n)"), ("add check (n > 5)", "drop check (n > 5)"),
                              ("alter column r drop optional", "alter column r set optional"), ("add column e int", "drop column e")):
             first, second = f"alter table Item {change}", f"alter table Item {back}"

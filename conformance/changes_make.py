@@ -166,8 +166,8 @@ class Maker(generate.Maker):
 
     def requested(self):
         """One request, the kinds of its changes, which one got it refused, and the code."""
-        plans = [self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2 + [self.checks_read_later]
-        made = self.chance(0.13) and self.pick(plans)()
+        plans = [self.clash_on_the_way] * 5 + [self.checks_in_turn] + [self.nothing_left] * 2 + [self.checks_read_later] + [self.dropped_too_early] * 4
+        made = self.chance(0.15) and self.pick(plans)()
         if made:
             return made
         request, kinds, culprit, code, state = (), (), None, None, None
@@ -296,6 +296,57 @@ class Maker(generate.Maker):
             back = self.edit(table, "drop check", value=rule.edits[0].value)
             steps = [rule, self.pick([back, *[self.edit(table, "add column", value=f)] * 3])]
         return self.whole(steps[:-1] if self.chance(0.2) else steps, codes=("unknown_field", "type_mismatch"))
+
+    def dropped_too_early(self):
+        """A list that drops a table or a type before the fields that use it, or points at a table that never comes. Then it mostly
+        puts that right, one field at a time. None if nothing suits it."""
+        what, codes = self.pick(["table", "table", "type", "missing"]), ("table_in_use", "type_in_use", "unknown_table")
+        if what == "missing":
+            missing = self.new_word(TABLES, self.names())
+            f = self.new_field("owner", "references", tuple((x, 0) for x in self.pick([[missing], [missing, *self.model][:2]])), self.chance(0.8),
+                               inverse=self.new_way() if self.chance(0.5) else None)
+            table, other = self.table(lambda x: "owner" not in {*x.fields, *x.ways}), t.Create(0, 0, missing, 0, (self.scalar_field("size"),), (), (), (), ())
+            if table and self.chance(0.5):
+                steps, ends = [self.edit(table, "add column", value=f)], [self.edit(table, "drop column", name="owner", sure=self.chance(0.7))]
+            else:
+                word = self.new_word(TABLES, {*self.names(), missing})
+                steps = [replace(other, table=word, fields=(self.scalar_field("size"), f))]
+                ends = [s.DropTable(0, 0, word, 0, False), s.Alter(0, 0, word, 0, (s.Edit(0, 0, "drop column", name="owner"),))]
+            ends += [other, *([self.edit(table, "rename to", to=missing)] if table else [])]
+            return self.whole((*steps, *([] if self.chance(0.2) else [self.pick(ends)])), codes=codes)
+        if what == "table":
+            table = self.table(self.referenced)
+            users = [(x, w) for x in self.model.values() if table and x is not table for w, k in x.fields.items() if k[0] == "row" and table.name in k[1]]
+            steps = table and [s.DropTable(0, 0, table.name, 0, self.chance(0.9))]
+        else:
+            word = self.pick([*{name for x in self.model.values() for name in x.enums.values()}] or [None])
+            users = [(x, w) for x in self.model.values() for w, name in x.enums.items() if name == word]
+            steps = word and [s.DropType(0, 0, word, 0)]
+        if not steps:
+            return None
+        gone = set()
+        for user, word in self.rng.sample(users, len(users)):
+            if user.name in gone or self.chance(0.1):
+                continue
+            kind, details = user.fields[word]
+            if kind == "row":
+                left = [x for x in self.model if x != table.name and x not in gone and (x in details or self.chance(0.2))]
+                new = ("references", tuple((x, 0) for x in left)) if left else None
+            else:
+                new = "enum", tuple((c, 0) for c in (details if self.chance(0.5) else self.rng.sample(details, len(details) - (len(details) > 1 and self.chance(0.4)))))
+            way = self.pick(["type", "type", "type", "drop column", "drop column", "drop table"])
+            if way == "type" and new:
+                steps.append(self.edit(user, "type", name=word, value=self.new_field(word, *new)))
+            elif way == "drop table" and not self.referenced(user):
+                gone.add(user.name)
+                steps.append(s.DropTable(0, 0, user.name, 0, self.chance(0.9)))
+            else:
+                steps.append(self.edit(user, "drop column", name=word, sure=self.chance(0.9)))
+        if self.chance(0.1):       # Another one with the same name doesn't put it right.
+            back = self.pick([s.CreateType(0, 0, steps[0].type, 0, (("a", 0), ("b", 0)))] if what == "type" else
+                             [t.Create(0, 0, table.name, 0, (self.scalar_field("size"),), (), (), (), ())])
+            steps.insert(self.rng.randint(1, len(steps)), back)
+        return self.whole(steps, codes=codes)
 
     def nothing_left(self):
         """A list that takes a table's last field or an enum's last choice, and then mostly puts something right: a new one, or the

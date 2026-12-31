@@ -179,9 +179,14 @@ class Shape:
             case s.CreateType():
                 self.types[tree.type] = tuple(c for c, _ in tree.choices)
             case s.DropTable():
-                del self.tables[tree.table]
+                left = f"{tree.table} (dropped {self.tables.pop(tree.table).made})"      # Another table with its name isn't the same one.
+                for table in self.tables.values():
+                    table.fields = {f: (word, tuple(left if x == tree.table else x for x in details)) if word == "row" else (word, details)
+                                    for f, (word, details) in table.fields.items()}
             case s.DropType():
                 del self.types[tree.type]
+                for table in self.tables.values():
+                    table.enums = {f: name + " (dropped)" if name == tree.type else name for f, name in table.enums.items()}
             case s.DropIndex():
                 for table in self.tables.values():
                     table.indexes = [i for i in table.indexes if not (i[0] == tree.name if tree.name else

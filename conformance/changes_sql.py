@@ -487,6 +487,8 @@ class Side:
             notes.start(after.tables[change.table], 0)
             return True
         if isinstance(change, s.DropTable):
+            for table in after.tables.values():
+                self.lose_links(before.tables[table.name], change.table, i, notes)
             self.send(f"drop table {quoted(change.table)} cascade")
             return True
         if isinstance(change, s.AlterType) and change.edit.what != "rename to":
@@ -546,6 +548,16 @@ class Side:
         if e.what in ("add ends", "drop ends"):
             return any(self.pair(x, names) for x in (table, new) for names in x.uniques)
         return e.what not in ABSENT
+
+    def lose_links(self, table, gone, i, notes):
+        """Clears the links to a table that's about to go. If their field stays, dropping the table is what spoiled them."""
+        for f, (word, details) in table.fields.items():
+            if word == "row" and gone in details:
+                columns = [quoted(c) for c, _ in columns_of(f, (word, details))]
+                there = f"{columns[-1]} is not null" + (f" and {columns[0]} = '{gone}'" if len(details) > 1 else "")
+                for id in self.column(f"select id from {quoted(table.name)} where {there}"):
+                    notes.unfits.setdefault((table.made, f), {})[id] = i, None
+                self.send(f"update {quoted(table.name)} set {', '.join(f'{c} = null' for c in columns)} where {there}")
 
     def rename_table(self, after, table, new):
         if new.name != table.name:

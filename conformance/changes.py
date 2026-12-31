@@ -125,7 +125,7 @@ class Checks(generate.Checks):
                     self.same(one, last, set(), where)
                     if changed != one.changed:
                         raise Different(f"{where} it changes {changed} rows, not {one.changed}.")
-                elif last.code is None and one.code not in ("converted_twice", "table_in_use"):
+                elif last.code is None and one.code != "converted_twice":
                     raise Different(f"{where} each one works, and together they give {one.code}.")
                 elif one.code is None and last.code not in RUNNING and not can_come_right(part, last.code):
                     raise Different(f"{where} one of them gives {last.code}, and together they work.")
@@ -198,7 +198,7 @@ def can_come_right(change, code):
     """Whether a longer list can put right what a change is refused for by itself. It can drop a table that others point at, or take
     the last field or choice, if more comes after that. And its checks only have to make sense at the end."""
     what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
-    return what in {"table_in_use": ("DropTable",), "bad_rule": ("drop column", "drop value")}.get(code, ()) or \
+    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": ("Create", "add column", "type"), "bad_rule": ("drop column", "drop value")}.get(code, ()) or \
         code in ("unknown_field", "type_mismatch", "bad_value") and what in ("add check", "add column", "type", "Create", "add value", "drop value", "rename value")
 
 

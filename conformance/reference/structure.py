@@ -160,7 +160,7 @@ class Changer:
     def __init__(self, checker):
         self.checker, self.declarer = checker, checker.declarer
         self.fresh = set()      # (table, field) for each field this list added, or has to write again in every row
-        self.owed = {}          # a table this list dropped, to the tables that pointed at it and have to go too
+        self.gone = {}          # what the fields that used a dropped table or type have in its place, to the name it had
         self.places = {}        # (table, text) for each check in this request, to where it is
         self.going = False      # whether there's a list that hasn't ended yet
 
@@ -195,10 +195,11 @@ class Changer:
         """What only has to be right once the list ends, because nobody can see it before that."""
         if not self.going:
             return
-        for gone, tables in self.owed.items():
-            if tables:
-                raise Refused("table_in_use", f"{' and '.join(sorted(tables))} can point at {gone}, so {gone} can't go first.")
         for table in self.schema.tables.values():
+            for f in table.fields.values():
+                for name in filter(self.gone.get, (*f.type.tables, f.enum)):
+                    raise Refused("type_in_use" if name == f.enum else "table_in_use",
+                                  f"{table.name}.{f.name} still uses {self.gone[name]}, so {self.gone[name]} can't go.")
             if not table.fields:
                 raise Refused("bad_rule", f"{table.name} has no fields left, and a table needs one.")
         for name, choices in self.schema.types.items():
@@ -209,7 +210,7 @@ class Changer:
                 raise Refused("bad_rule", f"{table.name}.{f.name} has no choices left, and an enum needs one.")
         for table in self.schema.tables.values():
             table.checks = [self.read(table, said) for _, said in table.checks]
-        self.fresh, self.owed, self.going = set(), {}, False
+        self.fresh, self.going = set(), False
 
     def start(self):
         """Every change works on its own copy, so the steps before it keep the structure they saw."""
@@ -260,14 +261,13 @@ class Changer:
 
     def back_name(self, table, field):
         """The name of the way back through a reference, or through a pair if there's no field."""
-        return next((name for t in self.schema.tables.values() for name, way in t.ways.items()
-                     if way == Way(table, field)), None)
+        ways = [found for t in self.schema.tables.values() for found in t.ways.items()] + [found for _, _, *found in self.declarer.waiting]
+        return next((name for name, way in ways if way == Way(table, field)), None)
 
     def drop_way(self, table, field):
         for other in self.schema.tables.values():
             other.ways = {name: way for name, way in other.ways.items() if way != Way(table, field)}
-        self.declarer.waiting = [(target, at, None, None) if way == Way(table, field) else (target, at, name, way)
-                                 for target, at, name, way in self.declarer.waiting]
+        self.declarer.waiting = [found for found in self.declarer.waiting if found[3] != Way(table, field)]
 
     def move_ways(self, move):
         for other in self.schema.tables.values():
@@ -355,7 +355,7 @@ class Changer:
                             for f in other.fields.values()}
         self.move_ways(lambda way: Way(now(way.table), way.field))
         self.fresh = {(now(name), field) for name, field in self.fresh}
-        self.owed = {now(gone): set(map(now, tables)) for gone, tables in self.owed.items()}
+        self.declarer.finish_waiting(table)     # A reference might have named it already.
 
         def act(work):
             def moved(value):
@@ -692,23 +692,31 @@ class Changer:
         return self.done(e.what)
 
     def drop_type(self, tree):
-        fields = self.known_type(tree.type, tree.type_at)
-        if fields:
-            raise Refused("type_in_use", f"{fields[0][0].name}.{fields[0][1].name} uses {tree.type}.", tree.type_at)
+        fields, left = self.known_type(tree.type, tree.type_at), self.leave(tree.type)
+        for table, f in fields:
+            table.fields[f.name] = replace(f, enum=left)
         del self.schema.types[tree.type]
         return self.done("drop type")
 
     # Tables and indexes
 
+    def leave(self, name):
+        """What a field that used a dropped table or type has in its place. It's only a mistake if it's still there when the list
+        ends. It can't be a name, so another table or type with the same one doesn't bring it back."""
+        left = f"{name} (dropped {len(self.gone) + 1})"
+        self.gone[left] = name
+        return left
+
     def drop_table(self, tree):
         table = self.checker.table(tree.table, tree.table_at)
-        name = table.name
-        self.owed[name] = {other.name for other, f in self.schema.references() if name in f.type.tables}
-        for gone in self.owed:
-            self.owed[gone].discard(name)
-        for field in (*self.schema.tables[name].fields, None):
+        name, left = table.name, self.leave(table.name)
+        for field in (*table.fields, None):
             self.drop_way(name, field)
+        self.declarer.waiting += [(left, 0, back, way) for back, way in table.ways.items()]     # The way back belongs to the field.
         del self.schema.tables[name]
+        for other, f in self.schema.references():
+            tables = tuple(left if target == name else target for target in f.type.tables)
+            other.fields[f.name] = replace(f, type=replace(f.type, tables=tables))
         self.fresh = {found for found in self.fresh if found[0] != name}
 
         def act(work):
@@ -716,9 +724,10 @@ class Changer:
             if rows and not tree.sure:
                 raise Refused("loses_data", f"{name} has {len(rows)} rows. Say drop table {name} with data if you want to lose them.")
             del work.state.rows[name], work.state.used[name]
-            for left in work.state.rows.values():
-                for row in left.values():       # Another table with this name wouldn't be the same one.
+            for rows in work.state.rows.values():
+                for row in rows.values():       # Another table with this name wouldn't be the same one.
                     row.update({f: Unfit(v.change) for f, v in row.items() if isinstance(v, Unfit) and v.was and v.was.table == name})
+                    row.update({f: Unfit(work.owing.change) for f, v in row.items() if isinstance(v, Ref) and v.table == name})
             work.gone = {ref for ref in work.gone if ref.table != name}
         return self.done("drop table", act)
 

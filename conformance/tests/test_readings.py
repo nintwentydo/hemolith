@@ -201,6 +201,9 @@ class Readings(StructureReadings, Case):
         self.gives("select count(eggs) as a, first_egg.hen.n as b from Hen", [[1, 1]])
         self.gives("select count(layer) as a from Egg", [[1]])
         self.refuses("unknown_table", "create table A (b references B optional)", "create table A (b references B optional); select number from Item")
+        self.works("create table A (b references B optional inverse bs); drop table A")
+        self.works("create table A (n int, b references B optional inverse bs); alter table A drop column b")
+        self.works("create table C (b references B optional inverse bs); alter table A rename to B")
 
     def test_row_id(self):
         self.gives(f"select id from Customer where id != '{ANA}' order by id desc", [[CY], [BO]])
