@@ -67,7 +67,7 @@ pub shareable service Management {
     /// Returning means that it's saved, and that [[Database.allowed]] and [[Database.run]] find it. Failing works
     /// as in [[Management.save_users]], but the server doesn't try to put anything back. After `maybe_done`, this,
     /// [[Management.remove_database]] and [[Management.databases]] have to fail until the layer has made certain what's
-    /// on the disk. Requests that use a database can go on.
+    /// on the disk. Requests that use a database can go on, but nobody may be told that the new one isn't there.
     fn create_database(name: str) fails { hemolith.wire.Error }
 
     /// Removes a database and everything in it.

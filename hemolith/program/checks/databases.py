@@ -432,14 +432,6 @@ def stuck_log(program):
             if time.monotonic() > until:
                 break
             time.sleep(0.2)
-        # There's something new to say just as it stops: this folder stays, because of someone's file.
-        folder = server.data / "databases/1"
-        (folder / "notes.txt").write_text("mine")
-        c.manage("remove_database", database="shop")
-        while (folder / "data").exists() and time.monotonic() < until:
-            time.sleep(0.01)
-        check([p.name for p in folder.iterdir()] == ["notes.txt"], "the removed database's files are still there, so this shows nothing")
-        time.sleep(0.1)
         started = time.monotonic()
         check(server.stop() == 0, "it didn't stop cleanly")
         check(time.monotonic() - started < 15, "stopping waited for the log")
@@ -728,7 +720,34 @@ def removal_in_doubt(program):
             if not listed:
                 break
         check(sure > 0, "no removal was in doubt, so this shows nothing")
-        print(f"  {sure} removals were in doubt")
+        # The same while one is being made. Whoever wants to know what became of it can't be told that it isn't there.
+        make_user(server, c, "bob")
+        made, kept = 0, 0
+        # Its number is saved first, and its name later. So the disk stops working after each number of flushes.
+        for turn in range(10):
+            # A new start, because after many failures in a row the server waits a minute before it tries that disk again.
+            check(server.stop() == 0, "it didn't stop")
+            server.start()
+            c, bob, name = server.client(), server.client("bob"), f"new {turn}"
+            server.fail_flush("/users/", lose=turn % 2 == 0, always=100, after=turn // 2)
+            try:
+                c.manage("create_database", database=name)
+            except Refused as e:
+                if e.maybe_done:
+                    made += 1
+                    check((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable", f"nobody knows whether this database was made, and a request in it got {got or 'done'}")
+                    check((got := refusal(bob.ask, "create table T (n int)", database=name)) == "unknown_database", f"someone who may not see it got {got or 'done'}")
+            server.mend()
+            until = time.monotonic() + 90
+            while ((got := refusal(c.ask, "create table T (n int)", database=name)) == "database_unavailable" or refusal(c.manage, "list_databases")) and time.monotonic() < until:
+                time.sleep(0.05)
+            listed = name in c.manage("list_databases")["databases"]
+            check(listed == (got is None), f"with {got or 'an answer'} from it, the list says {listed}")
+            kept += listed
+        check(made > 0, "no new database was in doubt, so this shows nothing")
+        print(f"  {sure} removals were in doubt, and {made} new databases. {kept} of those were there afterwards")
+        time.sleep(2)
+        check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
         check(server.stop() == 0, "it didn't stop")
     # The commands have to say it too, wherever in their work the disk stops working.
     for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):

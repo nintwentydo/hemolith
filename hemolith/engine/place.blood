@@ -88,7 +88,7 @@ linear struct Place {
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
-    /// The disk failed while its removal was being saved, so it may be gone at the next start. Nobody can use it until that's certain.
+    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
     is_in_doubt: bool,
     is_claimed: bool,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
@@ -102,7 +102,7 @@ fn Place.new(number: u32, name: str) -> Place {
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
 fn Place.why_shut(p: Place) -> Option<Health> {
-    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being removed, so nobody knows yet whether it still exists")) }
+    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being made or removed, so nobody knows yet whether it exists")) }
     if p.health != .Fine { return .Some(p.health.clone()) }
     if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
 }

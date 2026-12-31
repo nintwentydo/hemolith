@@ -247,7 +247,7 @@ fn Engine.fit_places(e: Engine) {
             let at: Option<u64> = .None
             for i in 0..all.len_linear() { if all[i].number == d.number { at = .Some(i) } }
             if at is .Some(i) {
-                all[i].is_in_doubt = false
+                if all[i].is_in_doubt { all[i].is_in_doubt = false; all[i].next_look = 0 }
                 if d.stage == .Ready { all[i].is_removed = false } else { gone(mut all[i]) }
             } else {
                 let p = Place.new(d.number, d.name)
@@ -359,8 +359,15 @@ priv fn Engine.give_name(e: Engine, move p: Prepared, name: str) needs { std.sys
             e.keep_prepared(Prepared { number, id, opened: move opened })
             fail why
         }
-        // `be_sure` finds out whether it's there, and opens it or has its files deleted. If the list doesn't know it, its files stay.
+        // `be_sure` finds out whether it's there. Then a keeper opens it or deletes its files, and until then it leaves them alone. If the
+        // list doesn't know it, its files stay.
         close_opened(move opened)
+        if why is .MaybeSaved {
+            let place = Place.new(number, name)
+            place.is_in_doubt = true
+            place.next_look = std.u64.MAX
+            e.places.all.with { mut all => all.push_linear(move place) }
+        }
         e.is_made(number)
         fail why
     }
