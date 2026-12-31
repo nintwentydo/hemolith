@@ -11,6 +11,7 @@ priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u
         with_conn(move fd, shared) { fd, mut c =>
             c.thread = number
             c.login_by = std.sys.Clock.now() + shared.settings.login_time_ms * MS
+            note_socket(shared.progress[number], fd)
             while one_request(fd, mut c, shared) {}
         }
         shared.open.fetch_sub(1, .AcqRel)

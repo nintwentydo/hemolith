@@ -112,7 +112,7 @@ func run(command string, args []string) error {
 	if command == "settings" || command == "rules" || command == "readback" { // these only do a few quick things
 		defer new(answers).watch(command)()
 	}
-	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk})
+	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk, Timed: command == "time"})
 	if err != nil {
 		return err
 	}

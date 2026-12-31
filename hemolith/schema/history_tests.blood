@@ -43,6 +43,18 @@ priv fn Picker.enum_field(mut p: Picker, s: Schema) -> Option<(str, str)> {
     .Some(found[p.pick(found.len())].clone())
 }
 
+/// A text field, with or without a text index, if there is one.
+priv fn Picker.text_field(mut p: Picker, s: Schema, has_index: bool) -> Option<(str, str)> {
+    let found: Vec<(str, str)> = []
+    for i in 0..s.tables.len() {
+        for f in s.tables[i].fields {
+            if f.kind is .Text && s.tables[i].text_index(f.slot).is_some() == has_index { found.push((s.tables[i].name.clone(), f.name.clone())) }
+        }
+    }
+    if found.is_empty() { return .None }
+    .Some(found[p.pick(found.len())].clone())
+}
+
 priv fn Picker.texts(mut p: Picker) -> Vec<str> {
     let texts: Vec<str> = []
     for _ in 0..1 + p.pick(4) {
@@ -53,8 +65,9 @@ priv fn Picker.texts(mut p: Picker) -> Vec<str> {
 }
 
 priv fn Picker.kind(mut p: Picker, s: Schema) -> NewType {
-    match p.pick(16) {
+    match p.pick(17) {
         0 => .Text,
+        16 => .Vector { length: 1 + p.pick(4).to_u32(), measure: p.measure() },
         1 => .Bool,
         2 => .Bytes,
         3 => .Json,
@@ -74,6 +87,14 @@ priv fn Picker.kind(mut p: Picker, s: Schema) -> NewType {
             }
             .Reference(names)
         },
+    }
+}
+
+priv fn Picker.measure(mut p: Picker) -> hemolith.value.Measure {
+    match p.pick(3) {
+        0 => .Cosine,
+        1 => .Euclidean,
+        _ => .Dot,
     }
 }
 
@@ -109,6 +130,7 @@ priv fn Picker.constant(mut p: Picker, kind: NewType) -> hemolith.value.Value {
         .Time => .Time(p.pick(86_400_000_000).to_i64()),
         .Timestamp => .Timestamp(p.pick(1_000_000).to_i64()),
         .Reference(_) => .Missing,
+        .Vector { length, .. } => .Vector(Vec.filled(length.to_u64(), 0.5f32)),
     }
 }
 
@@ -165,12 +187,18 @@ priv fn Picker.two_links(mut p: Picker, s: Schema, table: str) -> Option<(str, s
     .Some((names[first].clone(), names[second].clone()))
 }
 
-priv const CHANGE_KINDS: u64 = 26
+priv const CHANGE_KINDS: u64 = 28
 
 /// A change of one kind. It often makes sense, and sometimes doesn't.
 priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
     let table = p.table(s)
     let name = p.field(s, table)
+    if (kind is 26 | 27) && p.pick(4) > 0 {
+        if p.text_field(s, kind == 27) is .Some((its_table, its_field)) {
+            table = its_table.clone()
+            name = its_field.clone()
+        }
+    }
     if (kind is 7 | 10 | 23 | 24) && p.pick(2) == 0 {
         if p.enum_field(s) is .Some((its_table, its_field)) {
             table = its_table.clone()
@@ -217,6 +245,8 @@ priv fn Picker.change(mut p: Picker, s: Schema, kind: u64) -> Change {
         21 => .CreateType { name: p.name(), choices: p.texts() },
         22 => if p.pick(2) == 0 { .DropType(p.enum_named(s)) } else { .RenameType { name: p.enum_named(s), to: p.name() } },
         23 => .AddChoice { of: if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }, choice: TEXTS[p.pick(6)].clone() },
+        26 => .CreateTextIndex { table, name: if p.pick(2) == 0 { .Some(p.name()) } else { .None }, field: name },
+        27 => .DropTextIndex { table, field: name },
         25 => .SetPairInverse { table: p.two_way(s) ?? table, inverse: if p.pick(3) == 0 { .None } else { .Some("back_${p.pick(4)}") } },
         _ => {
             let of: EnumName = if p.pick(2) == 0 { .Named(p.enum_named(s)) } else { .On { table, field: name } }
@@ -289,6 +319,7 @@ priv fn Picker.row(mut p: Picker, s: Schema, t: Table) -> Kept fails { hemolith.
             .Time => .Time(p.pick(86_400_000_000).to_i64()),
             .Timestamp => .Timestamp(p.pick(1_000_000_000).to_i64()),
             .Reference(targets) => .Reference(hemolith.value.RowRef { table: targets[p.pick(targets.len())], id: std.Uuid { hi: p.pick(1_000_000), lo: p.pick(1_000_000) } }),
+            .Vector { length, .. } => .Vector([(p.pick(9) + 1).to_f32() / 4.0f32 for _ in 0..length]),
         }
         if f.optional && p.pick(3) == 0 { v = .Missing }
         cells.push(Cell { field: f.name.clone(), shows: shown(s, v) })
@@ -441,6 +472,7 @@ priv fn note_numbers(s: Schema, mut ledger: std.Map<str, str>, mut gone: std.Map
             notes.push(("tree ${t.uniques[j].number}", "unique ${t.number} ${slots_text(t.uniques[j].fields)} $either"))
         }
         for j in 0..t.indexes.len() { notes.push(("tree ${t.indexes[j].number}", "index ${t.number} ${t.indexes[j].fields[0].slot} ${t.indexes[j].fields[0].descending}")) }
+        for j in 0..t.text_indexes.len() { notes.push(("tree ${t.text_indexes[j].number}", "text index ${t.number}.${t.text_indexes[j].field}")) }
     }
     let here: std.Map<str, bool> = std.Map.new()
     for i in 0..notes.len() {
@@ -632,6 +664,33 @@ test "damaged bytes are refused, or are another good schema" (seed: u64) {
         assert (try load(longer)).is_err()
     }
     assert refused > 1000 && broken_rule > 500 && accepted > 100
+}
+
+test "every byte that says something about a vector or a text index is checked" {
+    let made: Vec<Change> = [.CreateTable(NewTable {
+        name: "notes",
+        fields: [
+            NewField { name: "title", kind: .Text },
+            NewField { name: "body", kind: .Text, optional: true },
+            NewField { name: "a", kind: .Vector { length: 2, measure: .Cosine } },
+            NewField { name: "b", kind: .Vector { length: 3, measure: .Euclidean }, optional: true },
+            NewField { name: "c", kind: .Vector { length: 16_000, measure: .Dot }, optional: true },
+        ],
+    }), .CreateTextIndex { table: "notes", name: .None, field: "title" }, .CreateTextIndex { table: "notes", name: .Some("words"), field: "body" }]
+    let good = save(apply(Schema.new(), made, 0)?.schema)?
+    let accepted: u64 = 0
+    for at in 0..good.len() {
+        for b in 0u64..256 {
+            let bytes = good.clone()
+            bytes[at] = b.to_u8()
+            let .Ok(back) = try load(bytes) else { continue }
+            // It's another good schema, so it says exactly these bytes.
+            assert save(back)? == bytes
+            accepted += 1
+        }
+    }
+    // The bytes that weren't changed are fine, and so are other names, measures and lengths.
+    assert accepted > good.len() + 500
 }
 
 priv fn Picker.damage(mut p: Picker, good: Vec<u8>) -> Vec<u8> {
@@ -874,6 +933,7 @@ priv fn Model.make(mut m: Model, change: Change, at: u64) {
         // None of these change what a row shows.
         .SetDefault { .. } | .SetOnDelete { .. } | .SetInverse { .. } | .AddUnique { .. } | .AddCheck { .. } | .DropRule { .. } => {},
         .SetEnds { .. } | .SetPairInverse { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
+        .CreateTextIndex { .. } | .DropTextIndex { .. } => {},
         .ExpectTable(_) => {},
     }
 }
@@ -923,6 +983,13 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
                 for j in 0..t.indexes.len() { if t.indexes[j].number == index { there = true } }
                 if !there || index < old.next_number { return "an index that isn't new" }
                 if !(changes[step.change] is .CreateIndex { .. } | .AddField { .. } | .SetType { .. }) { return "an index with the wrong change" }
+            },
+            .BuildText { index } => {
+                builds += 1
+                let there = false
+                for j in 0..t.text_indexes.len() { if t.text_indexes[j].number == index { there = true } }
+                if !there || index < old.next_number { return "a text index that isn't new" }
+                if !(changes[step.change] is .CreateTextIndex { .. }) { return "a text index with the wrong change" }
             },
             .BuildUnique { index } => {
                 builds += 1
@@ -983,6 +1050,7 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
         for j in 0..t.fields.len() { if t.fields[j].index is .Some(number) { if number >= old.next_number { wanted += 1 } } }
         for j in 0..t.indexes.len() { if t.indexes[j].number >= old.next_number { wanted += 1 } }
         for j in 0..t.uniques.len() { if t.uniques[j].number >= old.next_number { wanted += 1 } }
+        for j in 0..t.text_indexes.len() { if t.text_indexes[j].number >= old.next_number { wanted += 1 } }
     }
     if moved != rewrites { return "a rewrite too many" }
     if builds != wanted { return "a new index that isn't built" }
@@ -1127,17 +1195,17 @@ test "the steps for a list do what its changes say, one at a time" (seed: u64) {
             // Everything it made was paid for. What it took is enough, and one less isn't.
             let left = u64.MAX
             let d = new_draft(s, 777, left)
-            make_each(mut d, s, changes)?
+            make_each(mut d, s, changes) { true }?
             let things = d.notes.len() + d.numbered.len() + applied.steps.len()
-            apply_within(s, changes, 777, mut left)?
+            apply_within(s, changes, 777, mut left) { true }?
             let used = u64.MAX - left
             assert used >= things * UNITS_PER_THING
             let enough = used
-            assert (try apply_within(s, changes, 777, mut enough)).is_ok() && enough == 0
+            assert (try apply_within(s, changes, 777, mut enough) { true }).is_ok() && enough == 0
             assert (used > 0) == !changes.is_empty()
             if used > 0 {
                 let short = used - 1
-                assert (try apply_within(s, changes, 777, mut short)) is .Err(Error { kind: .TooMuchWork, .. }) && short == 0
+                assert (try apply_within(s, changes, 777, mut short) { true }) is .Err(Error { kind: .TooMuchWork, .. }) && short == 0
             }
             let m = model_of(s, rows)
             for i in 0..changes.len() { m.make(changes[i], i) }
@@ -1193,4 +1261,104 @@ test "the steps for a list do what its changes say, one at a time" (seed: u64) {
 priv fn has_rows(rows: Vec<Kept>, table: u32) -> bool {
     for i in 0..rows.len() { if rows[i].table == table { return true } }
     false
+}
+
+/// A change about text indexes and the fields they're on, or about vectors.
+priv fn Picker.text_change(mut p: Picker, s: Schema) -> Change {
+    let table = p.table(s)
+    let name = p.field(s, table)
+    let texts: Vec<(str, str, bool)> = []
+    for i in 0..s.tables.len() {
+        for f in s.tables[i].fields { if f.kind is .Text { texts.push((s.tables[i].name.clone(), f.name.clone(), s.tables[i].text_index(f.slot).is_some())) } }
+    }
+    if !texts.is_empty() && p.pick(8) > 0 {
+        let (its_table, its_field, _) = texts[p.pick(texts.len())].clone()
+        table = its_table
+        name = its_field
+    }
+    let label: Option<str> = if p.pick(2) == 0 { .Some("t_${p.pick(4)}") } else { .None }
+    match p.pick(12) {
+        0 | 1 | 2 | 3 => .CreateTextIndex { table, name: label, field: name },
+        4 => .DropTextIndex { table, field: name },
+        5 => .DropIndex(.Named("t_${p.pick(4)}")),
+        6 => .CreateIndex { table, index: NewIndex { name: label, fields: [NewIndexField { name }] } },
+        7 => .DropField { table, field: name },
+        8 => .RenameField { table, field: name, to: p.name() },
+        9 => .SetType { table, field: name, kind: if p.pick(2) == 0 { .Text } else { .Json } },
+        10 => .AddField { table, field: NewField { name: p.name(), kind: .Vector { length: 1 + p.pick(4).to_u32(), measure: if p.pick(2) == 0 { .Cosine } else { .Dot } }, optional: true } },
+        _ => .AddField { table, field: NewField { name: p.name(), kind: .Text, optional: true, default: if p.pick(2) == 0 { .None } else { .Some(.Value(.Text("x"))) } } },
+    }
+}
+
+test "text indexes and vectors last through any changes" (seed: u64) {
+    let p = Picker { rng: std.rand.Rng { state: seed } }
+    let built: u64 = 0
+    let dropped: u64 = 0
+    let refused: std.Map<str, u64> = std.Map.new()
+    let vectors: u64 = 0
+    for _ in 0..70 {
+        let s = Schema.new()
+        let rows: Vec<Kept> = []
+        let ledger: std.Map<str, str> = std.Map.new()
+        let gone: std.Map<str, bool> = std.Map.new()
+        for _ in 0..60 {
+            if s.tables.len() > 0 && p.pick(2) == 0 {
+                let t = s.tables[p.pick(s.tables.len())]
+                rows.push(p.row(s, t)?)
+            }
+            let changes: Vec<Change> = []
+            for _ in 0..1 + p.pick(3) {
+                changes.push(if s.tables.len() < 2 { p.change(s, 0) } else if p.pick(3) == 0 { p.change(s, p.pick(CHANGE_KINDS)) } else { p.text_change(s) })
+            }
+            let applied = match (try apply(s, changes, 777)) {
+                .Ok(a) => a,
+                .Err(e) => {
+                    assert e.code() != "impossible" && !e.message().is_empty()
+                    let before = refused.lookup_str(e.code()) ?? 0
+                    refused.insert(e.code(), before + 1)
+                    continue
+                },
+            }
+            let m = model_of(s, rows)
+            for i in 0..changes.len() { m.make(changes[i], i) }
+            assert !m.confused
+            assert fault_in(s, applied, changes, m) == ""
+            for step in applied.steps { if step.work is .BuildText { .. } { built += 1 } }
+            if text_count(applied.schema) < text_count(s) { dropped += 1 }
+            let next = rows.clone()
+            if !carry_out(s, applied.schema, applied.steps, mut next) { continue }
+            let bytes = save(applied.schema)?
+            let .Ok(back) = try load(bytes) else { assert false; return }
+            assert save(back)? == bytes
+            assert print(back)? == print(applied.schema)?
+            assert text_count(back) == text_count(applied.schema)
+            // An index is on the same field as before, whatever the field is called now.
+            for t in back.tables {
+                for x in t.text_indexes {
+                    assert t.field(x.field) is .Some(f) && f.kind is .Text
+                    if s.table(t.number) is .Some(was) {
+                        for y in was.text_indexes { if y.number == x.number { assert y.field == x.field && y.name == x.name } }
+                    }
+                }
+                for f in t.fields { if f.kind is .Vector { .. } { vectors += 1 } }
+            }
+            s = back
+            // The rows are still what they were, but the names in the cells aren't followed here.
+            rows = next
+            for i in 0..rows.len() {
+                let cells = cells_of(s, rows[i])
+                assert !cells.is_empty()
+                rows[i].cells = cells
+            }
+            assert note_numbers(s, mut ledger, mut gone)
+        }
+    }
+    assert built > 20 && dropped > 20 && vectors > 100
+    for code in ["index_twice", "index_taken", "not_text", "field_in_use", "unknown_index", "cannot_convert"] { std.test.assert_eq(code, (refused.lookup_str(code) ?? 0) > 0, true) }
+}
+
+priv fn text_count(s: Schema) -> u64 {
+    let n: u64 = 0
+    for t in s.tables { n += t.text_indexes.len() }
+    n
 }

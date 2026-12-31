@@ -201,6 +201,21 @@ pub fn AnswerWriter.float(mut w: AnswerWriter, x: f64) fails { Error } {
     w.count()?
 }
 
+/// In a column of `vector(3)`, it has to have exactly three numbers. Each goes as the shortest decimal that gives its
+/// 32-bit float.
+pub fn AnswerWriter.vector(mut w: AnswerWriter, numbers: [f32]) fails { Error } {
+    w.check(.Vector)?
+    if w.place() is .Some(.Vector(length)) {
+        if numbers.len() != length.to_u64() { fail broken("a vector is the wrong length for its column") }
+    }
+    // Not in `scratch`, which nobody counts. That would keep room for the longest vector until the answer ends.
+    let text: Vec<u8> = []
+    hemolith.value.push_vector(mut text, numbers) catch { hemolith.value.Error { .. } => fail broken("a vector has something in it that isn't a number") }
+    w.comma()
+    w.out.push_bytes(text)
+    w.count()?
+}
+
 /// Days since 1970-01-01.
 pub fn AnswerWriter.date(mut w: AnswerWriter, days: i32) fails { Error } {
     w.check(.Date)?
@@ -278,6 +293,7 @@ pub fn AnswerWriter.value(mut w: AnswerWriter, v: hemolith.value.Value) fails { 
         .Timestamp(x) => w.timestamp(x)?,
         .Enum(_) => fail broken("an enum's choice needs its name"),
         .Reference(_) => fail broken("a reference needs its row's ID, and maybe its table"),
+        .Vector(x) => w.vector(x)?,
     }
 }
 

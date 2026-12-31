@@ -1,0 +1,292 @@
+/// Text indexes after any mix of changes, and random searches with shortcuts and without.
+///
+/// After each request, every text index is built again from the rows, and every entry and count compared. A row
+/// that isn't in an index is a row that nobody finds, with nothing said.
+namespace hemolith.run
+
+priv const PAGES: str = "
+    create table Writer (name text unique, bio text optional);
+    create table Page (code int unique check (code >= 0), title text, body text optional, writer references Writer optional inverse pages on delete cascade, boss references Page optional on delete set null, spot vector(2) optional, place vector(2, euclidean) optional);
+    create index on Page (title);
+    create text index on Page (body);
+    create text index bios on Writer (bio);"
+
+priv const TYPED: [str; 20] = ["fox", "Fox", "FOX", "dog", "quick", "the", "SKU-1042", "sku1042", "sku", "1042", "東京都", "東京", "京都", "brûlée", "brulee", "don't", "!!", "a-b-c", "ab", "fox"]
+
+priv fn typed_words(mut d: PlainDice, least: u64, most: u64) -> str {
+    let out = ""
+    for i in 0..least + pick(mut d, most - least + 1) {
+        if i > 0 { out.push(any_of(mut d, [" ", " ", " ", "-", ", "])) }
+        out.push(any_of(mut d, TYPED).replace("'", "''"))
+    }
+    out
+}
+
+/// Words for a search. It always has some, or the request would be refused.
+priv fn asked_words(mut d: PlainDice) -> str { "${any_of(mut d, ["fox", "dog", "quick", "sku 1042", "京", "東京都", "brulee", "a b", "nothing"])} ${if chance(mut d, 50) { typed_words(mut d, 0, 2) } else { "" }}" }
+
+priv fn any_body(mut d: PlainDice) -> str { if chance(mut d, 12) { "null" } else { "'${typed_words(mut d, 0, 7)}'" } }
+
+priv fn any_spot(mut d: PlainDice) -> str { "'[${pick(mut d, 5)}, ${1 + pick(mut d, 3)}]'" }
+
+priv fn new_page(mut d: PlainDice) -> str {
+    let more = ""
+    if chance(mut d, 50) { more = "$more, writer = one(Writer where name = 'w${pick(mut d, 4)}')" }
+    if chance(mut d, 40) { more = "$more, boss = one(Page where code = ${pick(mut d, 60)})" }
+    if chance(mut d, 70) { more = "$more, spot = ${any_spot(mut d)}, place = ${any_spot(mut d)}" }
+    "insert into Page set code = ${pick(mut d, 60)}, title = '${typed_words(mut d, 1, 2)}', body = ${any_body(mut d)}$more"
+}
+
+priv fn change_pages(mut d: PlainDice) -> str {
+    match pick(mut d, 13) {
+        0 | 1 | 2 | 3 => new_page(mut d),
+        4 => "insert into Writer set name = 'w${pick(mut d, 4)}', bio = ${any_body(mut d)}",
+        5 => "update Page set body = ${any_body(mut d)} where code < ${pick(mut d, 60)}",
+        6 => "update Page set body = title, title = 'moved' where ${page_test(mut d, 1)}",
+        7 => "update Writer set bio = ${any_body(mut d)} where name = 'w${pick(mut d, 4)}'",
+        8 => "delete from Page where code = ${pick(mut d, 60)}",
+        9 => "delete from Page where ${page_test(mut d, 1)} and code > 40",
+        10 => "delete from Writer where name = 'w${pick(mut d, 4)}'",
+        // These go wrong after something has changed, more often than not.
+        11 => "update Page set code = code - 9 where ${page_test(mut d, 1)}",
+        _ => "update Page set code = 100 / (code - 7) where code > ${pick(mut d, 60)}",
+    }
+}
+
+priv fn change_the_indexes(mut d: PlainDice) -> str {
+    any_of(mut d, [
+        "drop text index on Page (body)", "create text index on Page (body)", "create text index titles on Page (title)", "drop index titles",
+        "alter table Page add column more text optional", "alter table Page drop column more with data", "alter table Page rename column title to head",
+        "alter table Page rename column head to title", "create table Extra (words text); create text index on Extra (words); insert into Extra set words = 'a fox'",
+        "drop table Extra with data", "drop index bios", "create text index bios on Writer (bio)",
+    ])
+}
+
+/// One to three changes, which happen together or not at all.
+priv fn random_change(mut d: PlainDice, structures: bool) -> str {
+    let all: Vec<str> = []
+    for _ in 0..1 + pick(mut d, 3) { all.push(if structures && chance(mut d, 25) { change_the_indexes(mut d) } else { change_pages(mut d) }) }
+    std.text.join(all, "; ")
+}
+
+priv fn text_test(mut d: PlainDice) -> str { "${any_of(mut d, ["matches", "matches", "matches_all"])}(body, '${asked_words(mut d)}')" }
+
+priv fn page_test(mut d: PlainDice, depth: u64) -> str {
+    if depth > 0 && chance(mut d, 60) {
+        let (a, b) = (page_test(mut d, depth - 1), page_test(mut d, depth - 1))
+        return any_of(mut d, ["$a and $b", "$a and $b", "($a or $b)", "not ($a)", "not ($a) and $b"])
+    }
+    match pick(mut d, 12) {
+        0 | 1 | 2 | 3 | 4 => text_test(mut d),
+        5 => "score(body, '${asked_words(mut d)}') > 0.${pick(mut d, 10)}",
+        6 => "code < ${pick(mut d, 60)}",
+        7 => "writer.name = 'w${pick(mut d, 4)}'",
+        8 => "matches(writer.bio, '${asked_words(mut d)}')",
+        9 => any_of(mut d, ["body is null", "boss is not null", "title = 'fox'", "matches(boss.body, 'fox dog')"]),
+        10 => "distance(place, ${any_spot(mut d)}) < ${1 + pick(mut d, 4)}",
+        // This can fail, so no shortcut can leave out the row it fails on.
+        _ => "1 / (code - ${pick(mut d, 60)}) >= 0",
+    }
+}
+
+priv fn ask_pages(mut d: PlainDice) -> str {
+    let filter = page_test(mut d, 2)
+    if chance(mut d, 40) { filter = "${text_test(mut d)} and $filter" }
+    let words = asked_words(mut d)
+    let few: str = if chance(mut d, 50) { " limit ${1 + pick(mut d, 9)}${if chance(mut d, 30) { " offset ${pick(mut d, 4)}" } else { "" }}" } else { "" }
+    match pick(mut d, 9) {
+        0 | 1 | 2 => "select code, score(body, '$words') as s from Page where $filter order by ${any_of(mut d, ["s desc", "score(body, '$words') desc", "s desc, code", "s"])}$few",
+        // Nothing sorts these, so they have to come in the order that they were added.
+        3 => "select code, title from Page where $filter$few",
+        4 => "select code, distance(place, ${any_spot(mut d)}) as far, distance(spot, ${any_spot(mut d)}) as turn from Page where $filter order by ${any_of(mut d, ["far", "turn", "far desc"])}$few",
+        5 => "select matches(body, '$words') as m, count(*) as n, max(score(body, '$words')) as s, avg(code) as c from Page where $filter group by matches(body, '$words') order by m",
+        6 => "select name, count(pages where $filter) as n, list(code from pages where ${text_test(mut d)} order by code) as codes from Writer where bio is null or matches(bio, '$words') order by name",
+        7 => "select count(*) as n, sum(code) as c from Page where $filter",
+        _ => "select code from Page where exists(Page as other where matches(other.body, '$words') and other.code < code) and $filter order by code$few",
+    }
+}
+
+// --- An index next to one built again ---
+
+/// Every entry of every text index has to be there in an index built from the rows, and the other way round.
+/// Gives how many entries there were.
+priv fn check_text_indexes(store: MemoryStore) -> u64 needs { std.sys.Clock } fails { ReadError, hemolith.search.Error } {
+    let schema = store.schema()
+    let seen: u64 = 0
+    provide { Tables.InMemory(store) } {
+        for t in schema.tables() {
+            for x in t.text_indexes {
+                let built = built_again(t, x.field)?
+                let batch = EntryBatch.new()
+                let from: Vec<u8> = []
+                let at: u64 = 0
+                while true {
+                    batch.reset(7, 10_000)
+                    let more = Rows.text_range(x.number, KeyRange { from: from.clone(), to: .None }, mut batch)?
+                    for i in 0..batch.len() {
+                        assert at < built.entries().len()
+                        let wanted: view hemolith.search.Entry = built.entries()[at]
+                        assert std.bytes.eq(batch.key(i), wanted.key)
+                        assert batch.value(i) is .Some(value) && std.bytes.eq(value, wanted.value)
+                        at += 1
+                    }
+                    if !more { break }
+                    // The first key after the last one.
+                    from = batch.key(batch.len() - 1).to_vec()
+                    from.push(0)
+                }
+                assert at == built.entries().len()
+                seen += at
+            }
+        }
+    }
+    seen
+}
+
+priv fn built_again(t: hemolith.schema.Table, slot: u16) -> hemolith.search.MemoryIndex needs { Rows } fails { ReadError, hemolith.search.Error } {
+    let index = hemolith.search.MemoryIndex.new()
+    let .Some(f) = t.field(slot) else { return index }
+    let batch = RowBatch.new()
+    let after: Option<u64> = .None
+    while true {
+        batch.reset(100, 1_000_000)
+        let more = Rows.scan(t.number, after, mut batch)?
+        for i in 0..batch.len() {
+            after = .Some(batch.number(i))
+            let .Some(row) = hemolith.value.Row.open(batch.row(i)) else { continue }
+            let text: Option<str> = match row.value(slot.to_u64(), f.kind) {
+                .Here(.Text(own)) => .Some(own),
+                // The row is older than the field, so it has what the field started with.
+                .NotYet => if f.before is .Text(start) { .Some(start.clone()) } else { .None },
+                _ => .None,
+            }
+            if text is .Some(found) {
+                let words = hemolith.search.count_words(found)
+                index.apply(hemolith.search.index_changes(batch.number(i), .None, .Some(words)))?
+            }
+        }
+        if !more { break }
+    }
+    index
+}
+
+/// What happened, so that a test can tell it wasn't about nothing.
+@derive(Copy)
+priv struct PageTally { changed: u64, refused: u64, entries: u64, by_words: u64, found: u64, asked: u64 }
+
+priv fn no_page_tally() -> PageTally { PageTally { changed: 0, refused: 0, entries: 0, by_words: 0, found: 0, asked: 0 } }
+
+priv fn count_change(mut n: PageTally, said: str) { if said.starts_with("changed") { n.changed += 1 } else { n.refused += 1 } }
+
+test "a text index has the words that older rows started with" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int); insert into T set n = 1; alter table T add column t text default 'cat mug'; create text index on T (t); insert into T set n = 2, t = 'dog'")?
+        defer MemoryStore.release(move store)
+        assert say(store, "select n from T where matches(t, 'cat')", Params.new(), anything) == "changed 0 n | 1"
+        let both = check_text_indexes(store)?
+        // What it started with stays the same when later rows start with something else.
+        assert say(store, "alter table T alter column t set default 'sea'", Params.new(), anything) == "changed 0 "
+        assert check_text_indexes(store)? == both
+        assert say(store, "update T set t = 'dog' where n = 1", Params.new(), anything) == "changed 1 "
+        assert check_text_indexes(store)? < both
+    }
+}
+
+test "a text index always agrees with its rows" (seed: u64) {
+    let tally = no_page_tally()
+    keep_changing(seed, 60, mut tally)?
+}
+
+priv fn keep_changing(seed: u64, requests: u64, mut tally: PageTally) fails { ReadError, hemolith.search.Error } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(PAGES)?
+        defer MemoryStore.release(move store)
+        let d = PlainDice { state: seed }
+        for i in 0..requests {
+            let text = random_change(mut d, i > 10)
+            let said = say(store, text, Params.new(), anything)
+            if said.starts_with("not read") || said.starts_with("damaged") { dbg("$text\n  $said") }
+            assert !said.starts_with("not read") && !said.starts_with("damaged")
+            count_change(mut tally, said)
+            tally.entries += check_text_indexes(store)?
+        }
+    }
+}
+
+test "finding rows by their words never changes an answer" (seed: u64) {
+    let tally = no_page_tally()
+    keep_asking(seed, 25, mut tally)?
+}
+
+priv fn keep_asking(seed: u64, requests: u64, mut tally: PageTally) fails { ReadError } {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let with = store_with(PAGES)?
+        defer MemoryStore.release(move with)
+        let without = store_with(PAGES)?
+        defer MemoryStore.release(move without)
+        let d = PlainDice { state: seed * 3 + 1 }
+        for _ in 0..30u64 {
+            let text = change_pages(mut d)
+            assert say(with, text, Params.new(), anything) == say(without, text, Params.new(), anything)
+        }
+        for i in 0..requests {
+            // An answer can come after changes in the same request. It has to see them.
+            let text = if i % 4 == 0 { "${random_change(mut d, false)}; ${ask_pages(mut d)}" } else { ask_pages(mut d) }
+            let request = hemolith.query.parse(text) catch { e => {
+                dbg("$text\n${e.message}")
+                assert false
+                return
+            } }
+            let one = say(with, text, Params.new(), anything)
+            let two = say_plainly(without, request, text, Params.new())
+            if one != two { dbg("$text\n$one\n$two") }
+            assert one == two
+            assert saved_rows(with, ["Page", "Writer"])? == saved_rows(without, ["Page", "Writer"])?
+            count_change(mut tally, one)
+            tally.asked += 1
+            if one.contains(" | ") { tally.found += 1 }
+            if how_found(with, request, text).contains("from the text index") { tally.by_words += 1 }
+        }
+    }
+}
+
+priv fn how_found(store: MemoryStore, request: hemolith.query.Request, text: str) -> str needs { std.sys.Clock } {
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known) catch { ReadError { .. } => return "" } }
+    let ready = check(request, text, known, Params.new(), 0, anything) catch { e => return error_text(e) }
+    ready.explain(text)
+}
+
+test "the random changes and searches do what they're meant to" {
+    let changes = no_page_tally()
+    for seed in 0..6u64 { keep_changing(seed + 100, 60, mut changes)? }
+    if changes.changed < 100 || changes.refused < 60 || changes.entries < 5_000 { dbg("${changes.changed} changed, ${changes.refused} refused, ${changes.entries} entries") }
+    assert changes.changed >= 100 && changes.refused >= 60 && changes.entries >= 5_000
+    let asks = no_page_tally()
+    for seed in 0..6u64 { keep_asking(seed + 100, 25, mut asks)? }
+    if asks.by_words < 40 || asks.found < 20 { dbg("${asks.asked} asked, ${asks.by_words} by words, ${asks.found} found something, ${asks.refused} refused") }
+    assert asks.by_words >= 40 && asks.found >= 20 && asks.refused >= 5
+}
+
+test "a score is the same to the last bit, whatever order its rows were added in" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let d = PlainDice { state: seed }
+        let pages: Vec<str> = ["insert into Page set code = $i, title = 'x', body = '${typed_words(mut d, 0, 9)}'" for i in 0..25u64]
+        let ask = "select code, score(body, 'the quick fox sku-1042 東京都 brulee dog') as s, score(body, 'fox the') as t from Page order by code"
+        let first = ""
+        for go in 0..4u64 {
+            for i in 0..pages.len() { pages.swap(i, i + pick(mut d, pages.len() - i)) }
+            let store = store_with(PAGES)?
+            defer MemoryStore.release(move store)
+            // Some go in, out, and in again, so the counts have to come back to the same place.
+            if go > 1 { assert say(store, "${pages[0]}; ${pages[1]}; delete from Page where true", Params.new(), anything) == "changed 4 " }
+            assert say(store, std.text.join(pages, "; "), Params.new(), anything) == "changed 25 "
+            let said = say(store, ask, Params.new(), anything)
+            assert said.starts_with("changed 0 code, s, t | 0, ")
+            if go == 0 { first = said } else {
+                if said != first { dbg("$first\n$said") }
+                assert said == first
+            }
+        }
+    }
+}

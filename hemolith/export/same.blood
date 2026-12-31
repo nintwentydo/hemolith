@@ -35,6 +35,7 @@ priv fn all_declared(s: hemolith.schema.Schema) -> Vec<Declared> {
         }
         for u in t.uniques { all.push(Declared { place: "a unique rule of ${t.name}", what: "$of unique ${maybe(u.name)} ${[name_at(t, slot) for slot in u.fields]}" }) }
         for x in t.indexes { all.push(Declared { place: "an index of ${t.name}", what: "$of index ${maybe(x.name)} ${["${name_at(t, f.slot)} ${f.descending}" for f in x.fields]}" }) }
+        for x in t.text_indexes { all.push(Declared { place: "a text index of ${t.name}", what: "$of text index ${maybe(x.name)} ${name_at(t, x.field)}" }) }
         for c in t.checks { all.push(Declared { place: "a rule of ${t.name}", what: "$of check ${maybe(c.name)} ${in_full(c.text)}" }) }
     }
     // Rules can come back in another order, and that changes nothing but which one a message is about.

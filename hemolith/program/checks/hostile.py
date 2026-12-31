@@ -28,7 +28,7 @@ sys.path.insert(0, str(WORKSPACE))
 from conformance import generate  # noqa: E402
 from conformance.reader import add_tables  # noqa: E402
 from conformance.reference.schema import Schema  # noqa: E402
-from over_http import Target  # noqa: E402
+from over_http import Target, WithoutTextIndexes  # noqa: E402
 
 BIG = ["9223372036854775807", "9223372036854775808", "-9223372036854775808", "1e400", "1e-400", "9" * 60, "0." + "0" * 60 + "1", "1" + "0" * 5000, "-0", "0x10", "1.", ".5", "NaN"]
 ODD = ["\x00", "\ufeff", "\u202e", "é", "e\u0301", "𝄞", "\ud800", "'", '"', "`", "\\", "--", "/*", ";", "$", "$$", "@", "(", ")", "[", "]", "{", "}", ",", ".", "..", "\n", "\r", "\t", "\u2028"]
@@ -127,7 +127,7 @@ FINE = {(503, code) for code in ("too_busy", "management_busy", "structure_busy"
 
 
 def hammer(server, given, number, until, counts, lock, wrong):
-    rng, maker = random.Random(given.seed * 1000 + number), generate.Maker(given.seed * 1000 + number)
+    rng, maker = random.Random(given.seed * 1000 + number), WithoutTextIndexes(given.seed * 1000 + number)
     client, sent, n = server.client(timeout=60), None, 0
     try:
         while time.monotonic() < until and not wrong:

@@ -158,9 +158,12 @@ priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Poll } {
 /// After that Linux only passes on a reset, and a close comes to light once the rest has been read.
 priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } {
     if (try std.sys.Poll.wait(mut poll, mut events, .Some(0))) is .Err(_) { return true }
-    for e in events { if e.hangup || e.error { return true } }
+    for e in events { if says_gone(e) { return true } }
     false
 }
+
+/// Whether Linux says about a connection that's watched for `Readable` that the other side has gone, by the rule in [[is_gone]].
+priv fn says_gone(e: std.sys.PollEvent) -> bool { e.hangup || e.error }
 
 /// Whether the client is surely still there. [[has_left]] can miss one that sent a lot before it left. A goodbye comes after
 /// all of that, so this reads it first. A client that has sent too much to read gets a no, because there's no telling.

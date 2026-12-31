@@ -27,6 +27,8 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from ending import end_all
+
 HERE = Path(__file__).resolve().parent
 WORKSPACE = HERE.parents[2]
 S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
@@ -36,6 +38,7 @@ BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blo
 BLOOD_SOCKET, BLOOD_LINE = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_line_tests.blood")
 BLOOD_REPLY, BLOOD_SCAN = ("blood", "hemolith/server/reply_tests.blood"), ("blood", "hemolith/wire/scan_tests.blood")
 BLOOD_STUCK = ("blood", "hemolith/server/stuck_tests.blood")
+BLOOD_LEAVERS = ("blood", "hemolith/server/leavers_tests.blood")
 BLOOD_CONNECTION = ("blood", "hemolith/server/connection_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 BLOOD_TURNS, BLOOD_LOG = ("blood", "hemolith/server/turns_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
@@ -145,6 +148,23 @@ MISTAKES = [
      "        if !w.is_woken && line.shares[w.share].woken < room && line.woken < line.free {", "        if !w.is_woken && line.woken < line.free {", BLOOD_TURNS),
     ("a query goes on after its client has left", S + "run.blood",
      "if has_left(fd, mut c) { s.cut = true;", "if false && has_left(fd, mut c) { s.cut = true;", attack("a reader that leaves")),
+    ("nobody looks for clients that leave while a request runs", S + "leavers.blood",
+     "{ look_for_leavers(shared.progress, phase(shared) >= STOPPING, std.sys.Clock.now()) }", "{ let _ = std.sys.Clock.now() }", attack("a client that leaves deaf work")),
+    ("a running request isn't told that the server is stopping", S + "leavers.blood",
+     "    if is_stopping { for i in running { give_hint(progress[i]) } }\n", "", attack("stopping ends deaf work")),
+    ("every request that runs for a while gets a hint, at every look", S + "leavers.blood",
+     "    if is_stopping { for i in running {", "    if true { for i in running {", attack("a client that leaves deaf work")),
+    ("nobody notes which connection a request came from", S + "connection.blood",
+     "            note_socket(shared.progress[number], fd)\n", "", attack("a client that leaves deaf work")),
+    ("a client that has sent more counts as gone", S + "leavers.blood", "if says_gone(e) {", "if true {", BLOOD_LEAVERS),
+    ("only the first few hundred connections are looked at", S + "leavers.blood",
+     "for _ in 0..=running.len() / std.sys.Poll.batch_capacity() {", "for _ in 0..1 {", BLOOD_LEAVERS),
+    ("a request that has only just begun is looked at", S + "leavers.blood", " && now.saturating_sub(p.since.load(.Acquire)) >= least", " && (now >= least || true)", BLOOD_LEAVERS),
+    ("a request that isn't in the database gets a hint", S + "leavers.blood", "p.place.load(.Acquire) == IN_RUN && ", "", BLOOD_LEAVERS),
+    ("a hint is as good as a reason", S + "run.blood", "        if has_left(fd, mut c) {", "        if had || has_left(fd, mut c) {", BLOOD_LEAVERS),
+    ("a hint doesn't make anyone look", S + "run.blood", "if had || !a.only_reads()", "if (had && false) || !a.only_reads()", BLOOD_LEAVERS),
+    ("a hint is never taken", S + "leavers.blood", "p.hint.load(.Relaxed) && p.hint.swap(false, .AcqRel)", "p.hint.load(.Relaxed)", BLOOD_LEAVERS),
+    ("a request begins with the hint of the one before it", S + "stuck.blood", "    p.hint.store(false, .Relaxed)\n", "", BLOOD_LEAVERS),
     ("the time limit isn't looked at", S + "run.blood",
      "if now >= s.deadline {", "if false && now >= s.deadline {", attack("out of time while busy")),
     ("a slow reader has no time limit", S + "socket.blood",
@@ -754,7 +774,7 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("the first request on a connection waits before it's read", S + "socket.blood",
      "if c.answered && phase(shared) < FINISHING && !wait(", "if phase(shared) < FINISHING && !wait(", BLOOD_SOCKET),
     ("nobody looks at a quick write's client again before it's saved", S + "run.blood",
-     "if !a.only_reads() || now >= s.next_look {", "if now >= s.next_look {", attack("a client that leaves before the save")),
+     "if had || !a.only_reads() || now >= s.next_look {", "if had || now >= s.next_look {", attack("a client that leaves before the save")),
     ("nothing says that a connection has had an answer", S + "connection.blood",
      "    c.answered = true\n", "", BLOOD_SOCKET),
     ("a read is taken for a write once its answer has ended", W + "writer.blood",
@@ -813,6 +833,35 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "    if alone { check_end(mut s)?; return }\n", "    if alone { return }\n", answers("not an object")),
     ("a type can have two names", W + "types.blood",
      "        if at - first == 2 && s[first] == '0' { return .None }\n", "", BLOOD_WIRE),
+
+    # Vectors
+    ("a vector's type can have two names", W + "types.blood",
+     "if at == first || s[first] == '0' { return .None }", "if at == first { return .None }", BLOOD_WIRE),
+    ("a vector's type can have any length", W + "types.blood",
+     "length < 1 || length > hemolith.value.MAX_VECTOR.to_i64() || ", "length < 1 || ", BLOOD_WIRE),
+    ("a column can have vectors of no numbers", W + "types.blood",
+     "length > 0 && length.to_u64() <= hemolith.value.MAX_VECTOR,", "length.to_u64() <= hemolith.value.MAX_VECTOR,", BLOOD_WIRE),
+    ("a vector goes in any column", W + "types.blood",
+     "        (.Vector(_), .Vector) => true,\n", "        (_, .Vector) => true,\n", BLOOD_WIRE),
+    ("a vector is written whatever its length", W + "writer.blood",
+     "if numbers.len() != length.to_u64() {", "if false && numbers.len() != length.to_u64() {", BLOOD_WIRE),
+    ("a vector's numbers are written as 64-bit floats", W + "writer.blood",
+     "    hemolith.value.push_vector(mut text, numbers) catch { hemolith.value.Error { .. } => fail broken(\"a vector has something in it that isn't a number\") }\n",
+     "    for x in numbers {\n        text.push(if text.is_empty() { '[' } else { ',' })\n"
+     "        hemolith.value.push_float(mut text, x.to_f64()) catch { hemolith.value.Error { .. } => fail broken(\"a number\") }\n    }\n    text.push(']')\n",
+     answers("vectors")),
+    ("a reader refuses a vector of zeros", W + "answer.blood",
+     "read_vector(raw, length, .Dot)", "read_vector(raw, length, .Cosine)", BLOOD_WIRE),
+    ("a vector is sent as a list", W + "request.blood",
+     "            .Vector(_) => std.json.push_str(mut out, value_text(name, v)?),\n", "            .Vector(_) => out.push_str(value_text(name, v)?),\n", BLOOD_WIRE),
+    # Each of these still gives the right number to anyone who isn't careful.
+    ("a vector's numbers are text", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_str(std.text.from_utf8_lossy(text).replace(\"[\", \"[\\\"\").replace(\",\", \"\\\",\\\"\").replace(\"]\", \"\\\"]\"))\n", answers("vectors")),
+    ("a vector's numbers have zeros they don't need", W + "writer.blood",
+     "that isn't a number\") }\n    w.comma()\n    w.out.push_bytes(text)\n",
+     "that isn't a number\") }\n    w.comma()\n    let short = false\n"
+     "    for b in text {\n        if b == 'e' { short = true }\n        if b == ',' || b == ']' { if !short { w.out.push_str(\"000\") }; short = false }\n        w.out.push_byte(b)\n    }\n", answers("vectors")),
 ]
 
 
@@ -832,6 +881,7 @@ def run(command, folder):
     try:
         return process.returncode, process.communicate(timeout=300)[0], process.returncode
     except subprocess.TimeoutExpired:
+        end_all(process.pid)  # Blood's test program has a group of its own.
         os.killpg(process.pid, 9)
         return None, "ran out of time", None
 

@@ -41,7 +41,7 @@ priv fn work(who: Who, kind: hemolith.server.RequestKind, query: str, once: Opti
 /// Runs a request and gives what it's refused with.
 priv fn asked_for(o: Opened, w: hemolith.server.Work) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let answer = hemolith.wire.AnswerWriter.new()
-    (try answer_request(o, Options {}, w, mut answer) { mut _ => .None }).err()
+    (try answer_request(o, Options {}, w, std.sync.Atomic.new(false), mut answer) { mut _ => .None }).err()
 }
 
 /// An ID for a write that's made now.
@@ -54,7 +54,7 @@ priv fn add_beside(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std
                    limit: u64, stays: u64) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     provide { Meddler(o, who, times, is_new, clock, slept) } {
         let answer = hemolith.wire.AnswerWriter.new()
-        (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", once, limit), mut answer) { mut _ =>
+        (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", once, limit), std.sync.Atomic.new(false), mut answer) { mut _ =>
             if slept.with({ mut all => all.len() }) > stays { .Some(hemolith.wire.Error.new(.Limit, "client_left", "")) } else { .None }
         }).err()
     }

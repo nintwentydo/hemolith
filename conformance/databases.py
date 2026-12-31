@@ -49,6 +49,8 @@ def tables_from(schema):
             details = f.details
             if f.type == "decimal":
                 details = int(details[0].lstrip("0") or 0)
+            elif f.type == "vector":
+                details = int(details[0]), details[2]
             elif details:
                 details = tuple(name for name, _ in details)
             table.fields[f.name] = ("row" if f.type == "references" else f.type, details)
@@ -121,7 +123,7 @@ class SQLite:
             return [value["table"], value["id"]] if value else [None, None]
         if value is None:
             return [None]
-        if kind[0] == "json":
+        if kind[0] in ("json", "vector"):       # Neither has a type for vectors, so they're only kept and shown.
             return [json.dumps(value)]
         return [{"int": int, "bytes": bytes.fromhex}.get(kind[0], lambda v: v)(value)]
 
@@ -256,7 +258,7 @@ class Postgres:
     def saved(self, value, kind):
         if kind[0] == "row" and len(kind[1]) > 1:
             return [value["table"], value["id"]] if value else [None, None]
-        if kind[0] == "json" and value is not None:
+        if kind[0] in ("json", "vector") and value is not None:
             return [json.dumps(value)]
         return ["\\x" + value if kind[0] == "bytes" and value is not None else value]
 
@@ -311,7 +313,7 @@ def plain(value):
 
 
 def decode_item(type, raw):
-    return plain(raw) if type == "json" else decode(type, raw)
+    return plain(raw) if type == "json" or type.startswith("vector(") else decode(type, raw)
 
 
 def decode(type, raw):
@@ -345,7 +347,7 @@ def decode(type, raw):
         return re.sub(r"(\+00(:00)?|Z)$", "Z", raw.replace(" ", "T"))
     if name == "table_and_id" and isinstance(raw, str):
         return dict(zip(("table", "id"), raw.split("/")))
-    if name == "json":
+    if name == "json" or name.startswith("vector("):
         return json.loads(raw) if isinstance(raw, str) else raw
     return raw
 
