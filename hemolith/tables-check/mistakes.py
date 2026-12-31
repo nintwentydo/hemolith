@@ -8,6 +8,7 @@ ROWS, SAVING = "rows", "saving"
 
 WRITES, FINISH, REPLIES, IDS = "writes.blood", "finish.blood", "replies.blood", "ids.blood"
 READS, LAYER, RECORD, STRUCTURE, ENTRIES, OPEN = "reads.blood", "layer.blood", "record.blood", "structure.blood", "entries.blood", "tables.blood"
+SOURCES = "sources.blood"
 TIDY, ROOTS = "../store/tidy.blood", "../store/roots.blood"
 
 # Code that several mistakes change
@@ -33,6 +34,9 @@ CLOSED = """    w.earlier.append_copy(w.changed.keys())
 """
 PAGES_LENGTH = "    let pages = store.with_desk { mut d => d.length() }\n"
 NEXT_ROOT = "    let saved = Saved { number: state.number, generation: last.generation + 1, names: state.names, map, pages, mark }\n"
+NO_ROOM = "                if i > 0 && !batch.has_room() { return true }\n"
+AFTER_THE_LAST = "        d.from.push_bytes(number_key(n))\n        d.from.push(0)\n    }\n    batch.start_row()\n"
+SCANNED_TREE = "    let tree = t.still(m, name, spot)?\n    tree.part_onto("
 
 MISTAKES = [
     # Waiting until it's safe
@@ -129,6 +133,30 @@ MISTAKES = [
     ("the highest row number isn't given once the request has changed the table", ROWS,
      (READS, "    let last: Option<u64> = .None\n    let is_bad", "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad")),
     ("trees from the last moment are used again", ROWS, (OPEN, "    s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
+
+    # Scans, which copy whole pages
+    ("a scan gives a row more than the batch takes", ROWS, (READS, "batch.room(), batch.full_at()", "batch.room().saturating_add(1), batch.full_at()")),
+    ("a scan that wants one row copies its whole page", ROWS, ("../pages/entries.blood", "    if h.used() * (to - from) * SMALL_PART < PAGE * h.count {\n", "    if false {\n")),
+    ("a scan goes on when the batch has all the bytes it takes", ROWS, (READS, "batch.room(), batch.full_at()", "batch.room(), std.u64.MAX")),
+    ("a scan leaves out the first row of the next batch", ROWS,
+     (READS, AFTER_THE_LAST, AFTER_THE_LAST.replace("number_key(n)", "number_key(n + 1)"))),
+    ("a batch goes on from the next number, so it passes over a damaged key in between", ROWS,
+     (READS, AFTER_THE_LAST, "        d.from.push_bytes(number_key(n + 1))\n    }\n    batch.start_row()\n")),
+    ("a scan starts at the first number, so it passes over a damaged key below it", ROWS,
+     (READS, AFTER_THE_LAST, AFTER_THE_LAST.replace("    }\n", "    } else { d.from.push_bytes(number_key(1)) }\n"))),
+    ("a full batch still gets every long row of its last page", ROWS, (READS, NO_ROOM, "")),
+    ("a batch that's full before a long row says that it's the last", ROWS, (READS, NO_ROOM, NO_ROOM.replace("true", "more"))),
+    ("a long row cuts off the rows that come after it in the page", ROWS,
+     (READS, "                let end = batch.bytes.len()\n", "                batch.start_row()\n                let end = batch.bytes.len()\n")),
+    ("a scan leaves out a damaged row", ROWS, (READS, "found else { fail damaged_row(number) }", "found else { continue }")),
+    ("a scan believes a key that can't be a row number", ROWS, (READS, "        if number == 0 || number > MOST_ROWS { fail damaged_row(0) }\n", "")),
+    ("a scan doesn't see what its own request has changed", ROWS,
+     (SOURCES, "    if t.is_writing() { return t.write[0].part_onto(m.s.inner, name, from, most, full, mut into, mut t.places) catch { e => fail page_fault(e) } }\n", "")),
+    ("a scan sees what others save while it runs", ROWS,
+     (SOURCES, SCANNED_TREE, "    let _ = spot\n    let newest = m.s.inner.read() catch { _ => fail fault(\"no_moment\", 0) }\n    defer newest.close()\n"
+      "    let tree = newest.tree(name) catch { e => fail page_fault(e) }\n    tree.part_onto(")),
+    ("only half of a scan's buffer counts towards the memory of its request", ROWS,
+     ("../run/loops.blood", "    let size = s.batch.bytes.len() + s.batch.len()", "    let size = s.batch.bytes.len() / 2 + s.batch.len()")),
 
     # Keys and older rows
     ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),

@@ -15,13 +15,14 @@ priv const GIVE_UP_MS: i64 = 5_000
 priv const LAST_LINES_MS: i64 = 2_000
 
 /// Waits until the server has stopped. If that takes too long, this ends the program.
-priv fn see_it_end(shared: Shared) needs { std.sys.Process } {
+priv fn see_it_end(shared: Shared) needs { Database, std.sys.Process } {
     let _ = shared.started.fetch_add(1, .AcqRel)
     shared.stopping.acquire(1)
     if shared.stopped.acquire_timeout(1, std.time.millis(SAY_WHAT_MS)) { return }
     say(shared.log, "Still waiting for ${what_is_left(shared)}. That's a disk that doesn't answer, or a long calculation. In ${(GIVE_UP_MS - SAY_WHAT_MS) / 1000} seconds the server ends without that.")
     if shared.stopped.acquire_timeout(1, std.time.millis(GIVE_UP_MS - SAY_WHAT_MS)) { return }
-    say_end(shared.log, "Ended without waiting for ${what_is_left(shared)}. A change that got no answer may be saved or not. After the next start, sending a write again is safe if it has the same write_id.")
+    let advice = match Database.if_it_cant_close() { .Some(text) => " $text", .None => "" }
+    say_end(shared.log, "Ended without waiting for ${what_is_left(shared)}. A change that got no answer may be saved or not. After the next start, sending a write again is safe if it has the same write_id.$advice")
     // The thread that writes the log does this, because it can get stuck, and this one can't.
     let _ = shared.log.written.acquire_timeout(1, std.time.millis(LAST_LINES_MS))
     std.sys.Process.exit(1)

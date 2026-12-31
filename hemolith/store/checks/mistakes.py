@@ -24,8 +24,9 @@ JOBS = 3
 TIMEOUT = 150
 
 STORE, TIDY, WRITE, OPEN, SESSION, LOAD, ROOTS = (f'hemolith/store/{name}.blood' for name in ('store', 'tidy', 'write', 'open', 'session', 'load', 'roots'))
+CACHE = 'hemolith/cache/changes.blood'
 LOG, LOG_OPEN, LOG_BLOCK, LOG_RECORDS = (f'hemolith/log/{name}.blood' for name in ('log', 'open', 'block', 'records'))
-PAGES_FILE, PAGES_READER = 'hemolith/pages/file.blood', 'hemolith/pages/reader.blood'
+PAGES_FILE, PAGES_READER, PAGES_WRITE, PAGES_RUN, PAGES_VIEW = (f'hemolith/pages/{name}.blood' for name in ('file', 'reader', 'write', 'run', 'view'))
 
 # The first flush in save_root is for the pages, and the second is for the root.
 FLUSH = '    store.flush()?\n'
@@ -56,7 +57,7 @@ MISTAKES = [
     ('1. says "saved" without a flush', 'power: any', '', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('1. the same, with several writers', 'threads: the power', '0:4', [(WRITE, '    s.wait_for(done?)?\n', '    let _ = done?\n')]),
     ('2. shows a change before the flush', 'threads: a refusal', '', [
-        (WRITE, 'names: sealed.names }, move sealed)\n    if looked', 'names: sealed.names }, move sealed)\n    store.publish(logged)\n    if looked'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
+        (WRITE, 'names: sealed.names }, move sealed, move unused)\n    logged', 'names: sealed.names }, move sealed, move unused)\n    store.publish(logged)\n    logged'), (WRITE, '    if seen { return }\n', '    let _ = seen\n')]),
     ("3. doesn't check that a root is whole", 'damage: to the newest', '', [(PAGES_FILE, '    if std.bytes.load_u32_le(b, PAGE - 4) != checksum(b.view_of()[..PAGE - 4]) { return .Damaged }\n', '')]),
     ("3. doesn't check that a block of the log is whole", 'damage:', '', [(LOG_BLOCK, '    if std.bytes.load_u32_le(block, 0) != std.hash.crc32(block[4..BLOCK]) { return .NotWhole }\n', '')]),
     ("3. doesn't check that a page is whole", 'damage: in any', '', [(PAGES_READER, '    if checksum(bytes) != at.sum { fail Error.Damaged { page: at.page, what: .Checksum } }\n', '')]),
@@ -98,15 +99,17 @@ MISTAKES = [
     ("20. says a structure change is done too early", 'power: any', '0:16', [
         (ROOTS, ROOT_FLUSH, ''), (TIDY, 'let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }', 'let marked = state.logged')]),
     ('21. a refusal goes out before the flush under it', 'threads: a refusal', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
-    ('21. the same, when the flush under it fails', 'threads: a write or flush', '', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
+    # For this one, two threads have to meet. On a busy machine that has taken 15 tries, so it gets far more.
+    ('21. the same, when the flush under it fails', 'threads: a write or flush', '0:100', [(WRITE, '    s.wait_for(logged)?\n    answer\n', '    answer\n')]),
 
     # A failed flush.
     ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
-    ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
+    # Nobody can read once the database has stopped, so a reader has to come in the moment before that.
+    ("shows readers what a failed flush lost", 'threads: a write or flush', '0:100', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
     ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, 'mark, log_sizes)? }\n    if done.is_none() { store.stop(); fail Error.Stopped }\n', 'mark, log_sizes)? }\n    if done.is_none() { return }\n')]),
     ("doesn't flush how long the data file is", 'power: a root never', '', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
     ("uses the pages of older roots before its own first root is safe", "damage: a root that can't be read for", '', [(OPEN, '        core.save_for_opening()?\n', '')]),
-    ("doesn't flush what's waiting when it opens", 'errors: openings', '', [(OPEN, '        flush_first(folder, lock, data)?\n', '')]),
+    ("doesn't flush what's waiting when it opens", 'errors: openings', '', [(OPEN, '        flush_first(folder, lock, data, is_proven)?\n', '')]),
 
     # Damage.
     ('one copy of each new root', 'damage: to the newest', '', [(TIDY, 'store.save_in_slots(saved.with_note(known), 2)?', 'store.save_in_slots(saved.with_note(known), 1)?')]),
@@ -119,7 +122,7 @@ MISTAKES = [
 
     # Room.
     ('keeps nothing back for deletes', 'full:', '', [(TIDY, '(if room == .Ordinary { s.options.kept_back / hemolith.pages.PAGE } else { 0 })', '0')]),
-    ("doesn't check for room before a write goes in the log", 'full:', '', [(WRITE, '    s.room_for(pages + FEW, room)?\n', ''), (WRITE, '        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed)?\n        append', '        put_pages(s, sealed)?\n        append')]),
+    ("doesn't check for room before a write goes in the log", 'full:', '', [(WRITE, '    s.room_for(pages + FEW, room)?\n', ''), (WRITE, '        store.make_room(highest(sealed), store.spare_after(room))?\n        put_pages(s, sealed, bytes)?\n        append', '        put_pages(s, sealed, bytes)?\n        append')]),
     ("doesn't tidy up when it runs out", 'full:', '', [(TIDY, 'if e != Error.DiskFull || !s.tidy_in_turn()? { fail e }', 'if e != Error.DiskFull || !s.tidy_in_turn()? || e == Error.DiskFull { fail e }')]),
     ('a refused write keeps its pages', 'full:', '', [(WRITE, 'e => { undo(store, sealed); if', 'e => { if')]),
     ("leaves an old page in memory when a tidy-up uses its number", 'threads: many', '0:16', [(TIDY, '    store.with_desk { mut d => for p in sealed.pages { hide_page(store, mut d, p.at.page) } }\n', '')]),
@@ -246,6 +249,12 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("opens a data file from another database", 'odd: a data file', '', [(OPEN, 'if own != file_id {', 'if own != file_id && false {')]),
     ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'id_bytes(options.id ?? std.Uuid.nil())', 'id_bytes(std.Uuid.nil())')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'std.Uuid.nil()), layout) catch { e => fail write_error(e) }', 'std.Uuid.nil()), layout) catch { e => fail page_error(e) }')]),
+    # Reading values a page at a time. The rest of that call's mistakes are in the pages package.
+    ("a tree takes how many and how much the other way round", 'ordinary: values read', '', [(SESSION, 't.root, from, most, full, mut into', 't.root, from, full, most, mut into')]),
+    ("a write takes how many and how much the other way round", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from, limit, full,', 'i.part_onto(tree, from, full, limit,')]),
+    ("a write reads values from the tree after the right one", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from,', 'i.part_onto(tree + 1, from,')]),
+    ("a write always reads values from the start", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from,', 'i.part_onto(tree, [],')]),
+    ("a write that refuses to read leaves what it read before", 'ordinary: values read', '', [(WRITE, '    out.clear()\n    check_reader(w, s)?\n', '    check_reader(w, s)?\n')]),
     # What the last review found.
     ("a root is written after the database has stopped", 'threads: nothing', '', [(ROOTS, STOPPED_IN_ROOT, '')]),
     ("a note is written after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    log.note()', '    log.note()')]),
@@ -257,8 +266,24 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
 ''')]),
     ("a tidy-up flushes a burst while somebody else is flushing", 'threads: nobody', '', [
         (TIDY, '    if due {\n        s.flush_turn.acquire(1)\n        defer s.flush_turn.release(1)\n', '    if due {\n')]),
-    ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
+    ("asks the disk how long the log's file is after a save", 'errors: a save', '', [
+        (TIDY, 'fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) {', 'fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) needs { std.sys.Fs } {'),
+        (TIDY, '    let sizes = log.sizes()\n    s.with_desk', '    let sizes = log_sizes(s.folder) ?? { s.stop(); return }\n    s.with_desk')]),
     ("closing tells the root about a save that hasn't been flushed", 'wiped: closing', '', [(TIDY, '    let logged = s.shown.with { mut v => v.state.logged }\n', '    let logged = s.with_desk { mut d => d.newest.logged }\n')]),
+    ("puts the wrong page's bytes in memory", 'power: a day', '', [(WRITE, 'put_page(s, p.at, bytes[i])?', 'put_page(s, p.at, bytes[i / 2])?')]),
+    ('keeps memory once every write is safe', 'memory: the next write', '', [(STORE, '        spare_memory(s, mut d)\n    }\n}\n\n/// Makes the newest', '        Vec.new<Vec<u8>>()\n    }\n}\n\n/// Makes the newest')]),
+    ('the same, in a made-up day', 'power: a day', '', [(STORE, '        spare_memory(s, mut d)\n    }\n}\n\n/// Makes the newest', '        Vec.new<Vec<u8>>()\n    }\n}\n\n/// Makes the newest')]),
+    ('keeps as much memory as the biggest write used', "memory: there's never", '', [(STORE, 'let most = std.num.min(waiting, std.num.min(MOST_KEPT, s.options.write_bytes / hemolith.pages.PAGE))', 'let most = waiting')]),
+    ("loses the memory that a write didn't need", 'memory: the next write', '', [(WRITE, '    unused.append_move(move bytes)\n', '    unused.clear()\n    unused.append_move(move bytes)\n')]),
+    ('never uses the memory again', 'memory: the next write', '', [(PAGES_WRITE, 'w.memory.try_pop() ?? Vec.with_capacity<u8>(PAGE)', 'Vec.with_capacity<u8>(PAGE)')]),
+    ('lays a page out over what was in the memory', 'memory: what was in it', '', [(PAGES_RUN, '    b.clear()\n    b.resize_u8(PAGE, 0)\n', '    b.resize_u8(PAGE, 0)\n'), (PAGES_WRITE, '    bytes.clear()\n    w.drafts.push(', '    w.drafts.push(')]),
+    ('a write that fails late keeps its memory', 'memory: a write that fails', '', [
+        (WRITE, '    } catch { e => { undo(store, sealed); if', '    } catch { e => { undo(store, sealed); store.with_desk { mut d => d.memory.push(Vec.filled<u8>(8192, 1)) }; if')]),
+    ("puts a page in memory that isn't there", 'memory: a page whose bytes', '', [(CACHE, '    if !page.is_whole() { fail .NotWhole { page: at.page } }\n', '')]),
+    ("reads a page that isn't there", 'memory: a page whose bytes', '', [(PAGES_VIEW, '{ p.words.len() == WORDS && len <= PAGE && at <= PAGE - len }', '{ len <= PAGE && at <= PAGE - len }')]),
+    ("keeps a page that isn't there", 'memory: a page whose bytes', '', [(CACHE, '    if !page.is_whole() {\n', '    if false {\n')]),
+    ('a quiet database keeps the empty list', 'memory: a write that needs hardly', '', [(STORE, 'if most == 0 { 0 } else { LONGEST_LIST }', 'LONGEST_LIST')]),
+    ('makes the new list for used memory too long', "memory: there's never", '', [(STORE, 'Vec.with_capacity<Vec<u8>>(stays)', 'Vec.with_capacity<Vec<u8>>(waiting)')]),
 
     # The rule for the root slots. The README says why each part of it has to be there. `roots.py` is the script beside this one.
     ("a slot that couldn't be read is written over at once", 'roots: which', '', [(ROOTS, '    between < NEW_OPENING || (', '    true || (')]),
@@ -268,20 +293,23 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("doesn't take the oldest root", 'roots.py', '', [(ROOTS, 'if root.generation < lowest {', 'if best.is_none() {')]),
     ("a new opening counts on by one", 'roots.py', '', [(TIDY, 'last.generation + NEW_OPENING,', 'last.generation + 1,')]),
     ("a new opening saves its first root in one slot", 'roots.py', '', [(TIDY, 'NEW_OPENING, ..last }, known, 2)?', 'NEW_OPENING, ..last }, known, 1)?')]),
-    ("goes on after a slot has failed", 'roots.py', '', [(ROOTS, 'if !is_opening { s.stop(); fail e }', 'let _ = is_opening')]),
-    ("doesn't try another slot while it opens", 'damage: a root slot', '', [(ROOTS, 'if !is_opening { s.stop(); fail e }', 'let _ = is_opening; s.stop(); fail e')]),
+    ("goes on after a slot has failed", 'roots.py', '', [(ROOTS, 'if !can_go_on { s.stop(); fail e }', 'let _ = can_go_on')]),
+    ("doesn't try another slot while it opens", 'damage: a root slot', '', [(ROOTS, 'if !can_go_on { s.stop(); fail e }', 'let _ = can_go_on; s.stop(); fail e')]),
     ("numbers go up for ever", 'damage: a root with', '', [(ROOTS, 'if root.generation > hemolith.pages.MOST ||', 'if false ||')]),
     ("reads a slot only once", 'errors: a root slot', '', [(OPEN, '    let first = try from_disk(folder, data, at)\n', '    let first: Result<Vec<u8>, std.sys.IoError> = .Ok(from_disk(folder, data, at) catch { e => fail disk_error(e) })\n')]),
     ("goes on with two slots that can't be read", 'damage: two root slots', '', [(OPEN, 'if unreadable is .Some(_) { fail e }; ', '')]),
     ("doesn't look at every page when a slot can't be read", "damage: a root that can't be read isn", '', [(OPEN, 'if unreadable.is_some() && hemolith.pages', 'if false && hemolith.pages')]),
-    ("gives up after one round of flushes that fails", 'errors: old trouble', '', [(OPEN, '    if flush_all(folder, lock, data) is .None { return }\n', '')]),
-    ("a round of flushes ends at the first error", 'errors: old trouble', '', [(OPEN, '{ why = .Some(disk_error(e)) } }', '{ return .Some(disk_error(e)) } }')]),
+    ("gives up after one round of flushes that fails", 'errors: old trouble', '', [(OPEN, '    if !is_proven { fail e }\n    if flush_all(folder, lock, data, is_proven) is .Some(e) { fail e }\n', '    let _ = is_proven\n    fail e\n')]),
+    ("a round of flushes ends at the first error", 'errors: old trouble', '', [(OPEN, 'is_full(e.kind)) { why = .Some(disk_error(e)) } }\n    }', 'is_full(e.kind)) { return .Some(disk_error(e)) } }\n    }')]),
     ("takes half a slot for a damaged one", 'damage: half a slot', '', [(OPEN, '    if there.len() < hemolith.pages.PAGE && at + there.len() < std.sys.Fs.size(data)? { fail std.sys.io(.UnexpectedEof, "$folder/data") }\n', '')]),
-    ("a root whose flush fails doesn't stop a database that's in use", 'errors: a root whose', '', [(OPEN, '    core.with_desk { mut d => d.roots.is_opening = false }\n', '')]),
+    ("a root whose flush fails doesn't stop a database that's in use", 'errors: a root whose', '', [(OPEN, '    core.with_desk { mut d => d.roots.can_go_on = false }\n', '')]),
     ("a full disk is just an error for a root", 'full: a disk that', '', [(ROOTS, '{ write_error(error) }', '{ page_error(error) }')]),
     ("opening doesn't flush the data file first", 'roots.py', '', [(OPEN, '    std.sys.Fs.sync(data, .Stable) catch { e => why = .Some(why ?? Error.Disk { kind: e.kind }) }\n', '')]),
-    ("opening doesn't change anything before it flushes", 'roots.py', '', [(OPEN, '    let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))?\n', '')]),
+    ("opening doesn't change anything before it flushes", 'roots.py', '', [(OPEN, 'let wrote = try std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK))\n', 'let wrote: Result<u64, std.sys.IoError> = .Ok(0)\n')]),
     ("opening doesn't make sure of the data file's name", 'odd: a database that', '', [(OPEN, '    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(folder)) catch { e => why = .Some(why ?? disk_error(e)) }\n', '')]),
+    ("goes on after a disk that nobody tested says that it's full", 'disks: a full disk', '', [(TIDY, 'if is_full(e.kind) && s.warning.is_some() {', 'if false && s.warning.is_some() {')]),
+    ("the log takes a full disk's word when a note may be lost", 'disks: nothing is saved', '', [(LOG, 'if has_note { flush(fd)? }', 'if false && has_note { flush(fd)? }')]),
+    ("nobody notices that an empty lock file couldn't be flushed", 'disks: no room', '', [(OPEN, 'if !(is_proven && was_empty && ', 'if !(was_empty && ')]),
     ("a lock file that lost its bytes keeps a full disk's database shut", 'full: a lock file', '', [(OPEN, 'if !(was_empty && is_full(e.kind)) {', 'if !(was_empty && !was_empty && is_full(e.kind)) {')]),
     ("keeps the pages of every root that it finds", "full: a root that the log doesn", '', [
         (OPEN, 'hemolith.pages.Space.open(reader, layout, root, [])', 'hemolith.pages.Space.open(reader, layout, root, older)'),
@@ -299,9 +327,12 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("leaves half a database on a disk that it refuses", 'disks: a database', '', [(OPEN, '        std.sys.Fs.remove("$folder/data.new") catch { e => fail disk_error(e) }\n        fail why\n', '        fail why\n')]),
     ("makes the folder before it asks about the file system", 'disks: a database', '', [(OPEN, 'if !options.allow_unproven_disk && doubt_about(nearest(folder)?, "data.new")', 'if false && doubt_about(nearest(folder)?, "data.new")')]),
     ("asks about the disk of a database that's there already", 'disks: a database', '', [(OPEN, 'if !exists("$folder/data")? { check_disk(folder, options)? }', 'check_disk(folder, options)?')]),
-    ("doesn't warn about the file system", 'disks: a database', '', [(OPEN, 'warning: doubt_about(folder, "data")', 'warning: .None')]),
+    ("doesn't warn about the file system", 'disks: a database', '', [(OPEN, 'warning: doubt, cache', 'warning: .None, cache')]),
+    ("flushes a second time where nobody tested that", 'disks: a flush', '', [(OPEN, '    if !is_proven { fail e }\n', '')]),
+    ("tries another slot where nobody tested that", 'disks: a flush', '', [(OPEN, 'Roots { slots, can_go_on: is_proven }', 'Roots { slots, can_go_on: is_proven || true }')]),
     ("goes by what Linux says about direct reads, without trying one", 'disks: a database', '', [('hemolith/store/disks.blood', ' && !refuses\n', ' && (refuses || true)\n')]),
-    ("asks about the disk of a link, and not of the file", 'disks: a data file', '', [('hemolith/store/disks.blood', '    let (folder, name) = follow(folder, name)\n', '')]),
+    ("only asks about the disk of the data file", 'disks: each of', '', [('hemolith/store/disks.blood', '["data", "log0", "log1"]', '["data"]')]),
+    ("doesn't ask about the disk of the folder itself", 'disks: each of', '', [('hemolith/store/disks.blood', 'if is_proven(kind) { .None }', 'if is_proven(kind) || true { .None }')]),
     ("takes a file system that nobody can ask about for a good one", 'disks: one that', '', [('hemolith/store/disks.blood', '?? hemolith.direct.About { kind: 0,', '?? hemolith.direct.About { kind: hemolith.direct.EXT4,')]),
     ("making a database deletes somebody's log0", 'odd: making', '', [(OPEN, '&& !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) {', '&& false {')]),
     ("the same, if it's beside a data.new that a power cut left", 'odd: making it again', '', [(OPEN, '&& !(was_left && is_likely_own(folder, name, std.Uuid.nil())?) {', '&& !was_left {')]),

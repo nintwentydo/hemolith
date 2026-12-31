@@ -14,7 +14,8 @@ pub shareable service Disk default Disk.Linux {
     ///
     /// It fails with `Invalid` if this file system can't do that at all.
     fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError }
-    /// What kind of file system a file is on. It has to be in `folder`.
+    /// What kind of file system the file `name` in `folder` is on. That can be another one than the folder's, if it's a link or if somebody
+    /// mounted it there. If there's no such file yet, it's the folder's.
     fn about(folder: str, name: str) -> About fails { std.sys.IoError }
 }
 
@@ -76,27 +77,40 @@ priv fn read_directly(path: str, at: u64, len: u64) -> Vec<u8> needs { std.os.Li
 /// Asks Linux to say how a file can be read straight from the disk.
 priv const STATX_DIOALIGN: u32 = 0x2000
 
+/// Opens a file only to ask about it, so nobody has to be allowed to read it. It's the same number on every processor.
+priv const O_PATH: i32 = 0x20_0000
+
 priv fn ask(folder: str, name: str) -> About needs { std.os.Libc } fails { std.os.Errno } {
-    let dir = std.os.DirFd.open_dir(folder)?
-    defer std.os.DirFd.close_quiet(move dir)
-    let kind = dir.linux_fs_magic()?
-    let path = std.bytes.Bytes.new()
-    path.push_bytes(name)
-    path.push_byte(0)
+    let file = open_to_ask(folder, name)?
+    defer std.os.DirFd.close_quiet(move file)
     let s = std.os.zero_statx()
-    let asked = try dir.statx_in(path, 0, name.len(), 0, STATX_DIOALIGN, mut s)
+    let asked = try file.statx_self(STATX_DIOALIGN, mut s)
     // Two numbers share this one. The lower half is what the memory has to be a whole number of, and it's 0 if Linux can't do it.
     let reads_directly = if asked.is_ok() && s.mask & STATX_DIOALIGN != 0 { Option<bool>.Some(s.spare[1] & 0xFFFF_FFFF != 0) } else { Option<bool>.None }
-    About { kind, reads_directly }
+    About { kind: file.linux_fs_magic()?, reads_directly }
+}
+
+/// Linux answers these questions about any open file. Blood only has them for folders, so this says that the file is one.
+priv fn open_to_ask(folder: str, name: str) -> std.os.DirFd needs { std.os.Libc } fails { std.os.Errno } {
+    match (try std.os.open_bytes("$folder/$name", O_PATH, 0)) {
+        .Ok(file) => return std.os.DirFd.from_raw(std.os.into_raw(move file)),
+        .Err(e) => if e.code != std.os.ENOENT { fail e },
+    }
+    let dir = std.os.DirFd.open_dir(folder)?
+    // It can also be a link that leads nowhere. The folder's disk says nothing about that one.
+    if (try dir.fstatat(name, std.os.AT_SYMLINK_NOFOLLOW)).is_ok() { std.os.DirFd.close_quiet(move dir); fail std.os.Errno { code: std.os.ENOENT } }
+    dir
 }
 
 /// ext2 and ext3 have this one too. Linux has used the ext4 driver for all three for years.
 pub const EXT4: u64 = 0xEF53
 pub const XFS: u64 = 0x5846_5342
 
-/// The name of a kind of file system, or its number if we don't know it. From Linux's `magic.h`, and from OpenZFS for ZFS.
+/// The name of a kind of file system, or its number if we don't know it. From Linux's `magic.h`, and from OpenZFS for ZFS. 0 is for when
+/// nobody could say which kind it is.
 pub fn name_of(kind: u64) -> str {
     match kind {
+        0 => "an unknown file system",
         EXT4 => "ext4",
         XFS => "xfs",
         0x9123_683E => "btrfs",
