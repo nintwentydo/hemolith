@@ -159,7 +159,7 @@ test "what an error's marks mean" {
     for code in ["too_busy", "structure_changed", "stopping"] { assert outcome_of(503, code, neither) == BUSY }
     assert outcome_of(408, "request_too_slow", neither) == BUSY
     // The server's own mistake would only happen again, and the others need someone to do something first.
-    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
+    for code in ["broken_answer", "not_saved", "ids_run_out", "random_failed", "no_users", "lost_request"] { assert outcome_of(503, code, neither) == BAD_LOGIN }
     assert outcome_of(503, "management_busy", neither) == BUSY
     assert outcome_of(500, "disk_failed", maybe) == NOBODY_KNOWS && outcome_of(409, "write_id_too_old", maybe) == NOBODY_KNOWS
     // These never say that nothing happened, whatever their marks are.
@@ -185,11 +185,42 @@ test "it only says to ask again when that would tell something" {
     // The server would only say the same again.
     for code in ["write_id_too_old", "write_id_reused", "damaged_reply", "saved_without_answer", "unknown_column_type"] {
         assert !lost(code).can_ask_again()
-        assert !unknown_message(code, "", .Some(std.Uuid.nil())).contains("send exactly the same write again")
+        assert !unknown_message(code, "", .Some(std.Uuid.nil()), false).contains("send exactly the same write again")
     }
     let never_sent = lost("too_much_text")
     never_sent.tries = 0
     assert !never_sent.can_ask_again()
+}
+
+test "a write that surely happened says so first, and no other does" {
+    let id: Option<std.Uuid> = .Some(std.Uuid.nil())
+    for code in ["saved_without_answer", "unknown_column_type", "damaged_reply", "write_id_too_old", "lost_connection"] {
+        assert unknown_message(code, "Why.", id, true) == "This write happened. Why."
+        assert unknown_message(code, "Why.", id, false).starts_with("This write may or may not have happened. Why.")
+    }
+}
+
+test "only the server's own way of saying it proves that a write happened" {
+    assert refused(500, hemolith.wire.saved_without_answer(), .None).happened
+    // Something else is wrong with each of these, so nobody can be sure what they mean.
+    assert !refused(409, hemolith.wire.saved_without_answer(), .None).happened
+    assert !refused(500, hemolith.wire.Error.new(.Broken, "saved_without_answer", "Why."), .None).happened
+    for code in ["unknown_column_type", "damaged_reply", "flush_failed"] { assert !refused(500, hemolith.wire.Error.new(.Broken, code, "Why.").with_maybe_done(), .None).happened }
+    assert !nameless(refused(500, hemolith.wire.saved_without_answer(), .None)).happened
+}
+
+test "an answer is only complete if it's whole, says so, and has no error in it" {
+    let start = r#"{"columns":[{"name":"t","type":"money(2)"}],"rows":[]"#
+    for end in [r#","changed":0,"complete":true}"#, ",\"complete\":true}\n"] { assert says_complete(std.bytes.of_str("$start$end")) }
+    for end in ["", "}", r#","complete":false}"#, r#","complete":1}"#, r#","complete":true"#, r#","complete":true}x"#, r#","complete":true}{}"#,
+                r#","error":{},"complete":true}"#, r#","complete":true,"error":null}"#, r#","complete":true,"next":1}"#, r#","complete":true,"complete":false}"#, r#","more":{"complete":true}}"#, r#","rows":[,"complete":true}"#] {
+        assert !says_complete(std.bytes.of_str("$start$end"))
+    }
+}
+
+test "a write ID that came before with something else puts no doubt on this write" {
+    let said = hemolith.wire.write_id_reused().message
+    assert unknown_message("write_id_reused", said, .Some(std.Uuid.nil()), false) == said && said.contains("may have happened")
 }
 
 test "each wait doubles, up to the longest" {
