@@ -11,13 +11,14 @@ Each mistake goes into a copy of the workspace, so nothing here changes your fil
 The tests written by hand go first. The random ones only run for a mistake that those miss, unless you ask for --everything, which
 lists every test that notices each mistake.
 
-Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything]
+Usage: plant_mistakes.py [--only WORDS]... [--at-once N] [--everything] [--through COMMAND]
 """
 
 import argparse
 import json
 import os
 import queue
+import shlex
 import shutil
 import subprocess
 import sys
@@ -30,6 +31,9 @@ WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
 BY_HAND = ("ordinary", "reads:", "rules:", "ids:", "layer:", "replies:", "structure:", "check:", "log:", "stopping:", "whole:")
 THE_REST = ("random:", "compare:", "saving:", "power:")
+
+# What runs each `blood` command, if there is anything.
+THROUGH = []
 
 # The end of the store's `Write.finish`, and a start for it that also finds out if this save had the root written again.
 LAST_OF_A_SAVE = """    s.wait_for(done?)?
@@ -421,7 +425,7 @@ MISTAKES = [
 def test(folder, names):
     """Runs the tests with these words in their names, and answers with Blood's own report."""
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), BLOOD_TEST_TIMEOUT_MS="90000")
-    command = ["blood", "--db", str(folder / "cache"), "--json", "test", str(PACKAGE)]
+    command = [*THROUGH, "blood", "--db", str(folder / "cache"), "--json", "test", str(PACKAGE)]
     for name in names:
         command += ["-k", f"hemolith.tables.{name}"]
     run = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
@@ -481,7 +485,9 @@ def main():
     args.add_argument("--only", action="append", help="plant only the mistakes with these words in their description")
     args.add_argument("--at-once", type=int, default=6, help="how many to run at the same time")
     args.add_argument("--everything", action="store_true", help="run every test for every mistake")
+    args.add_argument("--through", default="", help="a command that runs each `blood` command, such as one that waits for free memory")
     args = args.parse_args()
+    THROUGH[:] = shlex.split(args.through)
     chosen = [m for m in MISTAKES if not args.only or any(words in m[0] for words in args.only)]
     for what, file, old, _ in chosen:
         count = (WORKSPACE / PACKAGE / file).read_text().count(old)
