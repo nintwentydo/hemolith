@@ -371,6 +371,9 @@ fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], mos
 /// - A change to the structure makes no new references. One can't have a default, and only a field that was one already can become one. A row that's
 ///   written again keeps its entries.
 /// - Nobody can undo a part of a request. An undo drops all of `Work`.
+///
+/// `hemolith.run` doesn't count this as work of its own. It counts each row that goes, and so it also limits how many can. For each of those,
+/// this only asks every reference that could refuse whether a row is there, and stops at the first.
 priv fn note_users(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap<RowKey, ()>, cutoff: hemolith.run.Cutoff, mut pointed_from: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let lost: Vec<u32> = []
     for row in doomed.keys_view() {
