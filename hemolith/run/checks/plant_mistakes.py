@@ -116,6 +116,8 @@ MISTAKES = [
      "&& i < ready.quicker[ready.quicker.len() - 1].at", "&& i + 1 < ready.quicker[ready.quicker.len() - 1].at"),
     ("a second plan that takes too much gets the request refused", "ready.blood",
      "if why.kind is .TimeLimit | .Stopped { fail e } }", "if why.kind is .TimeLimit | .Stopped | .WorkLimit { fail e } }"),
+    ("a statement can still see the columns of a second plan that was given up", "ready.blood",
+     "    c.headings.clear()\n    c.sees_headings = false\n    c.leads = 0\n", "    c.leads = 0\n"),
     ("a second plan comes out of what the first one can take", "ready.blood",
      "    c.second_left = std.mem.replace(mut c.effort_left, left)\n", "    c.second_left = left\n"),
     ("planning a second time isn't counted", "ready.blood",

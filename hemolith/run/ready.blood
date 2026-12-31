@@ -171,8 +171,7 @@ priv fn statements(mut c: Checker, given: Asked) -> Statements needs { std.sys.C
     let at: u64 = 0
     while at < request.statements.len() {
         look(mut c, LOOK_PER_EXPRESSION)?
-        c.levels.clear()
-        c.totals = .Fine
+        start_statement(mut c)
         let newer: Option<hemolith.schema.Schema> = .None
         {
             let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { given.everything }
@@ -205,18 +204,26 @@ priv fn statements(mut c: Checker, given: Asked) -> Statements needs { std.sys.C
     Statements { steps, quicker, next }
 }
 
+/// Forgets where the last statement was. A second plan can be given up anywhere, and then nothing has tidied up after it.
+priv fn start_statement(mut c: Checker) {
+    c.levels.clear()
+    c.totals = .Fine
+    c.headings.clear()
+    c.sees_headings = false
+    c.leads = 0
+    c.lost_shortcut = false
+}
+
 /// Plans a statement. If an earlier one changes something, a reference could point at a missing row by the time this runs. Reading through one is
 /// refused, so this can't leave out a row that would have been. That means looking at every row of a table, when all but a few could be skipped.
 ///
 /// But hardly any request does leave one. So if that costs this statement a shortcut, it gets a second plan, for when every row is there. Which
 /// of the two it is, only the rows can say: see [[Runner.may_miss]].
 priv fn planned(mut c: Checker, q: Asked, s: hemolith.query.Statement, same_structure: bool) -> (Step, Option<Step>) needs { std.sys.Clock } fails { Stop } {
-    c.lost_shortcut = false
     let step = statement(mut c, q, s)?
     // After a change to the structure, no step counts on every row being there.
     if !c.lost_shortcut || !c.shortcuts || !same_structure || c.second_left == 0 { return (move step, .None) }
-    c.levels.clear()
-    c.totals = .Fine
+    start_statement(mut c)
     c.may_miss = false
     let left = std.mem.replace(mut c.effort_left, c.second_left)
     let other = try statement(mut c, q, s)

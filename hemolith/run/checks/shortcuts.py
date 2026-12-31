@@ -398,13 +398,17 @@ class Shapes:
             added.discard(id)
             return f"delete from Person where id = '{id}'"
 
+        def structure():
+            return self.pick(f"create table Extra{fresh()[-4:]} (person references Person optional)", f"create index on Post ({self.pick('kind', 'score', 'at, kind')})")
+
         def change():
             make = self.pick(add_person, add_post, add_post, lambda: f"insert into Link set id = '{fresh()}', a = {who()}, b = {who()}, w = {self.pick(1, 2)}",
                              lambda: f"insert into Liked set id = '{fresh()}', post = {self.id_of('Post')}, person = {who()}, m = 2",
                              lambda: f"update Post set author = {who()} where at < {self.pick(1, 3, 9)}", lambda: f"update Post set about = {who()} where {self.simple('score')}",
                              lambda: f"update Person set boss = {self.pick(who(), who(), 'boss.boss')} where {self.simple('n')}", lambda: f"update Link set b = {who()} where a = {self.person(whole=True)}" if not self.both else
                              f"update Link set b = {who()} where w = {self.pick(1, 2)}", lambda: f"update Person set n = 2 where name = 'ann'", lambda: f"delete from Liked where m = {self.pick(1, 2, 3)}",
-                             lambda: f"delete from Link where w = {self.pick(1, 2)}", lambda: f"delete from Post where at = {self.pick(1, 2, 3)}", *([delete_person] if self.chance(max(trouble, 0.1) * 2) else []))
+                             lambda: f"delete from Link where w = {self.pick(1, 2)}", lambda: f"delete from Post where at = {self.pick(1, 2, 3)}", *([delete_person] if self.chance(max(trouble, 0.1) * 2) else []),
+                             *([structure] if self.chance(0.2) else []))
             return make()
 
         def look():

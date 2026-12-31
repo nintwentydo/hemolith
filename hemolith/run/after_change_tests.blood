@@ -225,6 +225,28 @@ test "shortcuts: a second plan that takes too much is left out, and never gets a
     }
 }
 
+/// The second plan is given up in the middle of its `order by`, where a name can mean a column.
+test "shortcuts: a second plan that's given up leaves nothing behind for the next statement" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, up references T optional); insert into T set id = ${crowd_id(1)}, n = 1; insert into T set id = ${crowd_id(2)}, n = 2, up = ${crowd_id(1)}"
+        let add = "insert into T set id = ${crowd_id(3)}, n = 3, up = ${crowd_id(1)}"
+        let sums = std.text.join(["n + $i as c$i" for i in 0..1_500u64], ", ")
+        let keys = std.text.join(["c$i" for i in 0..1_500u64], ", ")
+        let unsorted = "select $sums from T where up.n = 1"
+        let big = "$unsorted order by $keys"
+        // Each name in `order by` is held against every column, and those are what takes too much.
+        let store = store_with(setup)?
+        defer MemoryStore.release(move store)
+        assert planning_of(store, "$add; $unsorted", false)? < SECOND_EFFORT / 2
+        for (next, wanted) in [("select n from T where c5 = 6", "unknown_field"), ("select n from T where c0 is not null order by n", "unknown_field"), ("update T set n = c7 where true", "unknown_field"),
+            ("delete from T where up.n = c1", "unknown_field"), ("select n as c5 from T where up.n = 1 order by c5", "changed 1")] {
+            let said = both_say_afresh(setup, "$add; $big; $next", Params.new())?
+            if !said.starts_with(wanted) { dbg("$next: ${said.len()} bytes, ${if said.len() > 200 { said[..200] } else { said[..] }}") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
 /// Whether a row is there decides how the rest of the request runs. Someone who can't read its table mustn't learn that from how much work it takes.
 test "shortcuts: a login hears no sooner about a hidden row that's missing than about one that's there" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

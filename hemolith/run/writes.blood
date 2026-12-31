@@ -294,11 +294,11 @@ priv fn rule(mut c: Checker, q: Asked, t: hemolith.schema.Table, id: hemolith.qu
     let needs = std.mem.replace(mut c.needs, [])
     let totals = c.totals
     c.in_rule = true
-    let node = condition(mut c, q, id)?
+    let node = try condition(mut c, q, id)
     c.in_rule = false
     c.totals = totals
     // Reading its own row to check a rule isn't something a user needs permission for.
     c.needs = move needs
     c.levels = move levels
-    node
+    node?
 }
