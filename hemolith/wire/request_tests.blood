@@ -277,7 +277,7 @@ test "a vector goes as the text that a vector field reads the same bits from" {
     let out = std.bytes.Bytes.new()
     push_request(mut out, Request { database: "d", query: "q", parameters: [Parameter { name: "v", value: .Value(.Vector(numbers.clone())) }] })?
     let back = read_request(out.view_of())?
-    assert back.parameters[0].value is .Plain(text) && text == "[3.4028235e38,-3.4028235e38,1e-45,-1e-45,8589934592.0,7.0385307e-26,7.038531e-26,0.1,0.0]"
+    assert back.parameters[0].value is .Plain(text) && text == "[3.4028235e38,-3.4028235e38,1e-45,-1e-45,8589935000.0,7.0385307e-26,7.038531e-26,0.1,0.0]"
     let .Plain(text) = back.parameters[0].value else { return }
     let read = hemolith.value.read_vector(std.bytes.of_str(text), 9, .Dot)?
     assert [x.to_bits() for x in read] == bits

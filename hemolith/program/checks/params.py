@@ -195,7 +195,7 @@ def meets(c):
         for field in FIELDS:
             for query in (f"insert into Every set n = 1000, {field} = $p", f"select n from Every where {field} = $p"):
                 e = refusal(c, query, p=sent)
-                if field in fits:
+                if field in fits and not (field == "j" and query.startswith("select")):     # JSON can be saved, and never compared.
                     need(e is None, f"{sent} was refused by a {FIELDS[field]} field: {e}")
                     ask(c, "delete from Every where n = 1000")
                     continue
