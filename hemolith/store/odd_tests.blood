@@ -22,6 +22,23 @@ test "odd: what isn't there can't be opened" {
     }
 }
 
+test "odd: making it again never takes a file that someone put there in the meantime" {
+    let mine = std.bytes.of_str("Hemolith, a database for the shop. These are my notes from Monday, and I need them.")
+    // It ended when it had only just begun, or when `data.new` said already that it's ours.
+    for (name, is_started) in [("data.new", false), ("log0", false), ("log1", false), ("log0", true), ("log1", true)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+            create("/other", small())?
+            std.sys.Fs.make_dir_all("/db")?
+            std.sys.Fs.write("/db/data.new", if is_started { std.sys.Fs.read("/other/data")? } else { [] })?
+            std.sys.Fs.write("/db/$name", mine)?
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            assert std.sys.Fs.read("/db/$name")? == mine
+            std.sys.Fs.remove("/db/$name")?
+            create("/db", small())?
+        }
+    }
+}
+
 test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u64) {
     provide { std.sys.MemFs } {
         let finished: u64 = 0

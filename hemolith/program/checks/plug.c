@@ -167,7 +167,11 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     char *old = calloc(1, len ? len : 1);
     if (!old) broken("memory");
     pthread_mutex_lock(&turn);
-    read_old(fd, old, len, offset);
+    // A file that's only open for writing has to be opened again to read it.
+    int from = fd;
+    if ((fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY && (from = REAL(open)(path, O_RDONLY | O_CLOEXEC)) < 0) broken("opening a file to read it");
+    read_old(from, old, len, offset);
+    if (from != fd) close(from);
     step();
     note_size(fd, path, offset + len, 0);
     note_write(path, offset, len, old);

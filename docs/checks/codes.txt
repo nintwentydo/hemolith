@@ -702,7 +702,7 @@ none: a server would have to have made four billion users and roles.
 
 --- broken_answer, broken_storage, saved_without_answer, no_users, impossible, lost_request, not_kept
 mistake: it says that one of Hemolith's own parts did something impossible.
---- damaged, damaged_entry, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
+--- damaged, damaged_entry, damaged_id, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
 mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
 --- bad_step, lost_entries, lost_load, lost_sorter, nothing_to_blame
 mistake: a change that goes through every row would have to lose track of its own work.
