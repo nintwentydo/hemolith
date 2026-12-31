@@ -52,7 +52,7 @@ fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, m
         let long: Option<(u64, hemolith.pages.LongValue)> = .None
         let more = false
         let bad: Option<u64> = .None
-        d.trees.walk(m, rows_tree(table), rows_spot(t), number_key(from), .None, .Forwards, A_FEW) { key, value =>
+        d.trees.walk(m, rows_tree(table), rows_spot(t), number_key(from), .None, .Forwards, A_FEW, batch.room().saturating_add(1)) { key, value =>
             if !is_first && !batch.has_room() { more = true; return false }
             let .Some(number) = number_in(key) else { bad = .Some(0); return false }
             match value {
@@ -122,7 +122,7 @@ fn read_highest(m: Here, plan: Plan, mut d: Desk, table: u32) -> Option<u64> nee
     let t = need_table(plan, table)?
     let last: Option<u64> = .None
     let is_bad = false
-    d.trees.walk(m, rows_tree(table), rows_spot(t), [], .None, .Backwards, 1) { key, _value => last = number_in(key); is_bad = last.is_none(); false }?
+    d.trees.walk(m, rows_tree(table), rows_spot(t), [], .None, .Backwards, 1, 1) { key, _value => last = number_in(key); is_bad = last.is_none(); false }?
     if is_bad { fail damaged_row(0) }
     last
 }
@@ -156,7 +156,7 @@ fn read_range(m: Here, plan: Plan, mut d: Desk, index: u32, keys: hemolith.run.K
     let more = false
     let is_bad = false
     let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
-    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, if backwards { .Backwards } else { .Forwards }, A_FEW) { key, _value =>
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, if backwards { .Backwards } else { .Forwards }, A_FEW, batch.room().saturating_add(1)) { key, _value =>
         if !is_first && !batch.has_room() { more = true; return false }
         let .Some(number) = last_number(key) else { is_bad = true; return false }
         batch.add(number)
@@ -183,7 +183,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     let i = need_index(plan, index)?
     let _ = need_table(plan, target.table)?
     let .Points(points) = plan.indexes[i].job else { fail fault("not_a_reference", index.to_u64()) }
-    if target.number == 0 || target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
+    // No row has the number 0, so nothing points at it. It's looked for all the same, or the time would say that a row isn't there.
+    if target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
     // Entries for a row that this request deleted stay until it finishes.
     if d.work.is_gone(target.table, target.number) { return false }
     let .Some(first) = first_above(after) else { return false }
@@ -198,7 +199,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     let more = false
     let is_bad = false
     let work = d.work
-    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW) { key, value =>
+    // Links are small, so a part has as many of them as it can. Asking twice means finding the place again.
+    d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED, batch.room().saturating_add(1)) { key, value =>
         if !is_first && !batch.has_room() { more = true; return false }
         let .Some(number) = last_number(key) else { is_bad = true; return false }
         is_first = false
@@ -251,7 +253,7 @@ fn read_targets(m: Here, plan: Plan, mut d: Desk, index: u32, table: u32, after:
         let last: u64 = first - 1
         let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
         let work = d.work
-        d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW) { key, _value =>
+        d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, A_FEW, MOST_COPIED) { key, _value =>
             if key.len() != at + 16 { is_bad = true; return false }
             let .Some(number) = number_in(key[at..at + 8]) else { is_bad = true; return false }
             if number == last {

@@ -114,7 +114,7 @@ MISTAKES = [
     ("a link's other end isn't updated when it moves", ROWS, (ENTRIES, "    for i in from..to { if p.key(i) == key && p.value(i) == value { return true } }", "    for i in from..to { if p.key(i) == key && p.value(i).len() == value.len() { return true } }")),
     ("going backwards gives the last one twice", ROWS, (READS, "            if !ends || std.bytes.cmp(place.bytes, d.to) is .Less {", "            if !ends {")),
     ("a missing row is left out", ROWS, (READS, "mut batch)? { batch.add_absent() }\n    }\n}\n\nfn read_find", "mut batch)? { continue }\n    }\n}\n\nfn read_find")),
-    ("the highest row number is the lowest one", ROWS, (READS, ".Backwards, 1) { key, _value => last", ".Forwards, 1) { key, _value => last")),
+    ("the highest row number is the lowest one", ROWS, (READS, ".Backwards, 1, 1) { key, _value => last", ".Forwards, 1, 1) { key, _value => last")),
     ("the highest row number isn't given once the request has changed the table", ROWS,
      (READS, "    let last: Option<u64> = .None\n    let is_bad", "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad")),
     ("trees from the last moment are used again", ROWS, (OPEN, "                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
