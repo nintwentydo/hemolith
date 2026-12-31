@@ -167,9 +167,10 @@ write could be refused for good because of what someone else was doing.
 **Checking** a request, before it runs, also has a limit on its work that nobody sets. It
 only matters for requests that are made to be slow, such as thousands of inserts into a
 table with thousands of fields, or a request that keeps changing the structure of a very
-large database. They're refused with `work_limit`. A field that loses a choice or a table
-it could point at is one step, and a request can have about 200,000 of those. The memory
-that checking takes isn't in the memory limit. The most we know of is about 330 MB.
+large database. They're refused with `work_limit`. A field that loses a choice is one step,
+and a request can have about 400,000 of those. A field that loses a table it could point
+at counts twice. The memory that checking takes isn't in the memory limit. The most we
+know of is about 330 MB.
 
 ## Speed
 
