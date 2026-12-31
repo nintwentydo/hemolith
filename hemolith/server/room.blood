@@ -13,6 +13,10 @@ priv linear struct Room {
     priv reading: u64 = 0,
     /// The place it runs in, and its database, which holds a turn for it. Having these is what lets it run.
     priv place: Option<(u64, u32)> = .None,
+    /// Whether it had to wait for any of this.
+    priv waited: bool = false,
+    /// Bytes of its answer, past the first [[UNCOUNTED_BYTES]].
+    priv answer: u64 = 0,
 }
 
 /// What's free of each thing that requests share.
@@ -25,13 +29,15 @@ priv struct Free {
     priv turns: Turns,
     /// Which places are taken, a bit for each. There's one for each turn.
     priv places: Vec<std.sync.Atomic<u64>>,
+    /// Bytes for answers that wait for their readers.
+    priv answers: std.sync.Semaphore,
 }
 
 priv fn all_free(s: Settings) -> Free {
     Free {
         bodies: std.sync.Semaphore.new(s.max_bodies_bytes), structures: std.sync.Semaphore.new(s.structures_running),
         reading: std.sync.Semaphore.new(s.max_reading_bytes), turns: new_turns(s.running, s.connections),
-        places: all_places(s.running),
+        places: all_places(s.running), answers: std.sync.Semaphore.new(s.max_answers_bytes),
     }
 }
 
@@ -70,13 +76,14 @@ priv fn take_place(places: [std.sync.Atomic<u64>]) -> u64 {
 
 priv fn give_place(places: [std.sync.Atomic<u64>], place: u64) { let _ = places[place / 64].fetch_and(~(1u64 << (place % 64)), .AcqRel) }
 
-/// Gives back all that a request holds, and it can't be used again.
+/// Gives back all that a request holds, and it can't be used again. Its answer has to be gone.
 priv fn leave(move room: Room, shared: Shared) needs { std.sys.Clock } {
     give_back(mut room, shared)
-    let Room { bodies: _, structure: _, reading: _, place: _ } = move room
+    let _ = hold_answer(mut room, 0, shared)
+    let Room { bodies: _, structure: _, reading: _, place: _, waited: _, answer: _ } = move room
 }
 
-/// Gives back all that a request holds now. It's fine to call it twice.
+/// Gives back all that a request holds now, apart from the room for its answer. It's fine to call it twice.
 priv fn give_back(mut room: Room, shared: Shared) needs { std.sys.Clock } {
     shared.free.bodies.release(room.bodies)
     shared.free.structures.release(if room.structure { 1 } else { 0 })
@@ -113,6 +120,33 @@ priv fn hold_body(mut room: Room, bytes: u64, shared: Shared) fails { Stopped } 
     room.bodies = cost
 }
 
+/// How much of its answer every connection can hold without asking.
+///
+/// So nothing shared is touched for a small answer, and slow readers can't keep one from going out. A reply that's saved with its write
+/// is never longer than this. It's only there once the write is saved, and by then it's too late to refuse it.
+priv const UNCOUNTED_BYTES: u64 = hemolith.wire.MAX_SAVED_BYTES
+
+/// Makes room for an answer that takes `bytes` of memory now, or gives some back if it took more before. False means there's no room, and
+/// then nothing has changed.
+///
+/// **It never waits.** Whoever asks may be the one write that others wait for, and room only comes back when some client reads.
+priv fn hold_answer(mut room: Room, bytes: u64, shared: Shared) -> bool {
+    let wanted = bytes.saturating_sub(UNCOUNTED_BYTES)
+    if wanted > room.answer && !shared.free.answers.try_acquire(wanted - room.answer) { return false }
+    if wanted < room.answer { shared.free.answers.release(room.answer - wanted) }
+    room.answer = wanted
+    true
+}
+
+/// Why an answer that takes this much memory was refused.
+priv fn no_room_for_answer(bytes: u64, s: Settings) -> hemolith.wire.Error {
+    if bytes.saturating_sub(UNCOUNTED_BYTES) > s.max_answers_bytes {
+        return hemolith.wire.Error.new(.Limit, "answer_too_big",
+            "Part of this answer has to go out at once, and takes more than the ${s.max_answers_bytes} bytes there are for all answers. This request changed nothing. Select less in each row, or raise the server's max_answers_bytes.")
+    }
+    busy("answers_busy", "Answers that other clients haven't read yet are using too much memory.")
+}
+
 /// The most memory that reading this text can take.
 priv fn reading_cost(kind: RequestKind, text: str, s: Settings) -> u64 {
     std.num.min(text.len() * s.reading_bytes_per_byte, match kind { .Query => s.query_reading_bytes, .Structure => s.structure_reading_bytes })
@@ -131,7 +165,7 @@ priv fn take_room(mut room: Room, database: u32, kind: RequestKind, text: str, d
     let s = shared.settings
     let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)
     if kind == .Structure {
-        if !take(shared.free.structures, 1, until, shared) {
+        if !take(shared.free.structures, 1, until, mut room.waited, shared) {
             return .Some(too_late(deadline, shared) ?? busy("structure_busy", "This server reads ${s.structures_running} structure requests at once, and there's one already."))
         }
         room.structure = true
@@ -139,12 +173,12 @@ priv fn take_room(mut room: Room, database: u32, kind: RequestKind, text: str, d
     let cost = reading_cost(kind, text, s)
     // Small ones are covered by how many can run at once, so nothing big can keep them waiting.
     if cost > s.small_reading_bytes {
-        if !take(shared.free.reading, cost, until, shared) {
+        if !take(shared.free.reading, cost, until, mut room.waited, shared) {
             return .Some(too_late(deadline, shared) ?? busy("memory_busy", "Reading this could take $cost bytes of memory, and other requests are using too much of it."))
         }
         room.reading = cost
     }
-    if !shared.free.turns.take(database, until, { => phase(shared) }) {
+    if !shared.free.turns.take(database, until, mut room.waited, { => phase(shared) }) {
         return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, up to ${s.running - s.running / 4} of them for one database, and none of those became free for this one in time."))
     }
     room.place = .Some((take_place(shared.free.places), database))
@@ -157,11 +191,13 @@ priv fn too_late(deadline: u64, shared: Shared) -> Option<hemolith.wire.Error> n
     if std.sys.Clock.now() >= deadline { .Some(out_of_time()) } else { .None }
 }
 
-/// Waits for `n` until then, or until the server is stopping.
+/// Waits for `n` until then, or until the server is stopping. `waited` is set if it wasn't there straight away.
 ///
 /// Waiting a piece at a time costs a request nothing. Blood's semaphore has no queue to lose a place in: each time
 /// something is given back, everyone who's waiting tries, and the first that fits gets it.
-priv fn take(free: std.sync.Semaphore, n: u64, until: u64, shared: Shared) -> bool needs { std.sys.Clock } {
+priv fn take(free: std.sync.Semaphore, n: u64, until: u64, mut waited: bool, shared: Shared) -> bool needs { std.sys.Clock } {
+    if free.try_acquire(n) { return true }
+    waited = true
     loop {
         let left = until.saturating_sub(std.sys.Clock.now())
         if free.acquire_timeout(n, std.time.nanos(std.num.min(left, LOOK_NS))) { return true }
@@ -174,5 +210,5 @@ priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.n
 /// One line with what's held now. All of it but the connections is 0 when no request is running.
 priv fn held_line(shared: Shared) -> str {
     let s = shared.settings
-    "Held: connections=${shared.open.load(.Acquire)} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${shared.free.turns.taken()}"
+    "Held: connections=${shared.open.load(.Acquire)} answers=${s.max_answers_bytes - shared.free.answers.available_permits()} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${shared.free.turns.taken()}"
 }

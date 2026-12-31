@@ -584,6 +584,10 @@ def messages_name_real_settings(server):
     too_much = lambda name: 10_001 if name == "running" else 10**14
     names = re.findall(r"^    pub (\w+): u64 =", (Path(__file__).parents[1] / "settings.blood").read_text(), re.M)
     expect(len(names) > 20, f"only found {names}")
+    # Whoever runs the real server has to be able to set them too, apart from the one that it works out from its databases.
+    settable = (Path(__file__).parents[2] / "program/settings.blood").read_text()
+    missing = [name for name in names if name != "other_files" and f'"{name}" => s.{name} = n,' not in settable]
+    expect(not missing, f"hemolith/program doesn't take {missing}")
     # The stand-in itself makes a place for each request that can run, so that one is only a little too much.
     for name, said in zip(names, side_by_side([lambda name=name: start(**{name: too_much(name)}) for name in names], 6)):
         expect(f"The setting {name} is {too_much(name)}." in said, f"with {name} too big, it said {said}")
@@ -609,11 +613,31 @@ def messages_name_real_settings(server):
         expect(ask(other.port)[0] == 200, f"it doesn't know the name that was given with {found[1]}")
 
 
+def messages_name_fields_that_work(server):
+    """The refusal of an unknown field lists the others, and each of those works. A field that the server knows and doesn't take yet isn't
+    in there. So whoever adds one has to say here how it's used, or gets to hear that it doesn't work."""
+    source = (Path(__file__).parents[2] / "wire/request.blood").read_text().split("priv fn read_fields(", 1)[1].split("\n}\n", 1)[0]
+    known = set(re.findall(r'key == "(\w+)"', source))
+    samples = {"database": "shop", "query": "who", "parameters": {"a": 1}, "write_id": v7(), "time_limit_ms": 10_000, "row_limit": 10, "read_only": True}
+    expect(len(known) > 6, f"only found {known}")
+
+    def ask(**more):
+        status, body = server.client().send(json.dumps({"database": "shop", "query": "who", **more}))
+        return status, json.loads(body)
+
+    status, said = ask(nothing=1)
+    expect(status == 400 and said["error"]["code"] == "unknown_request_field", f"an unknown field got {status} {said}")
+    listed = set(re.findall(r"\w+", said["error"]["message"].split("It can have ")[1])) - {"and"}
+    for field in sorted(known | listed):
+        status, said = ask(**{field: samples.get(field, "a name")})
+        expect((status == 200) == (field in listed), f"{field} got {status} {str(said)[:300]}, and the message lists {sorted(listed)}")
+
+
 CHECKS = [
     (messages_name_real_settings, ["ann"]), (whole_numbers, ["ann"]), (decimals, ["ann"]), (floats, ["ann"]), (minus_zero, ["ann"]), (text, ["ann"]), (times, ["ann"]), (broken_text, ["ann"]), (not_an_object, ["ann"]), (other_types, ["ann"]), (big_answers, ["ann"]),
     (everyone_gets_their_own, [f"user {i}" for i in range(32)]), (refused_logins_run_nothing, ["ann", "bob"]),
     (names_with_colons, ["a:b", "100%", "%3A", ":", "José", "a b\"c"]), (logs_keep_secrets, ["ann", "bob\n2026 request=1 status=200"]),
-    (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
+    (messages_name_fields_that_work, ["ann"]), (failures, ["ann"]), (writes_sent_again, ["ann"]), (repeats_at_once, ["ann"]), (only_reading, ["ann"]), (saving_slowly, ["ann"]), (bad_write_ids, ["ann"]),
 ]
 
 
