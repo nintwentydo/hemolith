@@ -35,7 +35,7 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `time_limit_ms` | `30 seconds` | How long a request gets if it doesn't say |
 | `max_time_limit_ms` | `10 minutes` | The longest a request can ask for |
 | `connections` | `200` | Connections at once |
-| `running` | `86` | Requests running at once. One database can have three quarters of them, so one bad disk can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
+| `running` | `86` | Requests running at once. One database can have three quarters of them, so one whose disk hangs can't stop the others. The rest wait a second for a turn, and then get `too_busy`. |
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |

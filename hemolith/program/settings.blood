@@ -25,7 +25,8 @@ fn read_settings(folder: str) -> (hemolith.server.Settings, hemolith.engine.Opti
         set(mut s, mut o, name, n)?
     }
     if s.running > MOST_RUNNING { fail Failed { text: "The setting running is ${s.running}. A database can have at most $MOST_RUNNING requests running at once." } }
-    o.database.store.sessions = s.running.saturating_add(OTHER_SESSIONS)
+    // Each one takes 80 kB of the cache, so there shouldn't be more than can ever be used.
+    o.database.store.sessions = hemolith.server.most_for_one(s.running) + OTHER_SESSIONS
     (s, o)
 }
 

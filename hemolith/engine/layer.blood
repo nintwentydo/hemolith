@@ -93,10 +93,12 @@ fn Engine.allowed(e: Engine, by: hemolith.access.Login, database: str) -> Option
 fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
               send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
-    // By its number, not its name. Somebody can have removed that database and made another one with the same name since the login's
-    // permissions were looked up. They say nothing about the new one, and it may not remember that it refused this write.
-    match move e.places.find_number(work.allowed.database_number()) {
+    match move e.places.find(work.request.database) {
         .Open(o) => {
+            // Somebody can have removed that database and made another one with the same name since the login's permissions were looked up.
+            // They say nothing about the new one, and it may not remember that it refused this write.
+            let is_same = o.with { x => x.number == work.allowed.database_number() }
+            if !is_same { let_go(move o); fail not_there(work.request.database) }
             let done = o.with { x => try answer_request(x, e.options, work, mut answer, send) }
             let_go(move o)
             done?

@@ -13,6 +13,7 @@ test "however many databases hang, the next one still gets a turn, until there a
         let cases: Vec<(u64, Vec<u64>)> = [(1, [1]), (2, [2]), (4, [3, 1]), (8, [6, 1, 1]), (16, [12, 1, 1, 1, 1]), (64, [48, 5, 4, 2, 2, 1, 1, 1]), (86, [65, 7, 5, 3, 2, 1, 1, 1, 1])]
         for (all, want) in cases {
             let t = new_turns(all, 4)
+            std.test.assert_eq("$all turns, the most for one", most_for_one(all), want[0])
             for i in 0..want.len() { std.test.assert_eq("$all turns, database $i", hog(t, i.to_u32()), want[i]) }
             assert hog(t, 99) == 0 && t.taken() == all
             for i in 0..want.len() { for _ in 0..want[i] { t.give_back(i.to_u32()) } }

@@ -696,6 +696,12 @@ def little_memory(program):
         server.start()
         check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
         print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+    # Each request that can run at once needs a bit of the cache, so the usual number of them has to leave this room.
+    with Real(program, ("a",), cache_mb=6) as server:
+        server.start()
+        c = server.client()
+        c.ask("create table T (n int); insert into T set n = 1", database="a")
+        check(c.value("select count(*) as n from T", database="a") == 1, "a database can't be used with cache_mb=6")
 
 
 def left_alone(program):

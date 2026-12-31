@@ -21,21 +21,24 @@ linear enum Job {
     Finish { number: u32, open: Vec<std.sync.Shared<Opened>>, is_removed: bool },
 }
 
-/// How many keepers work at once. With more than one, a slow disk doesn't hold up the other databases.
+/// How many keepers work at once. With more than one, a slow disk doesn't hold up the other databases. With many, playing back their logs
+/// would take a lot of memory after a crash.
 pub const KEEPERS_AT_ONCE: u64 = 4
-/// A keeper that has been at one job for this long doesn't count as working, because its disk may never answer. Another takes its place.
-priv const STUCK_NS: u64 = 2_000 * MS
-/// How often a keeper that isn't needed looks whether it is.
+/// A keeper that has been at one job for this long doesn't count any more, because its disk may never answer. A healthy one can take this
+/// long too, if it has a big log to play back. Then a few more work at once than there should.
+priv const STUCK_NS: u64 = 10_000 * MS
+/// How often a spare keeper looks whether it's needed.
 priv const SPARE_NS: u64 = 100 * MS
 
-/// Looks after every database until [[Engine.stop]], and then clears their logs. Run it on a few threads, and give each its own `rank`,
-/// from 0. The first [[KEEPERS_AT_ONCE]] work all the time. The rest are spare: one more works for each that's stuck, so a disk that
-/// hangs for many databases doesn't keep everybody from the healthy ones. The small database isn't one of them. See
+/// Looks after every database until [[Engine.stop]], and then clears their logs. The small database isn't one of them. See
 /// [[Engine.look_after_own]].
+///
+/// Run it on more threads than [[KEEPERS_AT_ONCE]], and give each its own `rank`, from 0. No more than that many work at once, besides the
+/// ones that are stuck. So the rest are spare, and a disk that hangs for many databases doesn't keep everybody from the healthy ones.
 pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
-        if !e.is_needed(rank, now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
+        if rank >= KEEPERS_AT_ONCE && !e.has_stuck(now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
         match move e.next_job(now) {
             .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
             .Upkeep { number, open } => {
@@ -50,18 +53,23 @@ pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Rando
             },
         }
     }
-    if e.is_needed(rank, std.sys.Clock.now()) { e.clear_logs() }
+    e.clear_logs()
 }
 
-/// Whether a keeper with this rank should work now. It's always so for the first few, and for one more for each that's stuck.
-priv fn Engine.is_needed(e: Engine, rank: u64, now: u64) -> bool {
-    if rank < KEEPERS_AT_ONCE { return true }
-    let stuck: u64 = e.places.all.with { mut all =>
-        let n: u64 = 0
-        for i in 0..all.len_linear() { if all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= STUCK_NS { n += 1 } }
-        n
+priv fn is_stuck(p: Place, now: u64) -> bool { p.is_claimed && now.saturating_sub(p.claimed_at) >= STUCK_NS }
+
+priv fn Engine.has_stuck(e: Engine, now: u64) -> bool {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if is_stuck(all[i], now) { return true } }
+        false
     }
-    rank < KEEPERS_AT_ONCE + stuck
+}
+
+/// Whether as many keepers are working as there should be. Whoever asks takes a job under the same lock.
+priv fn are_enough(all: Vec<Place>, now: u64) -> bool {
+    let n: u64 = 0
+    for i in 0..all.len_linear() { if all[i].is_claimed && !is_stuck(all[i], now) { n += 1 } }
+    n >= KEEPERS_AT_ONCE
 }
 
 /// Moves what's in each database's log into its data file, so that the next start has next to nothing to read. That start would do the
@@ -80,6 +88,8 @@ priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
             // Whoever changes this holds the same lock, so it can't change between here and the claim.
             let now = std.sys.Clock.now()
             if now >= e.clear_until.load(.Acquire) { return .None }
+            // They go on until every log is clear.
+            if are_enough(all, now) { return .None }
             for i in 0..all.len_linear() {
                 if all[i].is_claimed || all[i].is_cleared || all[i].is_removed || all[i].open.len_linear() == 0 { continue }
                 all[i].claim(now)
@@ -153,8 +163,7 @@ priv const MOST_NOTES: u64 = 20
 /// Something that happened, and when it was first told.
 struct Note { text: str, told: Option<u64> }
 
-/// Leaves something for the server's log.
-pub fn Engine.note(e: Engine, text: str) {
+fn Engine.note(e: Engine, text: str) {
     e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
 }
 
@@ -185,6 +194,7 @@ fn Engine.next_job(e: Engine, now: u64) -> Job {
     e.places.all.with { mut all =>
         // The keeper may have looked just before [[Engine.stop]].
         if e.is_stopping.load(.Acquire) { return .Wait(0) }
+        if are_enough(all, now) { return .Wait(UPKEEP_NS) }
         let best: Option<u64> = .None
         for i in 0..all.len_linear() {
             if all[i].is_claimed { continue }

@@ -22,7 +22,7 @@ FOLDER is where everything is kept. Only one hemolith can use a folder at a time
 struct Failed { text: str }
 
 /// How many threads look after databases. Only a few of them work at once, and the rest take over from any that a disk holds up. So if a disk
-/// hangs, the healthy databases are looked after until it holds up this many. By then there's hardly a turn left for a request either.
+/// hangs, the healthy databases are looked after until it holds up this many.
 priv const KEEPERS: u64 = 16
 /// How long the server waits for all of them to be opened before it listens. One that takes longer is opened while the server runs. **Until
 /// it listens, `serve` itself never uses a database's folder,** because the disk might not answer.
@@ -184,7 +184,7 @@ priv fn serve(folder: str)
     }
     let served: Option<str> = .None
     let (go, looked, over) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
-    let (is_missing, is_late) = (std.sync.Atomic.new(false), std.sync.Atomic.new(false))
+    let is_missing = std.sync.Atomic.new(false)
     let unknown: std.sync.Mutex<Option<str>> = std.sync.Mutex.new(.None)
     let until: u64 = 0
     scope {
@@ -199,10 +199,7 @@ priv fn serve(folder: str)
         // This looks into the databases' folders too.
         keepers.push_linear(fork {
             if !is_missing.load(.Acquire) && is_on_its_own(go) {
-                shared.with { e =>
-                    let text = about_unknown(folder, e)
-                    unknown.with { mut u => u = text.clone(); if text is .Some(t) { if is_late.load(.Acquire) { e.note(t) } } }
-                }
+                shared.with { e => let text = about_unknown(folder, e); unknown.with { mut u => u = text } }
             } else { is_missing.store(true, .Release) }
             looked.release(1)
             over.release(1)
@@ -215,9 +212,8 @@ priv fn serve(folder: str)
             if has_looked && !shared.with({ e => e.is_opening() }) { break }
             is_told = ready.is_told_to_stop(1_000_000)
         }
-        // Not any later. Once the server runs, only its own log says anything, so whoever is still looking leaves it for that.
-        let found: Option<str> = unknown.with { mut u => is_late.store(true, .Release); u.clone() }
-        let text: Option<str> = if has_looked || found.is_some() { found } else if is_told { .None } else { .Some("Can't tell yet whether everything in $folder/databases belongs to a database, because a disk is slow or doesn't answer.") }
+        // Not any later. Once the server runs, only its own log says anything, and by then such a folder could be a new database.
+        let text: Option<str> = if has_looked { unknown.with { mut u => u.clone() } } else if is_told { .None } else { .Some("Can't tell yet whether everything in $folder/databases belongs to a database, because a disk is slow or doesn't answer. The next start looks again.") }
         if text is .Some(t) { hemolith.server.say_last(t) }
         // Those that are open have their files now, so they don't count twice.
         settings.other_files = shared.with { e => e.more_files() }
