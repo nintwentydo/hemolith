@@ -78,7 +78,7 @@ Letting go of a tree means reading all of it, because only its own pages say whi
 - **A part uses the space that's kept back for deletes,** so a full disk can finish a drop. The pages can be used again after the next tidy-up, and one is due after every 128 MB of them.
 - **If a page of a dropped tree is damaged, what's left of that tree stays,** and other dropped trees go as usual. Nobody misses anything in it, so the database carries on. The full check says which page it is.
 - **If that only shows after its part was saved, opening leaves the part out.** The page can have been damaged since, or it's one that two places lead to, which a part can't always tell. The changes after it then have less room than they had the first time. So on a full disk, opening can fail with `disk_full` until there's more room. That takes damage, a full disk and a crash together.
-- **If the disk can't read a page, everything that's left waits.** The next try is about a minute later, or when something else is dropped.
+- **If the disk can't read a page, the other dropped trees go first.** Then that tree's next try is about a minute later, or when something else is dropped.
 - **If nobody ever calls `upkeep`, the writes do these parts.** If `upkeep` is only late, they don't, so that no save has to do a lot.
 
 `Snapshot.trees` leaves these trees out.

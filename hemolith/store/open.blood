@@ -236,7 +236,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
             saved, roots,
             // `save_first` says which log file it is.
-            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, pace: Pace { is_running: false, work: 0, done: 0, is_out: false, from: Line { done: 0, used: 0 }, idle: 0, is_counted: false, is_overdue: false }, dropped: .Some(0), damaged: [], rest: 0, cleared: 0, held_back: 0, squeezes: 0, tidied: 0, written: 0,
+            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, pace: Pace { is_running: false, work: 0, done: 0, is_out: false, from: Line { done: 0, used: 0 }, idle: 0, is_counted: false, is_overdue: false }, dropped: .Some(0), damaged: [], unread: [], rest: 0, cleared: 0, held_back: 0, squeezes: 0, tidied: 0, written: 0,
         }),
         most_unwritten: frames - std.num.max(frames / 4, 1), never: std.sync.Semaphore.new(0),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),

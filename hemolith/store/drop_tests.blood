@@ -33,15 +33,15 @@ priv fn with_big_tree(options: Options) needs { std.sys.Fs, hemolith.direct.Disk
     defer db.close()
     let s = db.open_session()?
     defer s.close()
-    load_big_tree(s)?
+    load_big_tree(s, 1)?
 }
 
-/// Makes tree 1 again as it is at step 0, straight into the file.
-priv fn load_big_tree(s: Session) needs { std.sys.Fs } fails { Error } {
+/// Makes a tree again as tree 1 is at step 0, straight into the file.
+priv fn load_big_tree(s: Session, tree: u64) needs { std.sys.Fs } fails { Error } {
     let w = s.begin()?
     let l = w.start_load(s, 100)
     for i in 0u64..HAS[0] { if (try l.add(s, number_key(i).view_of(), value_at(0, i).view_of())) is .Err(e) { l.give_up(s); w.give_up(s, ()).wait(s)?; fail e } }
-    if (try w.take_load(s, move l, 1)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    if (try w.take_load(s, move l, tree)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
     w.finish_without_log(s)?
 }
 
@@ -723,6 +723,40 @@ test "drop: a damaged tree keeps its own space and no other's" {
     }
 }
 
+test "drop: a page that the disk can't read keeps its own tree and no other's" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        let options = Options { log_limit: 1 << 40, ..tight() }
+        with_big_tree(options)?
+        let db = open<Error>("/db", options, big_step_again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        let one = db.stats().live
+        load_big_tree(s, 3)?
+        let both = db.stats().live
+        {
+            let w = s.begin()?
+            if (try w.drop_tree(s, 3)) is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+            w.finish(s, 0, number_key(6).view_of(), .Frees)?
+        }
+        // This one is dropped last, so it would be the first to go. Only its pages are at the start of the file.
+        save_step(s, 1)?
+        Drive.set_faults(Faults { unreadable: std.u64.MAX << FIRST + 3 })
+        for _ in 0u64..3 {
+            let calls: u64 = 0
+            while s.store.with_desk({ mut d => d.rest }) == 0 { s.upkeep()?; calls += 1; assert calls < 100 }
+            let live = db.stats().live
+            assert one > 80 && both > one * 3 / 2 && live > 20 && live <= one && may_be_left(s)
+            for _ in 0u64..REST { s.upkeep()? }
+        }
+        Drive.set_faults(Faults {})
+        let _ = clear_all(s)?
+        assert db.stats().live < 5 && step_now(s)? == 1
+        is_healthy(s)?
+    }
+}
+
 /// `upkeep` says nothing about a read that failed, so whoever calls it doesn't know that the session needs anything.
 test "drop: after a read that failed, a part still has its pages before it takes the turn" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
@@ -741,7 +775,7 @@ test "drop: after a read that failed, a part still has its pages before it takes
         while s.store.with_desk({ mut d => d.rest }) == 0 { s.upkeep()?; calls += 1; assert calls < 100 }
         Drive.set_faults(Faults {})
         // A tree that came after that read. Its pages went straight to the file.
-        load_big_tree(other)?
+        load_big_tree(other, 1)?
         other.wait_for(hand_in_step(other, 1)?)?
         let most = s.store.most_unwritten / 8
         let (parts, ahead) = (0u64, 0u64)
