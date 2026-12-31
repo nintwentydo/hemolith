@@ -224,27 +224,31 @@ priv fn said(q: Asked, at: hemolith.query.Span) -> str {
 
 /// The same words in quotes. A text constant has its own already.
 priv fn quoted(q: Asked, at: hemolith.query.Span) -> str {
+    let start = std.num.min(at.start.to_u64(), q.text.len())
+    let end = std.num.clamp(at.end.to_u64(), start, q.text.len())
     let words = said(q, at)
-    match text_end(words) {
-        .Some(end) if end == words.len() => words,
-        // It was cut short, and its last quote went with the rest.
-        .None => "$words'",
-        _ => "'$words'",
-    }
+    if !is_text_constant(q.text[start..end]) { return "'$words'" }
+    if end - start <= MOST_SAID { return words }
+    // It's cut short, and its last quote went with the rest. Half of a doubled quote would look like the end.
+    let kept = words.len() - "…".len()
+    let quotes: u64 = 0
+    while kept - quotes > 1 && words.byte(kept - quotes - 1) == '\'' { quotes += 1 }
+    "${words[..kept - quotes % 2]}…'"
 }
 
-/// Where a text constant that starts here ends. 0 if it doesn't start with one, and `.None` if it doesn't end.
-priv fn text_end(words: str) -> Option<u64> {
-    if !words.starts_with("'") { return .Some(0) }
+/// Whether this is one text constant, from its first quote to its last.
+priv fn is_text_constant(words: [u8]) -> bool {
+    if words.len() < 2 || words[0] != '\'' { return false }
     let i: u64 = 1
     while i < words.len() {
-        if words.byte(i) == '\'' {
-            if i + 1 == words.len() || words.byte(i + 1) != '\'' { return .Some(i + 1) }
+        if words[i] == '\'' {
+            if i + 1 == words.len() { return true }
+            if words[i + 1] != '\'' { return false }
             i += 1
         }
         i += 1
     }
-    .None
+    false
 }
 
 /// The most of anyone's words a message repeats.

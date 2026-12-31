@@ -38,7 +38,7 @@ test "something too long is refused with the most there can be" {
         let params = Params.new()
         params.set("long", .Text("x".repeat(600_000)))
         let said = say(store, "insert into T set a = $$long, b = $$long", params, anything)
-        assert said.ends_with(": This row doesn't fit in T. It's too long. One value can have up to 1048576 bytes, and a whole row up to 1114112. []")
+        assert said.ends_with(": This row doesn't fit in T. It's too long. One value can have up to 1048576 bytes, and a whole row up to 1114112 as it's stored. []")
         params.set("long", .Text("x".repeat(1_048_577)))
         let alone = say(store, "insert into T set a = $$long", params, anything)
         if !alone.contains("1048576 bytes") { dbg(alone.clone()) }
@@ -54,6 +54,10 @@ test "text in a refusal has one pair of quotes" {
             ("select name from Person where 'it''s' = true", "Can't compare 'it''s', which is text, with"),
             ("select name from Person where '' = true", "Can't compare '', which is text, with"),
             ("select name from Person where $long = true", "Can't compare '${"a".repeat(59)}…', which is text, with"),
+            // A doubled quote isn't cut in half, and a longer expression isn't taken for the text it starts with.
+            ("select name from Person where '${"a".repeat(58)}''s' = true", "Can't compare '${"a".repeat(58)}…', which is text, with"),
+            ("select name from Person where '${"a".repeat(57)}''s' = true", "Can't compare '${"a".repeat(57)}''…', which is text, with"),
+            ("select name from Person where ($long = 'b') = 'c'", "Can't compare ''${"a".repeat(59)}…', which is a boolean, with"),
             ("select name from Person where name = true", "Can't compare 'name', which is text, with 'true', which is a boolean. []"),
             ("select name from Person where ('a' = 'b') = 'c'", "Can't compare ''a' = 'b'', which is a boolean, with"),
         ])?
@@ -70,7 +74,7 @@ test "a route that can't carry on says where its links go" {
 
 test "an average that never ends says what to do instead" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app. []"
+        let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count of those values, and divide in your app. []"
         each_says("create table T (g int); create table Kid (n int, of references T inverse kids);
             insert into T set g = 1; insert into Kid set n = 1, of = one(T); insert into Kid set n = 1, of = one(T); insert into Kid set n = 2, of = one(T)", [
             ("select avg(n) as x from Kid", instead.clone()),
@@ -306,5 +310,38 @@ test "a keyword in place of a name and a comparison with null have codes of thei
             ("select n from T where n = null", "not read: null_comparison "),
             ("select n from T where n < null", "not read: null_comparison "),
         ])?
+    }
+}
+
+test "a quote in a name is doubled, so one name can't look like two" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        each_says("create table T (n int); create table U (name text unique, of references T, kind enum('it''s', 'b') default 'it''s', named by name); create table V (kind enum('it''s', 'b') unique, of references T, named by kind);
+            insert into T set n = 1; insert into T set n = 2; insert into U set name = 'a'' and ''b', of = one(T where n = 1); insert into V set kind = 'it''s', of = one(T where n = 2)", [
+            ("delete from T where n = 1", "1 in U, through of ('a'' and ''b'). ["),
+            ("delete from T where n = 2", "1 in V, through of ('it''s'). ["),
+            ("insert into U set name = 'a'' and ''b', of = one(T where n = 1)", "the same name, 'a'' and ''b', which has to be unique"),
+            ("insert into V set kind = 'it''s', of = one(T where n = 1)", "the same kind, 'it''s', which has to be unique"),
+        ])?
+    }
+}
+
+/// Only so many tables have their rows named. If hidden ones counted, the names that are left out would say how many of those there are.
+test "how many rows are named in a refused delete says nothing about hidden tables" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let heard: Vec<str> = []
+        for more in ["", ", b = one(T)", ", b = one(T), c = one(T)"] {
+            let parts: Vec<str> = ["create table T (n int); create table Secret (a references T, b references T optional, c references T optional); insert into T set n = 1; insert into Secret set a = one(T)$more"]
+            for i in 1..=12u64 { parts.push("create table N$i (name text, of references T, named by name); insert into N$i set id = '${uid(i).text()}', name = 'Name$i', of = one(T)") }
+            let store = store_with(std.text.join(parts, "; "))?
+            defer MemoryStore.release(move store)
+            let secret = number_of_table(store.schema(), "Secret")
+            heard.push(say(store, "delete from T where true", Params.new(), { need => need.table != secret || need.action is .Delete }))
+        }
+        if !heard[0].contains("'Name10'") || heard[0].contains("'Name11'") { dbg(heard[0].clone()) }
+        assert heard[0].starts_with("delete_blocked") && heard[0].contains("'Name10'") && !heard[0].contains("'Name11'") && heard[0].contains("some that this login can't see")
+        for i in 1..heard.len() {
+            if heard[i] != heard[0] { dbg("${heard[i]}, not ${heard[0]}") }
+            assert heard[i] == heard[0]
+        }
     }
 }

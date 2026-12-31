@@ -89,7 +89,7 @@ priv fn finish_adder(a: Adder) -> hemolith.value.Value fails { NoTotal } {
 @cold
 priv fn total_refused(mut r: Runner, e: hemolith.value.Error, what: hemolith.value.Aggregate, places: Places, at: hemolith.query.Span) -> Stop {
     if what is .Average && e.kind is .Inexact && !(places is .Fixed(_)) {
-        return stop(mut r, .Inexact, at, "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app.")
+        return stop(mut r, .Inexact, at, "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count of those values, and divide in your app.")
     }
     sum_refused(mut r, e, places is .Fixed(_), at)
 }

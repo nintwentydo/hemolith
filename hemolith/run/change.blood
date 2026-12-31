@@ -100,7 +100,7 @@ priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>
     r.new_row.clear()
     hemolith.value.push_row(mut r.new_row, t.version, t.slots, values) catch {
         e => {
-            let why = if e.kind is .TooLong { "It's too long. One value can have up to ${hemolith.value.MAX_VALUE_BYTES} bytes, and a whole row up to ${hemolith.value.MAX_ROW_BYTES}." } else { e.message() }
+            let why = if e.kind is .TooLong { "It's too long. One value can have up to ${hemolith.value.MAX_VALUE_BYTES} bytes, and a whole row up to ${hemolith.value.MAX_ROW_BYTES} as it's stored." } else { e.message() }
             fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. $why")
         },
     }
@@ -362,6 +362,8 @@ priv fn first_lost(mut r: Runner, unsaid: Vec<Unsaid>, move left: Vec<u64>) -> O
         let units = batch.len() + batch.len() * left.len() / FIELDS_PER_UNIT
         if units > r.work_left {
             let next: view Unsaid = unsaid[left[0]]
+            // Without this it wouldn't be clear that work is what's short. See [[ran_short]].
+            r.work_left = 0
             fail stop(mut r, .LosesData, next.at, "This would lose ${next.what}. The table has too many rows to look through them all for data. If that's what you want, add with data.")
         }
         spend(mut r, units)?
@@ -448,7 +450,17 @@ priv fn save_refused(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         },
         .DeleteBlocked(found) => {
             let names: Vec<str> = []
-            for i in 0..std.num.min(found.len(), MOST_TABLES_NAMED) { names.push(if has_number(unseen, found[i].table) { "" } else { blocker_names(schema, found[i]) }) }
+            let named: u64 = 0
+            for i in 0..found.len() {
+                if named == MOST_TABLES_NAMED { break }
+                // A hidden one doesn't count, or the names that are left out would say how many there are.
+                if has_number(unseen, found[i].table) {
+                    names.push("")
+                    continue
+                }
+                named += 1
+                names.push(blocker_names(schema, found[i]))
+            }
             return blocked_error(found, schema, unseen, names)
         },
         _ => {},
@@ -491,15 +503,15 @@ priv fn value_words(schema: hemolith.schema.Schema, t: hemolith.schema.Table, sl
         .Missing | .Damaged => return .None,
     }
     match v {
-        .Text(text) => .Some("'${shorten(text)}'"),
-        .Enum(choice) => {
-            let text = schema.choice_text(choice)?
-            .Some("'$text'")
-        },
+        .Text(text) => .Some(in_quotes(shorten(text))),
+        .Enum(choice) => .Some(in_quotes(schema.choice_text(choice)?)),
         .Missing | .Json(_) | .Bytes(_) | .Reference(_) => .None,
         _ => (try hemolith.value.to_text(v)).ok(),
     }
 }
+
+/// Text as a request writes it, so that one name can't look like two.
+priv fn in_quotes(text: str) -> str { "'${text.replace("'", "''")}'" }
 
 /// How many tables a refused delete gives the names of rows from. It reads those rows, and there can be thousands of tables.
 priv const MOST_TABLES_NAMED: u64 = 10
