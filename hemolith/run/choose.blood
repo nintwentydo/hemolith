@@ -80,7 +80,9 @@ priv fn has_heading(p: Plan, id: u32) -> bool {
 }
 
 /// Counts going through the indexes of a table. It can have thousands, and so can a request have small tables. This doesn't
-/// depend on whether they're used, so that a request is never refused with shortcuts and answered without.
+/// depend on whether they're used, so that it comes to the same with shortcuts and without. What a shortcut does with an index
+/// after that is counted on its own. So a request with thousands of parts, on a table with thousands of indexes, can still be
+/// refused with shortcuts and answered without.
 priv fn count_indexes(mut c: Checker, q: Asked, source: Source) needs { std.sys.Clock } fails { Stop } {
     let number = match source {
         .Table(t) => t,

@@ -482,6 +482,12 @@ pub fn NumberBatch.add_link(mut b: NumberBatch, number: u64, other: u64) {
     b.others.push(other)
 }
 
+/// Adds many links at once. The two lists have to be as long as each other, and there has to be room.
+pub fn NumberBatch.add_links(mut b: NumberBatch, numbers: Vec<u64>, others: Vec<u64>) {
+    b.numbers.append_copy(numbers)
+    b.others.append_copy(others)
+}
+
 @inline
 pub fn NumberBatch.len(b: NumberBatch) -> u64 { b.numbers.len() }
 
