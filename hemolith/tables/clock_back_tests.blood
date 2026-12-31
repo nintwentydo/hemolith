@@ -4,9 +4,9 @@ namespace hemolith.tables
 
 /// Every way to ask about a write that has nothing left to do. `again` is what it hears, and `why` is what a second reply is refused with.
 /// Nothing that's kept may change.
-priv fn never_twice(mut s: Session, hour: u64, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: str) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(hour * HOUR) } { never_twice_now(mut s, write, again, why)? } }
+priv fn never_twice(mut s: Session, hour: u64, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: hemolith.run.ChangeError) needs { std.sys.Fs, std.sys.Random } fails { Error, hemolith.run.ChangeError } { provide { At(hour * HOUR) } { never_twice_now(mut s, write, again, why)? } }
 
-priv fn never_twice_now(mut s: Session, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+priv fn never_twice_now(mut s: Session, write: hemolith.run.WriteKey, again: hemolith.run.Earlier, why: hemolith.run.ChangeError) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
     assert standing_now(mut s, write)? == again
     let second = hemolith.run.SavedReply { write, reply: [99] }
     {
@@ -14,7 +14,7 @@ priv fn never_twice_now(mut s: Session, write: hemolith.run.WriteKey, again: hem
         defer m.close()
         provide { Tables.Stored(m) } {
             begin_now()?
-            assert (try hemolith.run.Changes.finish(.Some(second.clone()), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused(why, 0))
+            assert (try hemolith.run.Changes.finish(.Some(second.clone()), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(why.clone())
             hemolith.run.Changes.undo()
             assert hemolith.run.Changes.keep_refusal(second)? == again
         }
@@ -50,8 +50,8 @@ test "clock: a saved write is still found when the server's clock has gone back"
             if is_new { keep(mut s, 100 * HOUR, write, 7)? }
             // At 85, its ID is from 25 hours ahead.
             for hour in [100u64, 86, 85, 1] {
-                never_twice(mut s, hour, write, .Same([7]), "write_id_used")?
-                never_twice(mut s, hour, write_key(110, 1, 2), .Different, "write_id_used")?
+                never_twice(mut s, hour, write, .Same([7]), refused("write_id_used", 0))?
+                never_twice(mut s, hour, write_key(110, 1, 2), .Different, refused("write_id_used", 0))?
             }
             // Nobody has sent these.
             assert standing(mut s, 86 * HOUR, write_key(110, 2, 1))? == .New
@@ -75,11 +75,64 @@ test "clock: a write whose reply has gone is still refused when the server's clo
                 // More than a day after its ID, so this one clears it away.
                 keep(mut s, 135 * HOUR, write_key(135, 1, 1), 8)?
             }
-            for hour in [135u64, 110, 85, 1] { never_twice(mut s, hour, write, .Expired, "write_id_expired")? }
+            for hour in [135u64, 110, 85, 1] { never_twice(mut s, hour, write, .Expired, .WriteExpired)? }
             // Nobody has sent these. The first is below the one that went, so nobody can tell.
-            never_twice(mut s, 85, write_key(110, 0, 1), .Expired, "write_id_expired")?
+            never_twice(mut s, 85, write_key(110, 0, 1), .Expired, .WriteExpired)?
             too_far_ahead(mut s, 85, write_key(110, 2, 1))?
             check_all_is_well(mut s)?
         }
+    }
+}
+
+/// A clock that a test can move while a request runs.
+layer Moving(ms: std.sync.Atomic<u64>): std.sys.Clock {
+    fn now() -> u64 { ms.load(.Relaxed) * 1_000_000 }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: (ms.load(.Relaxed) * 1_000_000).to_i64() } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) {}
+}
+
+/// Sends a write at `from` whose answer takes until `to` to make, and gives what it's told. The clock is back at `from` as soon as it's
+/// refused.
+priv fn say_late(mut s: Session, write: hemolith.run.WriteKey, text: str, from: u64, to: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } {
+    let clock: std.sync.Atomic<u64> = std.sync.Atomic.new(from)
+    say_late_by(mut s, write, text, clock, from, to)?
+}
+
+priv fn say_late_by(mut s: Session, write: hemolith.run.WriteKey, text: str, clock: std.sync.Atomic<u64>, from: u64, to: u64) -> str needs { std.sys.Fs, std.sys.Random } fails { Error } { provide { Moving(clock) } { say_late_now(mut s, write, text, clock, from, to)? } }
+
+priv fn say_late_now(mut s: Session, write: hemolith.run.WriteKey, text: str, clock: std.sync.Atomic<u64>, from: u64, to: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let params = hemolith.run.Params.new()
+    let known = hemolith.run.Structure.unknown()
+    let m = s.start()?
+    defer m.close()
+    let q = hemolith.run.Question { request, text, params, now: 0, limits: hemolith.run.Limits { work: 1_000_000, memory: 64_000_000, rows: 1000, until: .None } }
+    provide { Tables.Stored(m) } {
+        let told = try hemolith.run.change_request_once(q, write, mut known, { _ => true }) { result => {
+            clock.store(if result.is_ok() { to } else { from }, .Relaxed)
+            match result { .Ok(done) => std.bytes.of_str("changed ${done.changed}"), .Err(e) => std.bytes.of_str("${e.code()}, ${e.maybe_done}") }
+        } }
+        match told { .Ok(bytes) => std.text.from_utf8_lossy(bytes), .Err(e) => "nothing: ${e.code()}, ${e.maybe_done}" }
+    }
+}
+
+test "clock: a write whose ID gets too old while it runs hears what a late one does, and that isn't kept" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        provide { At(100 * HOUR) } { create("/db", small())? }
+        let db = provide { At(100 * HOUR) } { open("/db", small())? }
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert say_late(mut s, write_key(100, 1, 1), "create table T (n int unique)", 100 * HOUR, 100 * HOUR)? == "changed 0"
+        let (write, add) = (write_key(100, 2, 1), "insert into T set n = 1")
+        // An ID is good for a day, to the millisecond.
+        assert say_late(mut s, write, add, 124 * HOUR, 124 * HOUR + 1)? == "write_expired, true"
+        assert say_late(mut s, write, add, 124 * HOUR + 1, 124 * HOUR + 1)? == "write_expired, true"
+        // Neither of those did anything or is on record, so it still works if the clock goes back.
+        assert standing(mut s, 124 * HOUR, write)? == .New
+        assert say_late(mut s, write, add, 124 * HOUR, 124 * HOUR)? == "changed 1"
+        assert say_late(mut s, write, add, 124 * HOUR + 1, 124 * HOUR + 1)? == "changed 1"
+        check_all_is_well(mut s)?
     }
 }

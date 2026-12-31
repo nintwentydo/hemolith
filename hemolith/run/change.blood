@@ -344,6 +344,7 @@ priv fn change_error(e: ChangeError, schema: hemolith.schema.Schema, unseen: [u3
         .Stopped => was_stopped(),
         .OutOfTime => took_too_long(),
         .BadWriteId => refusal(.BadWriteId, .None, "A write's ID has to be a UUIDv7 made when it's first sent, by a clock that's right."),
+        .WriteExpired => write_expired(),
         .IdTaken { table, id } => refusal(.IdTaken, place, "${table_name(schema, table)} has already used the ID $id."),
         .UniqueClash { table, index, ids: (first, second) } => {
             let which: str = if has_number(unseen, table) { "" } else { ": $first and $second" }

@@ -136,6 +136,7 @@ priv fn say_refusal(e: hemolith.run.ChangeError) -> Refusal {
         .Stopped => Refusal { code: "stopped" },
         .OutOfTime => Refusal { code: "out_of_time" },
         .BadWriteId => Refusal { code: "bad_write_id" },
+        .WriteExpired => Refusal { code: "write_expired" },
         .IdTaken { table, id } => Refusal { code: "id_taken", table: .Some(table), ids: [id.text()] },
         .UniqueClash { table, index, ids } => Refusal { code: "unique_clash", table: .Some(table), index: .Some(index), ids: [ids.0.text(), ids.1.text()] },
         .MissingRow { table, slot, id, target } => Refusal { code: "missing_row", table: .Some(table), slot: .Some(slot), ids: [id.text()], target: .Some(say_reference(target)) },

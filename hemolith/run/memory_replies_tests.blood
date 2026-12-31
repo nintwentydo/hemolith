@@ -64,7 +64,7 @@ test "a reply is kept for a day, and a repeat after that is refused and not run 
         provide { Tables.InMemory(store) } {
             assert Changes.keep_refusal(SavedReply { write: first, reply: [3] })? == .Expired
             begin_now()?
-            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }), Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_expired", at: 0 }))
+            assert (try Changes.finish(.Some(SavedReply { write: first, reply: [3] }), Cutoff {})) == Result<(), ChangeError>.Err(.WriteExpired)
         }
         // Neither of those kept anything.
         assert standing(store, first)? == .Expired
