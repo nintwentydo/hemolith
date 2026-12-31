@@ -697,18 +697,24 @@ test "damage: a log file that is still growing isn't as long as it looks" {
             let grew: Option<u64> = .None
             while grew.is_none() { grew = save_and_grow(s, count)?; count += 1 }
             let .Some(logged) = grew else { fail Wrong.Unhealthy }
+            let .Some(log) = s.log else { fail Wrong.Unhealthy }
             // Every save makes the file longer from here. The next one has written the new part, and is about to flush it.
             Drive.set_faults(Faults { hold: 1 })
-            let (kept, more) = (false, false)
+            let (kept, more, seen) = (false, false, log.sizes())
+            let known = seen
             scope {
                 let other = fork { saves_big(db, 50, 1) }
                 Drive.wait_for_hold()
+                seen = log_sizes("/db") ?? log.sizes()
+                known = log.sizes()
                 kept = (try s.wait_for(logged)).is_ok()
                 files = flushed_files()
                 Drive.let_go()
                 more = std.tasks.Task.join_ok(move other)
             }
             assert kept && more
+            // It really was longer at that moment than the log had made sure of.
+            assert seen != known
         }
         assert count_big(files, options)? == .Some(count)
     }

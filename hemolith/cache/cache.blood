@@ -30,6 +30,8 @@ pub enum Error {
     Busy,
     /// The last page number, 4,294,967,295, can't be used.
     NoSuchPage { page: u32 },
+    /// What was given for this page isn't as long as a page.
+    NotWhole { page: u32 },
     /// The cache can't work in this little memory. `least` is what these seats need.
     TooSmall { least: u64 },
     TooManySeats { most: u64 },
@@ -43,6 +45,7 @@ pub fn Error.code(e: Error) -> str {
         .Full => "cache_full",
         .Busy => "cache_busy",
         .NoSuchPage { .. } => "no_such_page",
+        .NotWhole { .. } => "page_not_whole",
         .TooSmall { .. } => "cache_too_small",
         .TooManySeats { .. } => "too_many_seats",
         .NoSeats => "no_seats",
@@ -55,6 +58,7 @@ impl Show for Error {
             .Full => s.push("the cache is full of pages that aren't in the file yet"),
             .Busy => s.push("every page that could leave the cache is being read, so try again shortly"),
             .NoSuchPage { page } => s.push("$page is too high for a page number"),
+            .NotWhole { page } => s.push("what was given for page $page isn't a whole page"),
             .TooSmall { least } => s.push("the cache needs at least $least bytes"),
             .TooManySeats { most } => s.push("the cache can have at most $most seats"),
             .NoSeats => s.push("every seat in the cache is taken"),

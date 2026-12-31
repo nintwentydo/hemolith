@@ -76,9 +76,14 @@ pub fn NewDatabase.create(folder: str, options: Options) -> NewDatabase needs { 
 }
 
 /// Closes the files, whether or not a load has finished.
-pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } {
+pub fn NewDatabase.close(move n: NewDatabase) needs { std.sys.Fs } { let _ = n.close_and_tell() }
+
+/// The same, and says whether the disk took everything. See [[hemolith.store.Store.tell_end]].
+pub fn NewDatabase.close_and_tell(move n: NewDatabase) -> bool needs { std.sys.Fs } {
     let NewDatabase { store, .. } = move n
+    let is_told = store.tell_end()
     store.close()
+    is_told
 }
 
 /// A tree that's being built.
