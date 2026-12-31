@@ -94,7 +94,8 @@ priv const MOST_TRIES: u64 = 5
 ///
 /// Every refusal is saved, even one from the check, because of `may`, or for going past `limits.work`,
 /// `limits.memory` or `limits.rows`. If it weren't, two copies of a write could be told "no" and "yes". Once one
-/// is saved, the app needs a new ID to try again, even if someone has raised the limit since.
+/// is saved, the app needs a new ID to try again, even if someone has raised the limit since. A refusal that's
+/// only about the time in the ID isn't saved, because that can be the clock's fault.
 ///
 /// So whether a limit is passed can only depend on the request, the data and the limit. Give limits that are
 /// settings, never what the server can spare just then.
@@ -235,6 +236,12 @@ priv fn change_once_as(ready: Ready, limits: Limits, stop: Option<view std.sync.
     match (try run_and_keep(ready, limits, stop, key, encode, allowed, mut ran_out)) {
         .Ok(bytes) => bytes,
         .Err(e) => {
+            // The clock has moved since `earlier` looked, and the ID isn't any good by it. That's a reply, but it can't be
+            // kept. The clock can be right again by the time that's saved, and then every repeat would hear it.
+            if e.kind is .BadWriteId | .WriteExpired {
+                give_up(true)?
+                return encode(.Err(e))
+            }
             if e.maybe_done { fail nobody_knows(e, true) }
             if ran_out {
                 give_up(true)?
@@ -323,10 +330,14 @@ priv fn refuse_write(key: WriteKey, move e: Error, encode: Result<Done, Error> -
 priv fn told(before: Earlier, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> {
     match before {
         .Same(bytes) => bytes.clone(),
-        .Expired => {
-            let why = refusal(.WriteExpired, .None, "This write's ID is so old that nobody knows whether it ran before. Look for its changes, and send it with a new ID if they aren't there.")
-            encode(.Err(Error { maybe_done: true, ..why }))
-        },
+        .Expired => encode(.Err(write_expired())),
         .New | .Different => encode(.Err(refusal(.WriteIdReused, .None, "Another write has already used this ID. Give every write its own."))),
     }
+}
+
+/// An earlier copy could have worked, even if this one did nothing.
+@cold
+priv fn write_expired() -> Error {
+    let why = refusal(.WriteExpired, .None, "This write's ID is so old that nobody knows whether it ran before. Look for its changes, and send it with a new ID if they aren't there.")
+    Error { maybe_done: true, ..why }
 }

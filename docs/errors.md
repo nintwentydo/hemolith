@@ -4,7 +4,7 @@ Every error has `settled` and `maybe_done`, which say [what became of your chang
 
 A program needs six rules for most of this page. **Keep them in this order:**
 
-1. If the answer doesn't [have your request's name](http.md#naming-a-request), it says nothing about your request, whatever its code and marks are. Take it as "nobody knows", and send the same request again with the same `write_id`.
+1. If the answer doesn't [have your request's name](http.md#naming-a-request), it says nothing about your request, whatever its code and marks are. Take it as "nobody knows". If the request only reads, ask again. If it's a change that had a `write_id`, send the same request again with the same one. **If it had none, don't send it again before you've [looked at the data](changes.md#when-you-cant-ask).** Changes to users, roles and databases never have one, and [have rules of their own](users.md#if-you-dont-hear-back).
 2. If the code is `saved_without_answer`, `write_id_reused`, `write_id_too_old` or `damaged_reply`, do [what's said about it](changes.md#what-an-error-tells-you). The marks aren't enough for those four.
 3. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, [look at the data](changes.md#when-you-cant-ask).
 4. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
@@ -22,11 +22,12 @@ A right query can get these, depending on what's saved. An app should expect the
 | `unique_clash` | Another row already has that value. | Use the row that's there, or choose another value. |
 | `check_failed` | A row would break a check. | Change the value. The message shows the check. |
 | `needs_value` | A required field has no value. | Send one. |
-| `bad_value` | A value doesn't fit its field, such as a date that doesn't exist or a decimal with too many places. | Fix the value. Hemolith doesn't round. |
+| `bad_value` | A value doesn't fit its field, such as a date that doesn't exist or a decimal with too many places. Or the whole row is too big. | Fix the value. Hemolith doesn't round. If it's the row, see [limits](http.md#limits), and split it over two tables. |
 | `not_one` | `one` found no row, or more than one. | Often this means "it's gone" or "somebody got there first". |
 | `missing_row` | A reference points at a row that isn't there. | Check the ID. |
 | `delete_blocked` | Other rows still point at what would go. In `details`, `blockers` has the table and field they're in, how many there are, and the IDs of a few in `first`. `hidden_blockers` is `true` if there are more in tables that this login can't read. | Delete or change those first. |
 | `id_taken` | This table has already used that ID. | Make a new one. |
+| `does_not_fit` | A delete would clear a reference in another row, and that row would then be too big to save. It can happen to a row that was nearly too big before its table got another field. | Shorten that row first. The message says which one, if this login can read it. |
 | `key_too_long` | A value is too long for an index or a unique rule. | Shorten it. |
 | `number_overflow` | The result of a sum is too big. | Change the sum, or use smaller numbers. |
 | `underflow` | The result, or a value you sent, is too small for a `float` to hold, and isn't zero. | Change the sum or the value. |
@@ -139,8 +140,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `not_read_only` | `read_only` was `true`, and the query changes something. | If it should only read, fix the query. If you do want the change, leave out `read_only`, and use a new `write_id` if you sent one. |
 | `bad_write_id` | The `write_id` isn't a UUIDv7. | Make one with a library. |
 | `write_id_too_new` | Its time is more than a day ahead. | Check the clock. |
-| `write_id_too_old` | It's so old that the server can't tell whether it came before. **Nobody knows whether the change happened.** | [Look first](changes.md#when-you-cant-ask). |
-| `write_id_expired` | The ID turned a day old while the change was running. This try changed nothing. An earlier one may have. | If this was your first try, use a new ID. If not, [look first](changes.md#when-you-cant-ask). |
+| `write_id_too_old` | It's so old that the server can't tell whether it came before. It can also get that old while the change is running. **Nobody knows whether the change happened.** | [Look first](changes.md#when-you-cant-ask). |
 | `write_id_reused` | The same ID came with something else before. **That write may have happened.** | Send that one again, exactly as it was. If you don't have it any more, [look first](changes.md#when-you-cant-ask). Use a new ID for each change. |
 | `time_limit_too_long` | It asks for more time than the server allows. | Ask for less. |
 | `wrong_content_type`, `compressed_body`, `body_too_big` | The body isn't plain JSON, or is too big. | See [limits](http.md#limits). |
@@ -177,7 +177,6 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `out_of_time` | It ran past its time limit. A change may only have been waiting for others. | **A change:** send it again exactly as it was, with the same `write_id` and a longer `time_limit_ms`. **A read:** send a longer `time_limit_ms`, narrow it down, or add an index. |
 | `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
 | `too_many_rows` | A `select` gives more rows than `row_limit` or the server's own limit. | Use `limit`. |
-| `row_too_long` | A row you're saving is only just too big, once its references are counted. One that's further over gets `bad_value`. | See [limits](http.md#limits). Split it over two tables. |
 | `row_too_big`, `reply_too_big` | One row of the answer, or the whole answer to a write with a `write_id`, is too big. | Select less. |
 | `write_too_large` | It changes too much at once. | Do it in parts. |
 
@@ -185,14 +184,14 @@ If a write with a `write_id` goes over the limit on work, memory or rows, that r
 
 ## Busy
 
-Wait a second, or as long as the `Retry-After` header says, and send the same thing again, with the same `write_id`.
+Wait a second, or as long as the `Retry-After` header says. Then look at the error again:
 
-- If the answer [has your request's name](http.md#naming-a-request), this try changed nothing. An earlier one that you never heard back from may have.
-- **If it doesn't, nobody knows whether a change happened,** so send the same request again with the same `write_id`. `too_many_connections` and `head_too_slow` never have the name, and `stopping` doesn't always. If the change had no `write_id`, [look at the data](changes.md#when-you-cant-ask) before you send it again. Changes to users, roles and databases [have rules of their own](users.md#if-you-dont-hear-back).
+- **It [has your request's name](http.md#naming-a-request), and `maybe_done` is `false`:** this try changed nothing. Send the same thing again, with the same `write_id`. An earlier try that you never heard back from may have worked.
+- **It doesn't have the name:** nobody knows whether a change happened. Do what rule 1 [at the top](#error-codes) says. `too_many_connections` and `head_too_slow` never have the name, and `stopping` doesn't always.
 
 | Code | What happened |
 | --- | --- |
-| `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once. |
+| `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once, or one database has as many requests as it may have. |
 | `structure_busy`, `management_busy` | Somebody else is changing the structure or the users. |
 | `head_too_slow`, `request_too_slow` | The request took too long to arrive. |
 | `cache_busy` | Every page in memory is in use. If it goes on, give the server more [memory](server.md#memory). |

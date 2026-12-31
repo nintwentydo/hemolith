@@ -275,7 +275,7 @@ test "replies: one that's too old is refused, and never run again" {
                 defer m.close()
                 provide { At(100 * HOUR), Tables.Stored(m) } {
                     begin_now()?
-                    assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(100, 4, 1), reply: [9] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(refused("write_id_expired", 0))
+                    assert (try hemolith.run.Changes.finish(.Some(hemolith.run.SavedReply { write: write_key(100, 4, 1), reply: [9] }), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(.WriteExpired)
                     hemolith.run.Changes.undo()
                 }
             }
