@@ -3,7 +3,9 @@ namespace hemolith.server
 /// Takes turns for one database until it can't have more, as one does when its disk hangs. Gives back how many it got.
 priv fn hog(t: Turns, database: u32) -> u64 needs { std.sys.Clock } {
     let n: u64 = 0
-    while t.take(database, 0, { => SERVING }) { n += 1 }
+    let waited = false
+    while t.take(database, 0, mut waited, { => SERVING }) { n += 1; assert !waited }
+    assert waited
     n
 }
 
@@ -238,7 +240,8 @@ test "threads that wait, run and give up leave every turn free and every gate sh
                     for _ in 0..400 {
                         let database = rng.below(3).to_u32()
                         // Some give up almost at once, just when they could be given a turn.
-                        if !t.take(database, std.sys.Clock.now() + rng.below(200_000), { => SERVING }) { continue }
+                        let waited = false
+                        if !t.take(database, std.sys.Clock.now() + rng.below(200_000), mut waited, { => SERVING }) { continue }
                         assert running.fetch_add(1, .AcqRel) < 5
                         rest(rng.below(60_000))
                         running.fetch_sub(1, .AcqRel)
@@ -262,7 +265,8 @@ test "someone who waits is let go when the server is stopping, and doesn't keep 
         let t = new_turns(1, 2)
         assert hog(t, 1) == 1
         let began = std.sys.Clock.now()
-        assert !t.take(2, began + 60_000 * MS, { => FINISHING })
+        let waited = false
+        assert !t.take(2, began + 60_000 * MS, mut waited, { => FINISHING }) && waited
         assert std.sys.Clock.now() - began < 30_000 * MS
         t.give_back(1)
         assert t.taken() == 0 && hog(t, 2) == 1
@@ -280,7 +284,8 @@ test "someone who waits is woken when a turn comes back, and doesn't have to fin
             let took = std.sync.Atomic.new(0u64)
             scope {
                 let waits = fork {
-                    if t.take(2, std.sys.Clock.now() + 60_000 * MS, { => SERVING }) { took.store(std.sys.Clock.now(), .Release); t.give_back(2) }
+                    let waited = false
+                    if t.take(2, std.sys.Clock.now() + 60_000 * MS, mut waited, { => SERVING }) { assert waited; took.store(std.sys.Clock.now(), .Release); t.give_back(2) }
                 }
                 // If they never get in line, they never get a turn either, and this fails below rather than waiting for ever.
                 let until = std.sys.Clock.now() + 30_000 * MS

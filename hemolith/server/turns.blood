@@ -176,14 +176,16 @@ fn Line.hand_out(mut line: Line, all: u64, now: u64) {
     }
 }
 
-/// Waits for a turn until then, or until the server is stopping. Whoever gets one has to give it back.
-fn Turns.take(t: Turns, database: u32, until: u64, phase_now: || -> u32) -> bool needs { std.sys.Clock } {
+/// Waits for a turn until then, or until the server is stopping. Whoever gets one has to give it back. `waited` becomes true if there
+/// was none straight away.
+fn Turns.take(t: Turns, database: u32, until: u64, mut waited: bool, phase_now: || -> u32) -> bool needs { std.sys.Clock } {
     let (got, gate) = t.line.with { mut line =>
         let came = line.come(t.all, database, std.sys.Clock.now())
         t.open_gates(mut line)
         came
     }
     if got { return true }
+    waited = true
     let .Some(mine) = gate else { return false }
     loop {
         let left = until.saturating_sub(std.sys.Clock.now())
