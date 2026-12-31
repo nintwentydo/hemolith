@@ -32,7 +32,7 @@ REFUSED = [
     ("settings in text", 'let s = hemolith.client.Settings { user: "a", password: hemolith.client.Password.new("x"), database: "d" }\nprint("$s")', "Show"),
     ("the text of a password", 'let p = hemolith.client.Password.new("x")\nprint(p.text)', "priv"),
     ("a client in text", 'print("$db")', "Show"),
-    ("what a client holds", "print(db.login)", "priv"),
+    ("what a client holds", "print(db.same_lines)", "priv"),
     ("a client that's never closed", 'let other = hemolith.client.Client.new(hemolith.client.Settings { user: "a", password: hemolith.client.Password.new("x"), database: "d" })?\nlet _ = other.read(hemolith.client.Ask { query: "select a" })?', "consume"),
 ]
 

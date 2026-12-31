@@ -86,7 +86,7 @@ customer number 2 has 2
 
 ### Reading a big answer
 
-`read` holds up to 64 MB, and `most_answer_bytes` changes that. `read_each` never holds more than a piece of the answer and its longest row.
+`read` holds up to 64 MB, and `most_answer_bytes` changes that. `read_each` never holds more than a piece of the answer and its longest row. A row costs the same either way, so choose by how big the answer can get.
 
 **The rows count for nothing unless `read_each` returns.** A connection can break part way, so don't act on them before then.
 
