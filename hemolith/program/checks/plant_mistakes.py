@@ -30,6 +30,9 @@ def databases(words):
     return ("databases.py", "--only", words)
 
 
+SHUT = databases("stays_shut")
+
+
 def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
@@ -65,6 +68,14 @@ MISTAKES = [
      "{ std.sys.Fs.sync(fd, save_mode(std.os.linux()))? }", "{ std.sys.Fs.sync(fd, save_mode(std.os.linux())) ?? () }", FAIL),
     ("a database that stopped is never opened again", E + "keep.blood",
      "all[i].next_look = all[i].tries.stopped(now)", "all[i].next_look = std.u64.MAX", FAIL),
+    ("a database is opened again after its disk failed, on a disk where that wasn't tested", E + "keep.blood",
+     "if is_proven { e.open_place(number) } else {", "if is_proven || true { e.open_place(number) } else {", SHUT),
+    ("a database that couldn't be opened is tried again on a disk where that wasn't tested", E + "keep.blood",
+     "if is_disk_trouble_in(why) && !", "if false && is_disk_trouble_in(why) && !", SHUT),
+    ("the small database is opened again after its disk failed, on a disk where that wasn't tested", E + "engine.blood",
+     "if e.own_disk.is_some() { e.leave_own_shut(", "if false && e.own_disk.is_some() { e.leave_own_shut(", SHUT),
+    ("nobody hears that a database in doubt stays that way", E + "engine.blood",
+     ".is_some() { .Waiting(why) } else {", ".is_some() || true { .Waiting(why) } else {", ("blood", "test", "hemolith/engine/shut_tests.blood")),
     ("a write's ID is forgotten", E + "answer.blood",
      "hemolith.run.WriteKey { id: once.id,", "hemolith.run.WriteKey { id: std.Uuid.v7() ?? once.id,", KILL),
     ("a write without an ID happens twice", E + "answer.blood",

@@ -22,7 +22,7 @@ pub enum Error {
     Own { why: hemolith.store.Error },
     /// Its disk failed a moment ago, and it hasn't been tried again yet.
     OwnWaiting,
-    /// Its disk kept failing, and it won't be tried again until the server is started again.
+    /// Its disk failed, and it won't be tried again until the server is started again.
     OwnGivenUp,
     /// The server's own small database holds something that makes no sense.
     BadList,
@@ -87,7 +87,7 @@ impl Show for Error {
             .Own { why: .AlreadyThere } => s.push("the folder \"users\" in it has a file with a name that Hemolith needs (data, data.new, log0, log1 or lock). If it's yours, move it somewhere else first. If the power went during an earlier try, data.new may be left from that, and you can delete it"),
             .Own { why } => s.push("the server's own small database can't be used: $why"),
             .OwnWaiting => s.push("the disk with the server's own small database failed, and the server will try it again soon"),
-            .OwnGivenUp => s.push("the disk with the server's own small database kept failing. Check the disk, then start the server again"),
+            .OwnGivenUp => s.push("the disk with the server's own small database failed, and the server won't try it again until somebody starts it again. Its log says what to do first"),
             .BadList => s.push("the server's own small database is damaged"),
             .Users { why } => s.push("the saved users can't be used: ${why.code()}"),
             .NotMade { why } => s.push("the database couldn't be made: $why"),

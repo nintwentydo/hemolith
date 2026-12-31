@@ -13,6 +13,8 @@
 //                         and a busy machine doesn't slow the check down. It makes no difference to what's found: a kill doesn't lose
 //                         what Linux has in memory, and what a power cut takes comes from the journal.
 //
+// Both say that they're ext4, wherever they really are.
+//
 // Which disk a file is on follows from its path: the first of `paths` that it starts with. Whatever isn't in there is on disk 0, and
 // that one never fails.
 //
@@ -45,8 +47,10 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <linux/magic.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -566,7 +570,10 @@ long syscall(long what, ...) {
         errno = ENOSYS;
         broken(text);
     }
-    return REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
+    long r = REAL(syscall)(what, a[0], a[1], a[2], a[3], a[4], a[5]);
+    // The checks mostly run in memory. The server hasn't been tested on a disk like that, so it wouldn't open a database again after a failure.
+    if (what == SYS_fstatfs && !r) ((struct statfs *)a[1])->f_type = EXT4_SUPER_MAGIC;
+    return r;
 }
 
 // Puts back what was in this file before every write since its last good flush, newest first. The caller has the turn.

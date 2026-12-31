@@ -396,8 +396,12 @@ pub fn Store.warning(s: Store) -> Option<str> {
     let .Some(.UnprovenDisk { kind, reads_directly }) = s.core.warning else { return .None }
     let name = hemolith.direct.name_of(kind)
     let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
-    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups.")
+    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened. Keep backups.")
 }
+
+/// Whether the database in `folder` is on a disk where a failed flush was tested. It doesn't have to be open. If it isn't tested, **don't open it
+/// again after the disk has failed** before somebody has copied its files. If Linux can't say what kind of disk it is, this is false.
+pub fn is_on_proven_disk(folder: str) -> bool needs { std.sys.Fs, hemolith.direct.Disk } { doubt_about(folder, "data").is_none() }
 
 /// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
 pub fn Store.page_looks(s: Store) -> (u64, u64) {

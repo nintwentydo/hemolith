@@ -13,6 +13,9 @@ struct Opened {
     spare: std.sync.Mutex<Vec<hemolith.run.Structure>>,
 }
 
+/// Whether it's on a disk where a failed flush was tested. If not, it isn't opened again after one. See [[stays_shut]].
+fn Opened.is_on_proven_disk(o: Opened) -> bool { o.db.warning().is_none() }
+
 /// The files that an open database keeps open: its lock, its data and its two logs.
 priv const FILES_EACH: u64 = 4
 /// The same for everything else in the engine: the lock on the folder, the small database, the files and folders that are open for a
@@ -100,8 +103,9 @@ linear struct Place {
     health: Health,
     /// It's gone as far as anyone can tell. Its files go once nobody is using them.
     is_removed: bool,
-    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
-    is_in_doubt: bool,
+    /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain, and
+    /// this says why.
+    doubt: Option<Health>,
     /// Its own files have been deleted, and this is why its folder is still there.
     why_it_stays: Option<str>,
     is_claimed: bool,
@@ -117,7 +121,7 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, doubt: .None, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, claimed_at: 0, next_look: 0, tries: Tries {} }
 }
 
 fn Place.claim(mut p: Place, now: u64) {
@@ -127,7 +131,7 @@ fn Place.claim(mut p: Place, now: u64) {
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
 fn Place.why_shut(p: Place) -> Option<Health> {
-    if p.is_in_doubt { return .Some(.Waiting("the disk failed while it was being made or removed, so nobody knows yet whether it exists")) }
+    if p.doubt.is_some() { return p.doubt.clone() }
     if p.health != .Fine { return .Some(p.health.clone()) }
     if p.open.len_linear() == 0 { .Some(.Opening) } else { .None }
 }

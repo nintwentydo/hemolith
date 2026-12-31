@@ -60,9 +60,17 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 ## Which disks
 
-**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened, and the server opens it again by itself. So keep backups.
+**Use ext4 or XFS.** On those we tested what's left after a disk has failed to save something. On any other file system, such as btrfs or ZFS, Hemolith refuses to make a database. If the disk fails to save something there, a database could be lost the next time it's opened.
 
-To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning.
+To go ahead anyway, put `allow_unproven_disk=1` at the end of `hemolith setup`, `create-database`, `load`, `load-users` and `serve`. The server then warns about it each time it starts. A database that's there already always opens, with the same warning. Keep backups.
+
+**If the disk fails on a file system like that, the server leaves the database shut.** On ext4 and XFS it opens it again by itself. Here, requests to it get `database_unavailable`, and the log says which folder it is. The other databases go on. Then do this, in this order:
+
+1. **Copy that folder to another disk.** The server can go on running. Linux may still have changes in memory that never got to the disk. The copy saves what's left of those, and the next step takes them away.
+2. **Restart the computer if you can.** If you only restart the server, Linux still shows what it never saved, and opening the database on top of that is what can lose it.
+3. **Start the server.** If the database doesn't open, or something is missing, put the copy in its place.
+
+If the folder is `users`, that's the server's own small database. Logins and queries still work, and changes to users and databases are refused with `not_saved`. The steps are the same.
 
 With Docker, keep the folder in a volume. What's outside one is usually on `overlayfs`, and that's refused too.
 
@@ -236,7 +244,7 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 
 One database in trouble doesn't stop the others.
 
-- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again. Nor does it after any trouble with a disk that isn't [ext4 or XFS](#which-disks).
 - **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
-- **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
+- **Its disk fails while the server is running.** The server closes the database and opens it again by itself, but only on ext4 and XFS. Anywhere else it [stays shut](#which-disks). A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

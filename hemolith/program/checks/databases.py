@@ -22,7 +22,7 @@ import time
 import traceback
 from pathlib import Path
 
-from real import ANY_DISK, NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+from real import ANY_DISK, BTRFS, NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -923,6 +923,7 @@ def little_memory(program):
     # If there isn't enough, Linux can stop the server while it opens the databases. So it has to say this before that, also if there's a warning
     # about the disk to say first. Opening one takes seconds here, so it listens long after that.
     with Real(program, ("a", "b"), pretend_mb=64, cache_mb=40, slow=(500, "databases/")) as server:
+        server.env["PLUG_KIND"] = BTRFS
         server.begin()
         seen, until = {}, time.monotonic() + 60
         while len(seen) < 2 and server.alive() and time.monotonic() < until:
@@ -1226,6 +1227,98 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
+def add_until_it_fails(c, database, n):
+    """Adds rows from `n` on, until a flush fails. Gives the numbers that were saved, and the one that nobody knows about."""
+    saved = []
+    while True:
+        try:
+            c.ask("insert into T set n = $n", {"n": n}, database=database)
+        except Refused as e:
+            return saved, (n if e.maybe_done else None)
+        saved.append(n)
+        n += 1
+
+
+def stays_shut(program):
+    """On a disk that Hemolith wasn't tested on, nothing is opened again after the disk has failed, until somebody starts the server again. It
+    says what to do before that, and whoever does it finds every row there, both on the disk and in the copy."""
+    look = "select n from T order by n"
+    with Real(program, ("shop", "other"), plug=True) as server:
+        server.env["PLUG_KIND"] = BTRFS
+        server.start()
+        c = server.client()
+        for name in ("shop", "other"):
+            c.ask("create table T (n int)", database=name)
+        saved, unsure = [], set()
+
+        def is_shut(folder, probe):
+            """It says so, and it stays like that though the disk works again. On ext4 it's open again within a tenth of a second."""
+            advice = f"First copy the folder {folder} to another disk. Then restart the computer if you can"
+            until = time.monotonic() + 20
+            while advice not in server.log() and time.monotonic() < until:
+                time.sleep(0.05)
+            check(server.log().count(advice) == 1, f"after {folder}'s disk failed, the log says {server.log()[-900:]}")
+            check("be opened again." not in server.log(), f"it says that it opens {folder} again: {server.log()[-900:]}")
+            until = time.monotonic() + 3
+            while (code := probe()) is not None and time.monotonic() < until:
+                time.sleep(0.05)
+            check(code is not None, f"{folder} was opened again after its disk failed")
+            return code
+
+        def after_a_copy(folder, uses_copy):
+            """What the log says to do, with the server still running for the copy."""
+            aside = server.folder / "copy"
+            shutil.copytree(server.data / folder, aside)
+            code = server.stop()
+            last = server.log().strip().split("\n")[-1]
+            check(code == 1 and last.startswith(NOT_CLOSED + folder), f"with {folder} shut, it ended with {code} and {last}")
+            if uses_copy:
+                shutil.rmtree(server.data / folder)
+                shutil.copytree(aside, server.data / folder)
+            shutil.rmtree(aside)
+            server.start()
+            return server.client()
+
+        for turn, where in enumerate(("log", "data", "log", "")):
+            first = 1000 * (turn + 1)
+            for n in range(first, first + 20):
+                c.ask("insert into T set n = $n", {"n": n}, database="shop")
+            server.fail_flush(f"/databases/1/{where}")
+            more, maybe = add_until_it_fails(c, "shop", first + 20)
+            saved += [*range(first, first + 20), *more]
+            unsure |= {maybe} - {None}
+            code = is_shut("databases/1", lambda: refusal(c.ask, look, database="shop"))
+            check(code == "database_unavailable", f"a database that stays shut gets {code}")
+            check(refusal(c.ask, look, database="other") is None and refusal(c.manage, "create_role", role=f"r{turn}") is None, "the rest of the server doesn't work")
+            c = after_a_copy("databases/1", uses_copy=turn % 2 == 1)
+            there = [n for n, in c.ask(look, database="shop")["rows"]]
+            check(set(saved) <= set(there) <= set(saved) | unsure, f"rows are missing, or there are others: {sorted(set(saved) ^ set(there))[:20]}")
+            saved, unsure = there, set()
+
+        # It fails while the server opens it.
+        server.stop()
+        server.fail_flush("/databases/1/", always=100)
+        server.start(waits=False)
+        c = server.client()
+        server.mend()
+        is_shut("databases/1", lambda: refusal(c.ask, look, database="shop"))
+        server.stop()
+        server.start()
+        c = server.client()
+        check([n for n, in c.ask(look, database="shop")["rows"]] == saved, "rows are missing after an opening that failed")
+
+        # The small database. Only changes to it need it.
+        server.fail_flush("/users/")
+        check(refusal(c.manage, "create_role", role="late") is not None, "a role was saved on a disk that failed")
+        code = is_shut("users", lambda: refusal(c.manage, "create_role", role="later"))
+        check(code == "not_saved", f"a change while the small database stays shut gets {code}")
+        check(refusal(server.client().ask, look, database="shop") is None, "a login or a query doesn't work while the small database is shut")
+        c = after_a_copy("users", uses_copy=True)
+        check(refusal(c.manage, "create_role", role="latest") is None, "a role can't be saved after a new start")
+        check(server.stop() == 0, "it didn't stop")
+        print(f"  shut after a failure while it was used, while it opened, and in the small database. {len(saved)} rows, and all were there each time")
+
+
 def any_disk(program):
     """On a disk that Hemolith wasn't tested on, it only makes a database if it's told to. Then it warns about it at each start."""
     memory = Path("/dev/shm")
@@ -1283,7 +1376,7 @@ def any_disk(program):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-CHECKS = [any_disk, busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
+CHECKS = [any_disk, stays_shut, busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():

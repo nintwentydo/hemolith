@@ -115,9 +115,9 @@ The slots are a megabyte apart. Some SSDs lose a whole block around what they we
 
 ### Which file systems
 
-**ext4 and XFS.** On those we tested, with a disk that fails on purpose, that a direct read gives what the disk has. `create` refuses on any other, such as ZFS or btrfs, unless `allow_unproven_disk` is set. It also tries such a read, and refuses if that fails, because some disks have blocks that are too large for it. If a flush fails there and the server is then started again, the database could be lost.
+**ext4 and XFS.** On those we tested, with a disk that fails on purpose, that a direct read gives what the disk has. `create` refuses on any other, such as ZFS or btrfs, unless `allow_unproven_disk` is set. It also tries such a read, and refuses if that fails, because some disks have blocks that are too large for it. If a flush fails there and the database is then opened again, it could be lost.
 
-A database that's there already always opens. `Store.warning` says if it's on a file system that wasn't tested, and the server should put that in its log each time.
+A database that's there already always opens. `Store.warning` says if it's on a file system that wasn't tested, and the server should put that in its log each time. After a failed flush there, **don't open it again** before somebody has copied its files. `is_on_proven_disk` says whether that goes for a folder, also if its database isn't open. The server leaves such a database shut until somebody starts the server again.
 
 **Be careful with software RAID and LVM.** If one of those can't write, it only says so in the system's log, and tells the store that all is well. Then nothing here can help. We know that from reading Linux's code, not from a test.
 
@@ -127,7 +127,7 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 
 | Error | What to do |
 | --- | --- |
-| `database_stopped` | Close it and open it again. A write that got this may or may not be there |
+| `database_stopped` | Close it and open it again, but only on [a disk where that was tested](#which-file-systems). A write that got this may or may not be there |
 | `disk_full` | Free some space, or delete something. Reading still works. Saving works again about a second after there's room, or straight after `Session.tidy`. If nobody calls `upkeep`, it takes 100 refusals |
 | `write_too_large` | Split the write, or raise `write_bytes` |
 | `unproven_disk` | Use a folder on ext4 or XFS, or set `allow_unproven_disk`. Only `create` says this |

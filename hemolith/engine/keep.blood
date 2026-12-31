@@ -39,24 +39,33 @@ pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Rando
     while !e.is_stopping.load(.Acquire) {
         let now = std.sys.Clock.now()
         if rank >= KEEPERS_AT_ONCE && !e.has_stuck(now) { std.sys.Clock.sleep(std.time.nanos(SPARE_NS)); continue }
-        match move e.next_job(now) {
-            .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
-            .Upkeep { number, open } => {
-                let kept = open.with { o => try upkeep(o) }
-                let_go(move open)
-                if kept is .Err(why) { e.note("Database $number stopped: $why. It'll be opened again.") }
-                e.after_upkeep(number, kept.is_ok())
-            },
-            .Finish { number, open, is_removed } => {
-                let is_told = close_and_tell(move open)
-                if is_removed { e.delete_files(number) } else {
-                    if !is_told { e.leave_unfinished(number) }
-                    e.open_place(number)
-                }
-            },
-        }
+        e.look_once(now)
     }
     e.clear_logs()
+}
+
+/// Does what comes next for whichever database needs it first, or waits a moment if none does.
+fn Engine.look_once(e: Engine, now: u64) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
+    match move e.next_job(now) {
+        .Wait(ns) => std.sys.Clock.sleep(std.time.nanos(std.num.clamp(ns, MS, UPKEEP_NS / 2))),
+        .Upkeep { number, open } => {
+            let (kept, is_proven) = open.with { o => (try upkeep(o), o.is_on_proven_disk()) }
+            let_go(move open)
+            if kept is .Err(why) {
+                // If it's going to stay shut, what's said about that is enough.
+                if is_proven { e.note("Database $number stopped: $why. It'll be opened again.") } else if !(why is .Store { error: .Stopped }) { e.note("Database $number stopped: $why.") }
+            }
+            e.after_upkeep(number, kept.is_ok())
+        },
+        .Finish { number, open, is_removed } => {
+            let is_proven = open.len_linear() == 0 || open[0].with { o => o.is_on_proven_disk() }
+            let is_told = close_and_tell(move open)
+            if is_removed { return e.delete_files(number) }
+            if is_told { return e.open_place(number) }
+            e.leave_unfinished(number)
+            if is_proven { e.open_place(number) } else { e.leave_shut(number, stays_shut("its disk failed", "databases/$number")) }
+        },
+    }
 }
 
 priv fn is_stuck(p: Place, now: u64) -> bool { p.is_claimed && now.saturating_sub(p.claimed_at) >= STUCK_NS }
@@ -346,19 +355,41 @@ fn Engine.open_all(e: Engine) needs { std.sys.Fs, std.sys.Random, std.sys.Clock,
 fn Engine.open_place(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
     match move (try e.open_files(number)) {
         .Ok(o) => e.put_in_place(number, move o),
-        .Err(CantOpen { why: text, can_pass }) => {
+        .Err(CantOpen { why, can_pass }) => {
+            if !can_pass { return e.leave_shut(number, why) }
             let now = std.sys.Clock.now()
             e.places.all.with { mut all =>
                 for i in 0..all.len_linear() {
                     if all[i].number != number { continue }
                     all[i].is_claimed = false
-                    let again = if can_pass { all[i].tries.not_opened(now) } else { Option<u64>.None }
-                    all[i].health = if again.is_some() { .Waiting(text.clone()) } else { .Broken(text.clone()) }
+                    let again = all[i].tries.not_opened(now)
+                    all[i].health = if again.is_some() { .Waiting(why.clone()) } else { .Broken(why.clone()) }
                     all[i].next_look = if all[i].is_removed { 0 } else { again ?? std.u64.MAX }
                 }
             }
         },
     }
+}
+
+/// Gives up the claim on a place that nobody opens again until the server is started again.
+priv fn Engine.leave_shut(e: Engine, number: u32, why: str) {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() {
+            if all[i].number != number { continue }
+            all[i].is_claimed = false
+            all[i].health = .Broken(why.clone())
+            all[i].next_look = if all[i].is_removed { 0 } else { std.u64.MAX }
+        }
+    }
+}
+
+/// Why a database isn't opened again after its disk failed, and what to do about it. That's for a disk where nobody has tested what's left
+/// after a failed flush. Linux can show changes there that never reached the disk, and opening the database would build on those.
+///
+/// The copy comes first, because it can have more in it than the disk. Restarting the computer makes Linux forget what it couldn't save, and
+/// then opening it is as safe as after a power cut. `folder` is in the server's own.
+fn stays_shut(what: str, folder: str) -> str {
+    "$what. The server leaves it shut, because on this kind of file system, opening it again now could lose everything in it. First copy the folder $folder to another disk. Then restart the computer if you can, because until then Linux can show what it never saved. Then start the server again"
 }
 
 /// Why a database can't be opened, and whether trying again could help.
@@ -369,7 +400,10 @@ priv fn Engine.open_files(e: Engine, number: u32) -> Opened needs { std.sys.Fs, 
     let wrong = CantOpen { why: "the folder databases/$number is missing, it's from another database, or it's a mix of two. If someone put back an older copy of a folder, put the right one back", can_pass: false }
     let .Some(d) = e.listed(number) else { fail wrong }
     if !(is_its_own(folder, d.id) catch { why => fail CantOpen { why: "$why${if why is .Disk { kind: .Denied } { e.denied_too(number) } else { "" }}", can_pass: true } }) { fail wrong }
-    let opened = open_database(folder, number, e.options_for(d.id)) catch { why => fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) } }
+    let opened = open_database(folder, number, e.options_for(d.id)) catch { why => {
+        if is_disk_trouble_in(why) && !hemolith.store.is_on_proven_disk(folder) { fail CantOpen { why: stays_shut("$why", "databases/$number"), can_pass: false } }
+        fail CantOpen { why: "$why${if why is .Store { error: .Disk { kind: .Denied } } { e.denied_too(number) } else { "" }}", can_pass: can_pass(why) }
+    } }
     e.look_at_disk(opened)
     opened
 }
@@ -397,6 +431,26 @@ priv fn can_pass(why: hemolith.tables.Error) -> bool {
 fn can_store_pass(why: hemolith.store.Error) -> bool {
     match why {
         .Disk { .. } | .DiskFull | .Stopped | .InUse | .NotEnoughMemory { .. } | .Cache { .. } => true,
+        .Page { error: .Disk { .. } } => true,
+        .Log { error: .Stopped | .DiskFull } => true,
+        _ => false,
+    }
+}
+
+/// Whether the disk may have failed to save something. A disk that's full can be found out by a flush too, and then what it had no room for is
+/// gone.
+priv fn is_disk_trouble_in(why: hemolith.tables.Error) -> bool {
+    match why {
+        .Failed { error } => error.code == "disk_error" || error.code == "disk_full" || error.code == "database_stopped",
+        .Store { error } => is_disk_trouble(error),
+        _ => false,
+    }
+}
+
+fn is_disk_trouble(why: hemolith.store.Error) -> bool {
+    match why {
+        .Disk { kind: .Denied } => false,
+        .Disk { .. } | .DiskFull | .Stopped => true,
         .Page { error: .Disk { .. } } => true,
         .Log { error: .Stopped | .DiskFull } => true,
         _ => false,

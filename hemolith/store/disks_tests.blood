@@ -32,7 +32,7 @@ priv fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError }
 
 priv fn warned(kind: u64, reads_directly: bool) -> str {
     let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
-    "is on ${hemolith.direct.name_of(kind)}, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups."
+    "is on ${hemolith.direct.name_of(kind)}, $what. If the disk fails to save something, everything in it could be lost the next time it's opened. Keep backups."
 }
 
 test "disks: a database is only made where that was tested, or if somebody says so" {
