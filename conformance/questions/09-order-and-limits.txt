@@ -414,19 +414,28 @@ select number from Shipment where 0 / cost = 0 limit 1
 select count(*) as n from Shipment where 0 / cost = 0 limit 0
 --- refuse divide_by_zero
 --- ask
+select first.number as n from paths(Shipment, 1) where 0 / first.cost = 0 limit 1
+--- refuse divide_by_zero
+--- ask
 select number from Shipment where cost > 0 and 0 / cost = 0 order by number limit 1
 --- answer
 {"number": "int"}
 [1]
 
 === Columns, groups and sorting come before the limit
-why: Shipment 7 costs 0, and nothing wants it: the limit is 0, or it comes last. Every shipment has a number of its own, so each is a group by itself.
+why: Shipment 7 costs 0, and nothing wants it: the limit is 0, it comes last, or all seven are skipped. Every shipment has a number of its own, so each is a group by itself, and a second sort key never decides anything. It's still worked out.
 reading: errors-before-limit
 --- ask
 select 0 / cost as x from Shipment limit 0
 --- refuse divide_by_zero
 --- ask
 select number from Shipment order by 0 / cost limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment order by number, 0 / cost limit 1
+--- refuse divide_by_zero
+--- ask
+select 0 / cost as x from Shipment offset 7
 --- refuse divide_by_zero
 --- ask
 select distinct 0 / cost as x from Shipment limit 1
@@ -437,6 +446,50 @@ select number, 0 / sum(cost) as x from Shipment group by number order by number 
 --- ask
 select number from Shipment group by number having 0 / sum(cost) = 0 order by number limit 1
 --- refuse divide_by_zero
+--- ask
+select number from Shipment group by number having 0 / sum(cost) = 0 limit 0
+--- refuse divide_by_zero
+
+=== Repeats go before offset and limit apply
+why: The seven costs are 0, 500, 500, 700, 1100, 1300 and 1700. Without the repeat, skipping two leaves 700 first. Skipping two rows and then dropping repeats would leave 500 first.
+--- ask
+select distinct cost from Shipment order by cost limit 1 offset 2
+--- answer
+{"cost": "int"}
+[700]
+--- sql
+select distinct cost from shipment order by cost limit 1 offset 2
+--- ask
+select distinct cost from Shipment order by cost limit 3
+--- answer
+{"cost": "int"}
+[0]
+[500]
+[700]
+--- sql
+select distinct cost from shipment order by cost limit 3
+--- ask
+select list(distinct cost from Shipment order by cost limit 1 offset 2) as a, list(distinct cost from Shipment order by cost limit 3) as b from Warehouse where name = 'A'
+--- answer
+{"a": "list(int)", "b": "list(int)"}
+[[700], [0, 500, 700]]
+
+=== Groups are dropped before offset and limit apply
+why: Three shipments leave A, two leave B, one leaves C and one leaves D. Only C and D have one. If offset or limit came first, they would count A and B too.
+--- ask
+select origin.name as o from Shipment group by origin.name having count(*) = 1 order by o limit 1
+--- answer
+{"o": "text"}
+["C"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having count(*) = 1 order by w.name limit 1
+--- ask
+select origin.name as o from Shipment group by origin.name having count(*) = 1 order by o limit 5 offset 1
+--- answer
+{"o": "text"}
+["D"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having count(*) = 1 order by w.name limit 5 offset 1
 
 === One row is still sorted
 why: Only shipment 7 is left, and it costs 0. If its sort key were skipped, the request would start to fail when a second row turned up. Shipment 1 costs 500, and 0 / 500 is 0.

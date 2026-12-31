@@ -294,6 +294,12 @@ select list(0 / cost from Shipment limit 0) as l from Warehouse where name = 'A'
 select list(number from Shipment order by 0 / cost limit 0) as l from Warehouse where name = 'A'
 --- refuse divide_by_zero
 --- ask
+select list(number from Shipment order by number, 0 / cost limit 1) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select list(0 / cost from Shipment offset 7) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
 select list(distinct 0 / cost from Shipment limit 1) as l from Warehouse where name = 'A'
 --- refuse divide_by_zero
 
