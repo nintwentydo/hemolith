@@ -20,13 +20,23 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
+__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "ended_well", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
+# How the last line begins if a database couldn't be closed properly.
+NOT_CLOSED = "Not closed properly after trouble with the disk: "
+# What it can say between "Stopped" and that line: what happened in its last moment.
+LAST_NOTES = re.compile(r"^(Database \d+ stopped: |The server's own small database|The folder databases/\d+ stays, |Something went wrong while removing database \d+: )")
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
+
+
+def ended_well(log):
+    """Whether these are the last lines of a normal stop: "Stopped", and after that only what happened in its last moment."""
+    lines = log.split("\n")[:-1]
+    return lines.count("Stopped") == 1 and all(LAST_NOTES.match(line) for line in lines[lines.index("Stopped") + 1:])
 
 
 def uuid7(ms=None):
@@ -83,6 +93,7 @@ class Real:
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
+        self.saves, self.badly_closed = {}, 0  # `badly_closed` is how often a stop said that it couldn't close a database properly
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
         self.env, self.is_mine, self.pretend_mb, self.disk_mb = {}, not there, pretend_mb, disk_mb
         # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
@@ -104,6 +115,7 @@ class Real:
     def begin(self):
         """Starts the process, and doesn't wait for it."""
         self.starts += 1
+        self.saves = {}
         self.log_path = self.folder / f"log{self.starts}"
         env = dict(self.env)
         if self.slow:
@@ -170,6 +182,50 @@ class Real:
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
         return self.process.wait(timeout)
+
+    def journal_size(self):
+        """How far the plug's journal has got. Take it before a save, for `saved`."""
+        return (self.folder / "journal").stat().st_size if self.plug else 0
+
+    def saved(self, folder, began):
+        """A save was answered that began when the journal was this long. So the database in this folder was open then, or opened later."""
+        self.saves.setdefault(folder, []).append(began)
+
+    def wait_for_save(self, folder, seconds=8):
+        """Waits until this database has saved something since its disk failed. False if it never failed, or doesn't get that far in time."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            failed = plug_c.failed_flushes(self.folder / "journal")
+            where = [at for path, (at, _) in failed.items() if os.path.relpath(path, self.data) == folder]
+            if not where or max(self.saves.get(folder, ()), default=0) > where[0]:
+                return bool(where)
+            time.sleep(0.1)
+        return False
+
+    def stop_after_trouble(self, lasting):
+        """Stops it the normal way when flushes may have failed. Gives what's wrong with how it ended, or None.
+
+        It has to end with 0, or with 1 and a last line that names each database that couldn't be closed properly. The plug knows which ones
+        those can be. `lasting` are the folders of the databases that are there all the time."""
+        code, lines = self.stop(), self.log().split("\n")[:-1]
+        said = [line for line in lines if not line.startswith("plug: failed a flush")]
+        named = set()
+        if code == 1 and said[-1:] and said[-1].startswith(NOT_CLOSED):
+            named = set(said.pop()[len(NOT_CLOSED):].partition(". ")[0].split(", "))
+        ended = f"it ended with {code}: {self.log()[-700:]}"
+        if (code != 0 and not named) or not ended_well("".join(f"{line}\n" for line in said)):
+            return ended
+        failed = {os.path.relpath(folder, self.data): how for folder, how in plug_c.failed_flushes(self.folder / "journal").items()} if self.plug else {}
+        for folder in sorted(named):
+            if folder not in failed:
+                return f"its last line names {folder}, where no flush failed, and {ended}"
+            if max(self.saves.get(folder, ()), default=0) > failed[folder][0]:
+                return f"its last line names {folder}, which has saved something since its disk failed, and {ended}"
+        for folder, (_, has_worked) in sorted(failed.items()):
+            if folder in lasting and folder not in named and not has_worked:
+                return f"{folder} hadn't been opened again after its disk failed, nobody heard of it, and {ended}"
+        self.badly_closed += bool(named)
+        return None
 
     def pull_plug(self, rng):
         """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""

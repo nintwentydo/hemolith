@@ -55,7 +55,7 @@ priv fn start()
         "setup" => set_up(folder, name)?,
         "create-database" => {
             let e = open_folder(folder, hemolith.engine.Options {})?
-            defer e.close()
+            defer close_after(move e)
             e.create_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "made") },
                 why => fail Failed { text: "'$name' wasn't made: $why." },
@@ -65,7 +65,7 @@ priv fn start()
         },
         "remove-database" => {
             let e = open_folder(folder, hemolith.engine.Options {})?
-            defer e.close()
+            defer close_after(move e)
             e.remove_database(name) catch {
                 hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, "removed") },
                 why => fail Failed { text: "'$name' wasn't removed: $why." },
@@ -82,9 +82,15 @@ priv fn nobody_knows(folder: str, name: str, what: str) -> str {
     "Nobody knows whether '$name' was $what, because the disk failed while that was being saved. Check the disk, then look at the list: hemolith databases $folder"
 }
 
-/// While it's serving, the server's log does this.
+/// While it's serving, the server's log does this. There's no next time here, so it says everything that happened.
 priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.Stdio } {
+    for text in e.last_notes() { std.sys.Stdio.eprintln(text) }
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
+}
+
+/// For the commands. They've already said whether they did what they were asked, so this doesn't change how they end.
+priv fn close_after(move e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Stdio } {
+    if e.close_and_tell() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
 priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
@@ -117,18 +123,22 @@ priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> nee
 priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
     let e = open_folder(folder, hemolith.engine.Options {})?
-    defer e.close()
+    defer close_after(move e)
     provide { hemolith.engine.SetupUsers(e) } { hemolith.server.set_up_admin(name) catch { why => fail Failed { text: why.message } } }
 }
 
 priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = open_folder(folder, hemolith.engine.Options {})?
-    defer e.close()
-    for d in e.databases() {
+    defer close_after(move e)
+    let (all, unusable) = (e.databases(), 0u64)
+    for d in all {
+        if d.1.is_some() { unusable += 1 }
         let name = on_one_line(d.0)
         let line = match d.1 { .None => "$name\n", .Some(why) => "$name\tcan't be used: $why\n" }
         std.sys.Stdio.write_out(line) catch { _ => fail Failed { text: "Can't write the list." } }
     }
+    // A script that makes copies only looks at how this ends.
+    if unusable > 0 { fail Failed { text: "$unusable of the ${all.len()} databases can't be used. The list says why." } }
 }
 
 /// A name can have a line break in it, and then it would look like two.
@@ -163,7 +173,7 @@ priv fn is_on_its_own(go: std.sync.Semaphore) -> bool { go.acquire_timeout(1, st
 
 /// Ends the program, because a disk keeps it from closing something.
 priv fn give_up() needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved.")
+    hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved. Until the next start has read it, don't change or remove any of the server's files.")
     std.sys.Process.exit(1)
 }
 
@@ -173,17 +183,19 @@ priv fn see_it_close(go: std.sync.Semaphore, closed: std.sync.Semaphore, until: 
     if !closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { give_up() }
 }
 
-/// Closes everything, but doesn't wait for ever.
-priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64)
+/// Closes everything, but doesn't wait for ever. Gives what to say if that wasn't a normal stop. See [[hemolith.engine.Engine.close_and_tell]].
+priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64) -> Option<str>
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let (go, closed) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
+    let unfinished: Option<str> = .None
     scope {
         let watcher = fork { see_it_close(go, closed, until) }
         go.release(1)
-        std.sync.Shared.release_with(move shared) { move e => e.close() }
+        std.sync.Shared.release_with(move shared) { move e => unfinished = e.close_and_tell() }
         closed.release(1)
         std.tasks.Task.join_ok(move watcher)
     }
+    unfinished
 }
 
 priv fn serve(folder: str)
@@ -197,7 +209,8 @@ priv fn serve(folder: str)
     let ready = match move done {
         .Ok(ready) => ready,
         .Err(why) => {
-            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
+            // It hasn't opened a database or saved anything yet, so there's nothing to say about that.
+            let _ = close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
         },
     }
@@ -258,8 +271,13 @@ priv fn serve(folder: str)
         for k in move keepers { std.tasks.Task.join_ok(move k) }
     }
     let _ = std.sync.Mutex.into_inner(move unknown)
-    close_all(move shared, until)
-    // Only now. Without this, a second signal would end the program while a database closes.
+    // The log told the rest while the server ran. These are from its last moment.
+    let last = shared.with { e => e.last_notes() }
+    if !last.is_empty() { hemolith.server.say_last(std.text.join(last, "\n")) }
+    let unfinished = close_all(move shared, until)
+    if unfinished is .Some(text) { hemolith.server.say_last(text) }
+    // Only now. Without this, a second signal would end the program while a database closes, or before anyone hears that one couldn't be.
     ready.close()
     if served is .Some(text) { fail Failed { text: text.clone() } }
+    if unfinished.is_some() { std.sys.Process.exit(1) }
 }

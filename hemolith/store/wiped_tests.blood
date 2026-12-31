@@ -111,6 +111,37 @@ test "wiped: after a clean stop, the end of the log going missing is noticed" (s
     }
 }
 
+/// If the disk fails just then, or failed before, the root can't say which save was the last, and a log that loses its end looks fine. So
+/// whoever closes it has to hear that.
+test "wiped: closing says whether the root knows the last save" {
+    // The disk fails while it's being closed, or a while before that.
+    for (fault, is_early, works) in [(Faults {}, false, true), (Faults { write: 1 }, false, false), (Faults { flush: 1 }, false, false), (Faults { flush: 1 }, true, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs } {
+            create("/db", small())?
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                for i in 0u64..3 { assert saves_one(db, "k$i", "v") }
+                Drive.set_faults(fault)
+                if is_early {
+                    assert !saves_one(db, "late", "v")
+                    // The disk works again, but this store has stopped for good.
+                    Drive.set_faults(Faults {})
+                }
+                assert db.tell_end() == works
+                Drive.set_faults(Faults {})
+                // Closing mustn't try once more, because what a flush lost can look as if it's there.
+                assert works || !saves_one(db, "later", "v")
+            }
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..3 { assert value_of(s, 1, "k$i")? == .Some("v") }
+        }
+    }
+}
+
 /// The error says what's gone, and it's the same one for an app as any other damage to the log.
 test "wiped: the error says which saves are missing" {
     provide { std.sys.MemFs, DriveState, DiskFs } {

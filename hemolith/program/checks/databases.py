@@ -21,7 +21,7 @@ import time
 import traceback
 from pathlib import Path
 
-from real import TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+from real import NOT_CLOSED, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -184,7 +184,7 @@ def damaged_files(program):
         c.manage("create_user", user="max", password=server.passwords["max"], kind="manager")
         roles = c.manage("list_roles")
         # Killed, so that the rows are still in the log. A normal stop moves them to the data file, and then nobody needs the logs.
-        server.stop(signal.SIGKILL)
+        check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
         folder = server.data / "databases/2"
         kept = server.folder / "kept"
         shutil.copytree(folder, kept)
@@ -237,8 +237,10 @@ def damaged_files(program):
             odd = server.odd_lines()
             check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
             check(server.stop() == 0, f"{what}: it didn't stop cleanly")
-            listed = server.command("databases", server.data).stdout
+            ran = server.command("databases", server.data, works=False)
+            listed = ran.stdout
             check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
+            check(ran.returncode == 1 and "1 of the 3 databases" in ran.stderr, f"{what}: a script couldn't tell from {ran.returncode} and {ran.stderr!r} that one can't be used")
             print(f"  {what}: {said}")
             if folder.exists():
                 folder.chmod(0o755)
@@ -254,14 +256,14 @@ def damaged_files(program):
         server.start()
         c = server.client()
         try:
-            rows = c.value("select count(*) as n from Order", database="bad"), c.value("select count(*) as n from Order where number = 50", database="bad")
-            check(rows == (21, 1), f"both logs are written over after a normal stop: it opened without the last row, or others: {rows}")
-            print(f"  both logs are written over after a normal stop: it opened with {rows[0]} of 21 rows")
+            rows = sorted(row[0] for row in c.ask("select number from Order", database="bad")["rows"])
+            check(rows == [*range(20), 50], f"both logs are written over after a normal stop: it opened without the last row, or others: {rows}")
+            print(f"  both logs are written over after a normal stop: it opened with {len(rows)} of 21 rows")
         except Refused as e:
             check(False, f"both logs are written over after a normal stop, when nobody needs them any more: {e}")
         # Now the newest save is in the log again, and the last tidy-up is still from that stop. Opening without this row would be a loss that nobody hears about.
         c.ask("insert into Order set number = 51", database="bad")
-        server.stop(signal.SIGKILL)
+        check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
         both_logs()
         server.start()
         c = server.client()
@@ -288,6 +290,89 @@ def damaged_files(program):
                 check(again.returncode != 0, f"setup made a new admin beside databases {left} that nobody can see any more")
             shutil.rmtree(users, ignore_errors=True)
             shutil.copytree(server.folder / "users kept", users)
+
+
+def failed_at_the_stop(program):
+    """A disk fails just as the server stops, or it failed before and hasn't got better. Everything that was answered is still there, but only
+    in the log. If that lost its end now, the next start couldn't tell. So this is no normal stop, and the last line says whose files have to
+    stay as they are."""
+    rng = random.Random(1)
+    with Real(program, ("fine", "bad"), plug=True) as server:
+        folder, kept = server.data / "databases/2", server.folder / "kept"
+        logs = [folder / f"log{i}" for i in (0, 1)]
+
+        def numbers():
+            return sorted(row[0] for row in server.client().ask("select n from T", database="bad")["rows"])
+
+        def ends_badly(which, when):
+            wrong, last = server.stop_after_trouble(("users", "databases/1", "databases/2")), server.log().rstrip("\n").rpartition("\n")[2]
+            check(wrong is None, f"{when}: {wrong}")
+            check(server.process.returncode == 1 and last.startswith(f"{NOT_CLOSED}{which}. "), f"{when}, it ended with {server.process.returncode} and said: {last}")
+            check("don't change or remove any of them" in last, f"{when}, nobody heard that the files have to stay as they are: {last}")
+            print(f"  {when}: {last}")
+
+        def put_back():
+            shutil.rmtree(folder)
+            shutil.copytree(kept, folder)
+
+        server.start()
+        for database in ("fine", "bad"):
+            server.client().ask("create table T (n int)", database=database)
+        check(server.stop() == 0, "it didn't stop on a healthy disk")
+        server.start()
+        c = server.client()
+        c.ask("insert into T set n = 1", database="bad")
+        after_one = [log.read_bytes() for log in logs]
+        c.ask("insert into T set n = 2", database="bad")
+        server.fail_flush("/databases/2/data", always=100)
+        ends_badly("databases/2", "its disk fails at the stop")
+        server.mend()
+        shutil.copytree(folder, kept)
+        server.start()
+        check((rows := numbers()) == [1, 2], f"its disk failed at the stop, nobody touched its files, and it came back with {rows}")
+        check(server.stop() == 0, "it didn't stop once the disk was back")
+        # What that line warns of. Everything from the second save on is written over.
+        put_back()
+        for log, before in zip(logs, after_one):
+            now = log.read_bytes()
+            new = next((at for at in range(0, len(now), 4096) if now[at:at + 4096] != before[at:at + 4096]), len(now))
+            write_over(log, new, len(now) - new, rng)
+        server.start()
+        try:
+            rows = numbers()
+            check(rows == [1], f"the log lost everything from the second save on, and it came back with {rows}, so this shows nothing")
+            print("  known: if the log loses the second save after that, the next start doesn't notice. That line is the only warning")
+        except Refused as e:
+            check(e.code == "database_unavailable", f"the log lost the second save: {e}")
+            print(f"  if the log loses the second save after that, the next start notices: {e.error['message']}")
+        server.stop()
+        put_back()
+
+        server.start()
+        c = server.client()
+        c.ask("insert into T set n = 3", database="bad")
+        server.fail_flush("/databases/2/", always=100)
+        check(refusal(c.ask, "insert into T set n = 4", database="bad"), "a write was saved on a disk that doesn't work")
+        until = time.monotonic() + 60
+        while "Database 2 can't be opened" not in server.log() and time.monotonic() < until:
+            time.sleep(0.02)
+        check("Database 2 can't be opened" in server.log(), "it was opened on a disk that doesn't work, or nobody tried, so this shows nothing")
+        c.ask("insert into T set n = 1", database="fine")
+        ends_badly("databases/2", "its disk failed a while before the stop")
+        server.mend()
+        server.start()
+        # Nobody was told whether the fourth was saved.
+        check((rows := numbers()) in ([1, 2, 3], [1, 2, 3, 4]), f"its disk failed before the stop, and it came back with {rows}")
+
+        server.fail_flush("/users/", always=100)
+        password = "a-long-enough-password"
+        check(refusal(server.client().manage, "create_user", user="late", password=password), "a user was saved on a disk that doesn't work")
+        ends_badly("users", "the disk with the users failed")
+        server.mend()
+        server.start()
+        refusal(server.client().manage, "create_user", user="late", password=password)  # nobody was told whether it's there
+        check("late" in json.dumps(server.client().manage("list_users")), "there's no new user, though the disk is back")
+        check(server.stop() == 0, "it didn't stop at the end")
 
 
 def names_used_again(program):
@@ -637,6 +722,38 @@ def what_stays(program):
         for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
             ran = server.command(*words, works=False)
             check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
+
+
+def last_words(program):
+    """The same, and then the server stops a moment later, or it's killed before it could finish any of them and a command does the rest.
+    Somebody has said about each folder why it stays."""
+    names = [f"d{i}" for i in range(8)]
+    for how in ("a stop", "a kill and a command"):
+        is_stopped = how == "a stop"
+        with Real(program, names, plug=not is_stopped, slow=(20, "users/") if is_stopped else None, cache_mb=8) as server:
+            folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+            for folder in folders:
+                (folder / "notes.txt").write_text("mine")
+            server.start()
+            c = server.client()
+            if not is_stopped:
+                # The server flushes a folder before it takes its mark away. So it can't finish any, however fast it is.
+                server.fail_flush(f"{server.data}/databases", always=100)
+            for name in names[:-1]:
+                c.manage("remove_database", database=name)
+            if is_stopped:
+                time.sleep(0.3)
+                c.manage("remove_database", database=names[-1])
+                check(server.stop() == 0, "it didn't stop")
+                said = server.log()
+                server.start()
+                time.sleep(3)
+                said += server.log()
+            else:
+                server.stop(9)
+                said = server.command("remove-database", server.data, names[-1]).stderr
+            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said]
+            check(not missing, f"after {how}, nobody said why these stay: {missing}. It said: {said[-1500:]}")
 
 
 def busy_disk(program):
@@ -1091,7 +1208,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():

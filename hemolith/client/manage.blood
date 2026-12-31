@@ -1,0 +1,199 @@
+// Changes to users, roles and databases, and lists of them.
+//
+// Two things are different here. A change has no ID, so a second copy of it would be done all over again. And a
+// request or its answer can have a password in it. **So nothing that a server says goes into an error**: something in
+// between could have put the request in there, or half of it. The library has words of its own for each code.
+namespace hemolith.client
+
+/// Makes one change to users, roles or databases, or asks for a list of them.
+///
+/// **A change is never sent again once it may have happened.** It has no write ID, so the server would do a second
+/// copy all over again. It ends in [[Ending.Unknown]] instead. Look at the lists then, before you send it again.
+///
+/// If Hemolith made a password, it's in the answer, and **it's never shown again**. Leave it out of logs.
+pub fn Client.manage(c: Client, change: hemolith.wire.Manage) -> hemolith.wire.Managed
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let body = std.bytes.Bytes.with_capacity(256)
+    hemolith.wire.push_manage(mut body, change) catch { e => fail not_sent(e, .None) }
+    let sort: Sort = if change is .ListUsers | .ListRoles | .ListDatabases { .Read } else { .Change }
+    let work = work_for(c, "/manage", move body, sort, .None, false, c.settings.time_limit_ms)
+    work.about = .Some(about_of(change))
+    let answer: Option<hemolith.wire.Managed> = .None
+    let _ = try_until_done(c, work) { until, id => try_managed(c, work, change, id, until, mut answer) }?
+    let .Some(answer) = answer else { fail no_answer_kept() }
+    answer
+}
+
+/// Tries once, and keeps the answer if there's a whole one that fits what was asked for.
+priv fn try_managed(c: Client, work: Work, change: hemolith.wire.Manage, id: str, until: u64, mut answer: Option<hemolith.wire.Managed>) -> Came
+    needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock } {
+    exchange(c, work, id, until) { fd, mut line, mut body, reply_until =>
+        let held = std.bytes.Bytes.with_capacity(1024)
+        let ended = try read_all(fd, mut line, mut body, mut held, c.settings.most_answer_bytes, reply_until)
+        if ended is .Err(short) {
+            let came = cut(short)
+            // A list can't be read row by row, so `read_each` is no help here.
+            if short is .TooLong { came.trouble.message = "The answer is bigger than most_answer_bytes allows. Make that setting bigger." }
+            return came
+        }
+        let read = try hemolith.wire.read_managed(held.view_of())
+        // An error never comes with the status 200 here.
+        let .Ok(found) = read else { return bad_answer("What came back isn't a whole answer from Hemolith.") }
+        if !fits(change, found) { return bad_answer("What came back isn't the answer to this.") }
+        answer = .Some(found)
+        Came { outcome: .Worked, trouble: trouble("", "") }
+    }
+}
+
+/// The least characters and the most bytes that a password can have.
+priv const LEAST_PASSWORD_CHARACTERS: u64 = 20
+priv const MOST_PASSWORD_BYTES: u64 = 1_024
+
+/// Whether an answer is of the kind that this change gets. The wrong kind could be the answer to someone else.
+priv fn fits(change: hemolith.wire.Manage, found: hemolith.wire.Managed) -> bool {
+    match change {
+        .CreateUser { password, .. } | .ReplacePassword { password, .. } => match found {
+            .Password(made) => password.is_none() && could_be_made(made),
+            .Done => password.is_some(),
+            _ => false,
+        },
+        .RemoveUser { user } => found is .Removed(names) && names.contains(user),
+        .StopHandingOut { .. } => found is .TakenFrom(_),
+        .Revoke { .. } => found is .StillAllowedBy(_),
+        .ListUsers => match found { .Users(users) => are_users(users), _ => false },
+        .ListRoles => found is .Roles(_),
+        .ListDatabases => found is .Databases(_),
+        .GiveRole { .. } | .TakeRole { .. } | .AllowHandingOut { .. } | .CreateRole { .. } | .RemoveRole { .. } | .Grant { .. }
+            | .CreateDatabase { .. } | .RemoveDatabase { .. } => found is .Done,
+    }
+}
+
+/// Whether every manager comes with the roles that it can hand out, and nobody else does. Without that, nobody would see
+/// what a manager can give away.
+priv fn are_users(users: Vec<hemolith.wire.UserEntry>) -> bool {
+    for u in users { if (u.kind is .Manager) != u.hands_out.is_some() { return false } }
+    true
+}
+
+/// Whether Hemolith could have made this password: enough characters, and each a plain one that shows on any screen. One
+/// that's cut short, or that doesn't fit on a line, is no use to anyone, and passing it on would look as if all was well.
+priv fn could_be_made(text: str) -> bool {
+    if text.len() > MOST_PASSWORD_BYTES { return false }
+    let n: u64 = 0
+    for c in text.chars() {
+        if c <= 0x20 || c >= 0x7f { return false }
+        n += 1
+    }
+    n >= LEAST_PASSWORD_CHARACTERS
+}
+
+// --- Errors ---------------------------------------------------------------------------------------------
+
+/// The names in a request to manage something, for an error to say what it's about. It never has a password.
+priv struct About {
+    priv user: str = "",
+    /// The role that a change is for, or the ones that a new user gets.
+    priv roles: Vec<str> = [],
+    priv databases: Vec<str> = [],
+    priv tables: Vec<str> = [],
+}
+
+priv fn about_of(change: hemolith.wire.Manage) -> About {
+    match change {
+        .CreateUser { user, roles, .. } => About { user: user.clone(), roles: roles.clone() },
+        .RemoveUser { user } | .ReplacePassword { user, .. } => About { user: user.clone() },
+        .GiveRole { user, role } | .TakeRole { user, role } | .AllowHandingOut { user, role } | .StopHandingOut { user, role } =>
+            About { user: user.clone(), roles: [role.clone()] },
+        .CreateRole { role } | .RemoveRole { role } => About { roles: [role.clone()] },
+        .Grant { role, permissions } | .Revoke { role, permissions } => {
+            let about = About { roles: [role.clone()] }
+            for p in permissions {
+                let database: Option<str> = match p { .Rows { database, .. } | .Structure { database } => .Some(database.clone()), .Export { database } => database.clone() }
+                if database is .Some(name) && !about.databases.contains(name) { about.databases.push(name) }
+                if p is .Rows { table: .Some(name), .. } && !about.tables.contains(name) { about.tables.push(name.clone()) }
+            }
+            about
+        },
+        .CreateDatabase { database } | .RemoveDatabase { database } => About { databases: [database.clone()] },
+        .ListUsers | .ListRoles | .ListDatabases => About {},
+    }
+}
+
+/// What the library calls a code it doesn't know. The server's own could be anything.
+priv const UNKNOWN_REFUSAL: str = "unknown_refusal"
+
+/// The same refusal in the library's own words, with nothing in it that came from the server.
+priv fn in_own_words(about: About, e: hemolith.wire.Error) -> hemolith.wire.Error {
+    let said = match words_for(about, e.code, e.message) {
+        .Some(words) => hemolith.wire.Error.new(e.kind, e.code, words),
+        .None => hemolith.wire.Error.new(e.kind, UNKNOWN_REFUSAL, "The server gave a code that this version of the library doesn't know. A newer one may."),
+    }
+    if e.maybe_done() { said.with_maybe_done() } else { said }
+}
+
+/// The one of `names` that the server's words are about, in quotes. It's always copied from the request. If that isn't
+/// clear, it's `.None`.
+priv fn named(names: [str], message: str) -> Option<str> {
+    if names.len() == 1 { return .Some(quoted_name(names[0])) }
+    let found: Option<str> = .None
+    for name in names {
+        if !message.contains("'$name'") { continue }
+        if found.is_some() { return .None }
+        found = .Some(quoted_name(name))
+    }
+    found
+}
+
+priv fn quoted_name(name: str) -> str { "'${shortened(name, 128)}'" }
+
+/// What each code means for a request to manage something. `message` is only used to pick one of the names in the request.
+priv fn words_for(about: About, code: str, message: str) -> Option<str> {
+    let user = quoted_name(about.user)
+    let role = named(about.roles, message)
+    let database = named(about.databases, message)
+    let words: str = match code {
+        "not_logged_in" | "bad_login" | "bad_login_header" | "bad_login_name" => "The user name or password is wrong.",
+        "not_allowed" | "missing_permission" => "This login isn't allowed to do that. Admins can do everything here. Managers can only make ordinary users, and look after the ones they made.",
+        "unknown_user" => "There's no user $user that this login can manage.",
+        "unknown_role" => if role is .Some(name) { "There's no role $name that this login can hand out." } else { "One of these roles isn't there, or this login can't hand it out." },
+        "unknown_database" => if database is .Some(name) { "There's no database $name." } else { "One of these databases isn't there." },
+        "unknown_table" => if named(about.tables, message) is .Some(name) { "There's no table $name in that database." } else { "One of these tables isn't there." },
+        "name_taken" => if !about.user.is_empty() { "There's already a user called $user. If this was sent before and nobody heard back, that may be yours. Its password can't be shown again, but you can replace it." }
+            else if role is .Some(name) { "There's already a role called $name." }
+            else if database is .Some(name) { "There's already a database called $name." }
+            else { "That name is taken." },
+        "name_empty" => "A name can't be empty.",
+        "name_too_long" => "A name is too long. It can have up to 128 bytes.",
+        "password_too_short" => "The new password is too short. It needs at least $LEAST_PASSWORD_CHARACTERS characters. Leave it out, and Hemolith makes a good one.",
+        "password_too_long" => "A password is too long. It can have up to 1,024 bytes.",
+        "last_admin" => "This is the last admin. Make another one first, or nobody could manage this server.",
+        "not_a_manager" => "$user isn't a manager, and only managers hand out roles.",
+        "maker_cannot_hand_out" => "A manager made $user, and can't hand out ${role ?? "that role"}. Whoever has that manager's login could use the role too. Let the manager hand it out first, or make another user. The list of users says who made this one.",
+        "too_many_listed" => "It has more than ${hemolith.wire.MAX_LISTED} roles or permissions. Send them in parts.",
+        "management_busy" => "Other changes to users, roles or databases are taking too long.",
+        "not_saved" => "The server's disk failed, or hasn't recovered from an earlier failure yet.",
+        "disk_full" => "The server's disk is full. Someone has to make room on it first.",
+        "ids_run_out" => "The server has used every number it has for users and roles.",
+        "random_failed" => "The server's machine gave no random numbers to make a password from.",
+        "no_users" => "The server couldn't get at its users. That's a mistake in Hemolith.",
+        "too_many_connections" => "The server is full: all of its connections are in use.",
+        "too_many_bodies" | "memory_busy" | "too_busy" | "answers_busy" => "The server has too much to do.",
+        "answer_too_big" => "This list is too big for the memory that the server keeps for answers.",
+        "stopping" => "The server is stopping.",
+        "head_too_slow" | "request_too_slow" => "The request took too long to arrive.",
+        "body_too_big" | "head_too_big" => "The request is too big for the server.",
+        "unknown_host" => "The server doesn't go by the name in the address. Its settings say which names it has.",
+        "broken_answer" | "saved_without_answer" => "Something went wrong inside the server. That's a mistake in Hemolith.",
+        "bad_http" | "bad_target" | "repeated_header" | "bad_request_id" | "bad_chunks" | "bad_json" | "bad_utf8" | "json_too_deep"
+            | "missing_request_field" | "unknown_request_field" | "repeated_request_field" | "bad_request_field" | "unknown_action" | "bad_permission"
+            | "web_page" | "unknown_path" | "wrong_method" | "wrong_content_type" | "compressed_body" | "bad_expectation" | "not_supported"
+            | "http_version" => "The server didn't take this as a request it knows. It may be another version of Hemolith than this library is for.",
+        _ => return .None,
+    }
+    .Some(words)
+}
+
+/// What an error says when nobody knows what became of a change. There's no ID to ask about it with.
+priv fn unknown_change(said: str) -> str {
+    "This change may or may not have happened. $said Look at the lists before you send it again, because someone else may have changed the same names by then."
+}

@@ -52,6 +52,41 @@ test "a write for a database that's gone leaves nothing behind in a new one with
     }
 }
 
+test "a late request doesn't hear why another database with the same name can't be opened" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (e, ann) = with_ann()?
+        defer e.close()
+        e.create_database("shop")?
+        let .Some(early) = e.allowed(ann, "shop") else { assert false; return }
+        e.remove_database("shop")?
+        e.finish_removals()
+        e.create_database("shop")?
+        let .Some(now) = e.allowed(ann, "shop") else { assert false; return }
+        e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == now.database_number() { all[i].health = .Broken("this is a test") } } }
+        assert ask(e, ann, early, .Query, "insert into T set n = 1", .None) == .Some("unknown_database")
+        assert ask(e, ann, now, .Query, "insert into T set n = 1", .None) == .Some("database_unavailable")
+    }
+}
+
+test "closing names the databases that nobody could close properly, and says nothing after a good day" {
+    for is_good in [true, false] {
+        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let (e, _) = with_ann()?
+            let made = try { e.create_database("shop")?; e.create_database("other")? }
+            let numbers: Vec<u32> = e.places.all.with { mut all => [all[i].number for i in 0..all.len_linear()] }
+            // As if its disk had failed, and it couldn't be opened again.
+            if !is_good && numbers.len() == 2 { e.leave_unfinished(numbers[1]) }
+            let said = e.close_and_tell()
+            made?
+            assert numbers.len() == 2
+            if is_good { assert said == .None } else {
+                let .Some(text) = said else { assert false; return }
+                assert text.contains(": databases/${numbers[1]}. ")
+            }
+        }
+    }
+}
+
 test "the files of a database that couldn't be made are left to one keeper" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let (e, _) = with_ann()?

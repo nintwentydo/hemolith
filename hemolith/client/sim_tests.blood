@@ -3,11 +3,11 @@
 namespace hemolith.client
 
 /// The far end. It keeps a record under each write ID, the way Hemolith does, so a write only happens once
-/// if every copy of it carries the same ID.
+/// if every copy of it carries the same ID. A change has none, so it does every copy that it gets.
 priv struct Far {
     priv listener: i32,
     priv peers: Vec<Peer> = [],
-    /// Every write that happened, by its query. A query is only ever asked once.
+    /// Every write that happened, by its query, and every change, by its role. Each is only ever asked for once.
     priv happened: Vec<str> = [],
     /// What was answered under each ID.
     priv saved: Vec<Kept> = [],
@@ -21,16 +21,16 @@ priv struct Kept { priv id: std.Uuid, priv status: u64, priv body: str }
 priv shareable service Server {
     /// Does whatever the server can do now. False if that was nothing.
     fn step() -> bool;
-    fn times(query: str) -> u64;
+    fn times(what: str) -> u64;
 }
 
 priv layer Simulated(port: u16, trouble_in: u64): Server needs { std.sim.NetCtrl, std.sim.ClockCtrl, std.sim.TapeCtrl } {
     let state: std.sync.Shared<std.sync.Mutex<Far>> = new_far(port, trouble_in)
     fn step() -> bool { std.sync.Shared.with_mutex<Far, bool>(state, |mut far: Far| -> bool { serve(mut far) }) }
-    fn times(query: str) -> u64 {
+    fn times(what: str) -> u64 {
         std.sync.Shared.with_mutex<Far, u64>(state, |mut far: Far| -> u64 {
             let n: u64 = 0
-            for q in far.happened { if q == query { n += 1 } }
+            for h in far.happened { if h == what { n += 1 } }
             n
         })
     }
@@ -99,18 +99,25 @@ priv fn serve(mut far: Far) -> bool needs { std.sim.NetCtrl, std.sim.ClockCtrl, 
     busy
 }
 
+priv enum Wanted { Query(hemolith.wire.Request), Change(hemolith.wire.Manage) }
+
 /// The next whole request, and the value of its `Hemolith-Request`.
-priv fn take_request(mut rx: std.bytes.Bytes) -> Option<(str, hemolith.wire.Request)> {
+priv fn take_request(mut rx: std.bytes.Bytes) -> Option<(str, Wanted)> {
     let text = std.text.from_utf8_lossy(rx.view_of())
     let end = text.find("\r\n\r\n") catch { std.NotFound => return .None }
     let head = "${text[0..end]}"
     let length = after_name(head, "Content-Length: ").parse_u64() ?? 0
     if rx.len() < end + 4 + length { return .None }
-    let read = try hemolith.wire.read_request(rx.view_range(end + 4, end + 4 + length))
+    let body = rx.view_range(end + 4, end + 4 + length).to_vec()
     rx.consume(end + 4 + length)
+    let read: Result<Wanted, hemolith.wire.Error> = if head.starts_with("POST /manage ") {
+        try { Wanted.Change(hemolith.wire.read_manage(body)?) }
+    } else {
+        try { Wanted.Query(hemolith.wire.read_request(body)?) }
+    }
     // The client never sends anything else.
     assert read is .Ok(_)
-    match move read { .Ok(request) => .Some((after_name(head, "Hemolith-Request: "), request)), .Err(_) => .None }
+    match move read { .Ok(wanted) => .Some((after_name(head, "Hemolith-Request: "), wanted)), .Err(_) => .None }
 }
 
 priv fn after_name(head: str, name: str) -> str {
@@ -129,15 +136,21 @@ priv fn rows_body() -> str {
     out
 }
 
-priv fn answer_one(mut far: Far, at: u64, try_id: str, request: hemolith.wire.Request, now: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
+priv fn answer_one(mut far: Far, at: u64, try_id: str, wanted: Wanted, now: u64) needs { std.sim.NetCtrl, std.sim.TapeCtrl } {
     let trouble = if std.sim.TapeCtrl.pick(far.trouble_in) == 1 { 1 + std.sim.TapeCtrl.pick(8) } else { 0 }
     // These happen before the server looks at the ID.
     if trouble == 1 { return drop_peer(mut far, at) }
     if trouble == 2 { return reply(mut far, at, now, try_id, 503, r#"{"error":{"code":"busy","message":"Too busy.","settled":false,"maybe_done":false}}"#, "") }
     if trouble == 3 { return reply(mut far, at, now, try_id, 401, r#"{"error":{"code":"bad_login","message":"Wrong password.","settled":false,"maybe_done":false}}"#, "") }
-    let (status, body) = match request.write_id {
-        .None => (200u64, rows_body()),
-        .Some(id) => {
+    let (status, body) = match wanted {
+        .Query(request) if request.write_id is .None => (200u64, rows_body()),
+        .Change(.CreateRole { role }) => if std.sim.TapeCtrl.pick(3) == 1 { (409u64, r#"{"error":{"code":"name_taken","message":"Taken.","settled":false,"maybe_done":false}}"#) } else {
+            far.happened.push(role.clone())
+            (200u64, "{\"complete\":true}")
+        },
+        .Change(_) => (200u64, r#"{"roles":[],"complete":true}"#),
+        .Query(request) => {
+            let id = request.write_id ?? std.Uuid.nil()
             let i: u64 = 0
             while i < far.saved.len() && far.saved[i].id != id { i += 1 }
             if i == far.saved.len() {
@@ -191,11 +204,11 @@ priv fn reply(mut far: Far, at: u64, now: u64, try_id: str, status: u64, body: s
 
 /// How often each ending came up. Each has to come up often, or a test shows nothing.
 @derive(Copy)
-priv struct Seen { priv worked: u64 = 0, priv unknown: u64 = 0, priv refused: u64 = 0 }
+priv struct Seen { priv worked: u64 = 0, priv unknown: u64 = 0, priv refused: u64 = 0, priv changed: u64 = 0, priv lost: u64 = 0, priv not_changed: u64 = 0 }
 
-priv fn enough(s: Seen) -> bool { s.worked > 150 && s.unknown > 15 && s.refused > 15 }
+priv fn enough(s: Seen) -> bool { s.worked > 150 && s.unknown > 15 && s.refused > 15 && s.changed > 150 && s.lost > 15 && s.not_changed > 15 }
 
-/// Some writes and reads with one client. Whatever it says has to be what happened.
+/// Some writes, changes and reads with one client. Whatever it says has to be what happened.
 priv fn one_run(seed: u64, faults: std.sim.NetFaults, mut seen: Seen)
     needs { std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Clock, std.sys.Random, Server, std.sim.NetCtrl, std.sim.ClockCtrl } fails { Error } {
     std.sim.NetCtrl.set_faults(faults)
@@ -212,6 +225,17 @@ priv fn one_run(seed: u64, faults: std.sim.NetFaults, mut seen: Seen)
             .Ok(done) => { seen.worked += 1; assert times == 1 && done.answer.changed == 1 },
             .Err(e) => if e.ending is .Unknown { seen.unknown += 1; assert e.write_id.is_some() } else { seen.refused += 1; assert times == 0 },
         }
+        // A change is sent the same way, but there's nothing to keep a second copy from happening.
+        let role = "role $seed-$i"
+        let changed = try db.manage(.CreateRole { role: role.clone() })
+        settle()
+        let times = Server.times(role)
+        assert times <= 1
+        match changed {
+            .Ok(answer) => { seen.changed += 1; assert times == 1 && answer is .Done },
+            .Err(e) => if e.ending is .Unknown { seen.lost += 1; assert e.write_id is .None && !e.can_ask_again() } else { seen.not_changed += 1; assert times == 0 },
+        }
+        match try db.manage(.ListRoles) { .Ok(found) => assert found is .Roles(_), .Err(e) => assert !(e.ending is .Unknown) }
         let whole = try db.read(Ask { query: "select n" })
         match whole {
             .Ok(found) => assert found.answer.table is .Some(t) && t.row_count() == ROWS,

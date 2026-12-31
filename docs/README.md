@@ -58,6 +58,8 @@ order by first.number
 
 There's also [a client library for Blood](../hemolith/client/README.md).
 
+To work on Hemolith's own code, start with [the map](../hemolith/README.md).
+
 ## About the examples
 
 A block like the ones above is the text of a request, and the table under it is the answer. The examples on a page go in order, and each one sees what the ones before it changed.

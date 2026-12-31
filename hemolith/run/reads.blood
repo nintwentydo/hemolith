@@ -105,7 +105,7 @@ priv fn group_key(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 ne
     if f.is_route { fail refuse(mut c, .WholeRow, f.at, "Every route is different, so a group would hold one. Pick a field.") }
     if !(f.kind is .Row(_)) { different(mut c, q, f, "group by")? }
     if is_constant(c.plan, f.node) {
-        fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't make groups. Use a field.")
+        fail refuse(mut c, .BadSort, f.at, "${quoted(q, f.at)} is the same for every row, so it can't make groups. Use a field.")
     }
     f.node
 }
@@ -194,7 +194,7 @@ priv fn row_key(p: Plan, group: Vec<u32>) -> Option<u32> {
 
 @cold
 priv fn varies(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop {
-    refuse(mut c, .NotFixed, at, "'${said(q, at)}' can be different for each row that's added up. Put it in group by, or use a total such as max.")
+    refuse(mut c, .NotFixed, at, "${quoted(q, at)} can be different for each row that's added up. Put it in group by, or use a total such as max.")
 }
 
 /// A table by name, or a refusal that suggests one.
@@ -234,7 +234,7 @@ priv fn routes(mut c: Checker, q: Asked, name: hemolith.query.Name, ask: hemolit
     // A walk to a table that isn't made yet finds nothing.
     if !q.may_restructure && (hides(q, start.table) || hides(q, end.table)) { fail out_of_sight(mut c, q, name.span) }
     if start.table != end.table && !(ask is .Paths { steps: 1 }) {
-        fail refuse(mut c, .BadEnds, name.span, "A ${t.name} goes from a ${seen_name(q, start.table)} to a ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
+        fail refuse(mut c, .BadEnds, name.span, "${t.name} goes from ${seen_name(q, start.table)} to ${seen_name(q, end.table)}, so a route can't carry on after one step. Use paths(${t.name}, 1).")
     }
     need(mut c, .Read, t.number)
     need(mut c, .Read, start.table)

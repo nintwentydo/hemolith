@@ -563,6 +563,12 @@ class Readings(Case):
                      f"select count(*) as n from Item group by {lists}", f"select distinct {lists} as a from Item",
                      f"select count(distinct {lists}) as a from Item")
 
+    def test_lists_in_lists(self):
+        def lists(depth):
+            return "list(" * depth + "number" + " from Item)" * depth
+        self.works(f"select {lists(32)} as a, {lists(32)} as b from Item where false")
+        self.refuses("too_deep", f"select {lists(33)} as a from Item where false", f"select list(number, {lists(32)} from Item) as a from Item where false")
+
     # Graph sources
 
     def test_cost_rule(self):

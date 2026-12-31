@@ -11,7 +11,7 @@ One program, one folder. Everything the server keeps is in the folder you give i
 | `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, one on each line, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases, one on each line. If one can't be used, it says why and ends with 1 |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 **Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
@@ -24,6 +24,7 @@ To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives
 
 - **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
 - **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. It's as safe as [a crash](#after-a-crash).
+- **If a disk has failed,** and the server couldn't close a database properly, its last line says which one, and it ends with 1. Everything that was answered as saved is safe, but some of the latest changes may only be in that database's log files. Keep all its files together, and don't change or remove any of them until the server has started again. Otherwise the newest changes can be gone [without a word](differences.md#known-faults). You can copy the whole folder.
 - **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If you've raised `stop_time_ms`, add as much to that.
 
 ## Settings
@@ -134,7 +135,7 @@ shipping
 - **Stop the server first.** The files change while it runs, and a copy made then may be no good.
 - **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
 - **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
-- **Read the whole list.** If a database can't be used, the list says so, and the command still ends as if all was well.
+- **Read the whole list.** If a database can't be used, the list says why. The command still prints all of it, and then ends with 1, so a script can tell.
 - **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
