@@ -301,7 +301,10 @@ def client_left(program, a):
 # --- The power goes ---
 
 def cuts(program, a):
-    """Every cut is on a new server, so that each one has the change in its log when it opens again."""
+    """Every cut is on a new server, so that each one has the change in its log when it opens again.
+
+    A change can also be on the disk before the server says so. That moment is short, so two of five cuts wait for it, on a disk whose log takes
+    longer to flush. Of the first two, one loses nothing and one loses everything, so that both of those happen."""
     seen = {"before": 0, "after": 0, "after a reply": 0}
     # How long the change took each time that nothing cut it short. It depends on what else the machine is doing.
     took = [0.05]
@@ -310,7 +313,11 @@ def cuts(program, a):
         rng = random.Random(seed)
         rows = some_rows(4000, rng)
         was, now = before_and_after(rows)
-        with Real(program, plug=True).start() as server:
+        with Real(program, plug=True) as server:
+            in_flush = seed % 5 > 2
+            if in_flush:
+                server.env["PLUG_SLOW"] = "300 databases/1/log"
+            server.start()
             c, answer = server.client(timeout=120), []
             c.ask(ITEM)
             fill(c, rows)
@@ -334,9 +341,11 @@ def cuts(program, a):
             if seed % 5 < 2:
                 t.join()
                 took.append(time.monotonic() - began)
+            elif in_flush:
+                server.wait_for_log("databases/1", id, lambda: not t.is_alive())
             else:
                 time.sleep(rng.random() * 1.2 * usual)
-            server.pull_plug(rng)
+            server.pull_plug(rng, {3: "none", 4: "all"}.get(seed % 10))
             t.join()
             # Whatever the server said before that has to be true, also if its answer was still on its way.
             said = list(answer)

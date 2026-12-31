@@ -29,7 +29,7 @@ class StandIn:
 
     def __init__(self, *_, **__):
         self.was, self.now = now_here.states
-        self.is_done, self.is_cut, self.is_later, self.answers = False, False, False, threading.Event()
+        self.is_done, self.is_cut, self.is_later, self.answers, self.env = False, False, False, threading.Event(), {}
 
     def start(self):
         return self
@@ -58,7 +58,10 @@ class StandIn:
         self.is_done = self.is_done or not self.is_cut or self.survives()
         return 200, b"{}"
 
-    def pull_plug(self, _):
+    def wait_for_log(self, folder, write_id, is_over):
+        return True
+
+    def pull_plug(self, _, how=None):
         if not self.is_cut:
             self.is_cut = True
             self.answers.set()
@@ -72,6 +75,22 @@ class StandIn:
 class Honest(StandIn):
     def survives(self):
         return True
+
+
+class Narrow(StandIn):
+    """A server that's so quick that only a cut during a slowed flush comes before its answer. Then the change is there if nothing was lost."""
+
+    def pull_plug(self, _, how=None):
+        if not self.is_cut and "PLUG_SLOW" in self.env:
+            self.is_done = how == "none"
+        super().pull_plug(_)
+
+    def send(self, _):
+        if not self.is_cut and "PLUG_SLOW" in self.env:
+            self.answers.wait(5)
+            raise ConnectionError
+        self.is_done = True
+        return 200, b"{}"
 
 
 def cuts(server, count=6):
@@ -92,6 +111,11 @@ class Cuts(unittest.TestCase):
         got, _ = cuts(StandIn)
         self.assertIsInstance(got, Bad)
         self.assertIn("the server said it was done, and it's gone", str(got))
+
+    def test_six_cuts_are_enough_even_if_two_kinds_need_the_right_moment(self):
+        got, _ = cuts(Narrow)
+        # Four run at once, so a few more have begun by the time that the sixth is over.
+        self.assertRegex(str(got), "^[1-3] before, 1 after, [4-7] after a reply$")
 
     def test_too_few_kinds_of_cuts_are_no_answer(self):
         # This one never loses a change, so there's never a cut before it. It goes on four times as long, and then says that it saw too little.
