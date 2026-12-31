@@ -77,6 +77,10 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     if r.routes.tests.len() != l.rest.len() { return .None }
     let t = new_tally()
     let by_start = part is .Start
+    // All the routes of a group pass a test of the end it's named after, or none do. So if each test only leaves out one row, the groups can
+    // be tested instead, once they've been counted.
+    let left_out: Vec<EndTest> = []
+    if r.routes.tests.all({ x => x.of_start == by_start }) { left_out = std.mem.take(mut r.routes.tests) }
     while more_routes(p, mut r, l)? {
         let before = t.found.len()
         if by_start {
@@ -90,12 +94,16 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     let table = if by_start { found.start.table } else { found.end.table }
     r.keys.items.reserve(t.found.len())
     r.counts.reserve(t.found.len())
+    let groups: u64 = 0
     for i in 0..t.found.len() {
-        r.keys.items.push(.At(RowAt { table, number: t.found[i].row }))
+        let row = t.found[i].row
+        if left_out.any({ x => x.number == row }) { continue }
+        r.keys.items.push(.At(RowAt { table, number: row }))
         r.counts.push(t.found[i].count)
+        groups += 1
     }
     check_memory(mut r)?
-    .Some(t.found.len())
+    .Some(groups)
 }
 
 /// Whether a group's count alone shows that it comes after every row that's wanted. This is what [[rank]] would find out from the first sort

@@ -138,6 +138,22 @@ test "many answers at a time are the same ones in the same order" (seed: u64) {
     }
 }
 
+/// Long enough routes keep the links they've used in a table. Going through every link of five rows that are all linked takes ten steps.
+test "many answers at a time are the same ones when a route has used a lot of links" {
+    let links: Vec<Link> = []
+    for a in 1..=5u64 { for b in a + 1..=5 { links.push(Link { link: links.len() + 1, start: a, end: b, cost: 1 }) } }
+    let source = SortedLinks.new(links, true)
+    for steps in [8u64, 9, 10] {
+        let (walk, many) = (Walk.new(.Paths { steps }, .Rows([1]), .Any, PLENTY)?, Walk.new(.Paths { steps }, .Rows([1]), .Any, PLENTY)?)
+        let (ends, found): (Vec<u64>, EndPoints) = ([], EndPoints.new())
+        provide { Links.Sorted(source) } {
+            while walk.next()? { if walk.answer() is .Some(a) { ends.push(a.end) } }
+            while many.next_ends(3, mut found)? {}
+        }
+        assert ends.len() > 200 && found.ends == ends
+    }
+}
+
 /// One row half the time, and up to 12 otherwise.
 priv fn some_rows(mut d: Dice, rows: [u64]) -> Vec<u64> {
     let count = if roll(mut d, 2) == 0 { 1 } else { 1 + roll(mut d, 12) }

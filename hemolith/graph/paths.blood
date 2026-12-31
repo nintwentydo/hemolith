@@ -85,10 +85,34 @@ priv fn next_last_steps(mut p: Paths, mut kit: Kit, plan: Plan, most: u64, mut f
         let end = next + std.num.min(most, kit.batch.links.len() - next)
         p.frames[depth - 1].next = end
         let before = far.len()
-        for i in next..end { if !is_used(kit.used, kit.batch.links[i], mut kit.meter)? { far.push(kit.batch.rows[i]) } }
+        add_unused(mut kit, next, end, mut far)?
         if far.len() > before { return far.len() - before }
     }
     0
+}
+
+/// Adds the rows that links `from` to `to` of the batch lead to, but for the links that the route has used. They're all links of one row.
+priv fn add_unused(mut kit: Kit, from: u64, to: u64, mut far: Vec<u64>) fails { Stop } {
+    if kit.used.links.len() > FEW_LINKS {
+        for i in from..to { if !is_used(kit.used, kit.batch.links[i], mut kit.meter)? { far.push(kit.batch.rows[i]) } }
+        return
+    }
+    let at = from
+    while at < to {
+        // A row's links are in order, so each used one can be looked up. Everything before the first of them is copied in one go.
+        let links = kit.batch.links.view_of()[at..to]
+        let count = links.len()
+        for used in kit.used.links {
+            let place = std.slice.partition_point(links) { link => link < used }
+            if place < count && links[place] == used { count = place }
+        }
+        if count > 0 {
+            let had = far.len()
+            far.items.reserve(count)
+            far.items.copy_from_slice(had, kit.batch.rows.view_of(), at, count)
+        }
+        at += count + 1
+    }
 }
 
 /// Takes the last answer's final step off the route.

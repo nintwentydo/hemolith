@@ -32,7 +32,7 @@ priv struct RouteBatch {
 
 /// A filter that only compares the row at one end of a route with a row that's the same for all of them. A whole batch can be checked by number.
 @derive(Copy)
-priv struct EndTest { priv of_start: bool, priv number: u64, priv equal: bool }
+priv struct EndTest { priv of_start: bool, priv number: u64 }
 
 priv fn new_route_batch() -> RouteBatch {
     RouteBatch { at: hemolith.graph.EndPoints.new(), whole: true, tests: [], skipped: 0, highest: .None, walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
@@ -142,7 +142,8 @@ priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { R
     if r.routes.whole || r.changed { return }
     for i in 0..l.rest.len() {
         let .Compare { op, left, right } = p.nodes[l.rest[i].to_u64()].op else { return }
-        if !(op is .Equal | .NotEqual) { return }
+        // One that wants a certain row there isn't left for this, because the walk only goes from that row or to it. See [[pin_ends]].
+        if !(op is .NotEqual) { return }
         let (part, other) = if end_named(p, left) is .Some(part) { (part, right) } else if end_named(p, right) is .Some(part) { (part, left) } else { return }
         let .Constant(at) = p.nodes[other.to_u64()].op else { return }
         let .Ref(to) = p.constants.items[at.to_u64()] else { return }
@@ -150,7 +151,7 @@ priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { R
         let table = if of_start { found.start.table } else { found.end.table }
         // No row has the number 0.
         let number = if to.table == table { noted_number(mut r, to)? } else { 0 }
-        r.routes.tests.push(EndTest { of_start, number, equal: op is .Equal })
+        r.routes.tests.push(EndTest { of_start, number })
     }
 }
 
@@ -170,7 +171,7 @@ priv fn weed(mut b: RouteBatch) {
         let kept: u64 = 0
         for j in 0..b.count {
             let number = if rule.of_start { b.at.starts[j] } else { b.at.ends[j] }
-            if (number == rule.number) != rule.equal { continue }
+            if number == rule.number { continue }
             if kept < j {
                 b.at.starts[kept] = b.at.starts[j]
                 b.at.ends[kept] = b.at.ends[j]
@@ -357,7 +358,9 @@ priv fn read_links(found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, change
                 add_costs(found.table, place, cutoff, count, row, there, [other for other in others if other != 0], mut batch)?
             }
         } else {
-            for i in 0..links.len() { if others[i] != 0 { batch.add(links[i], others[i]) } }
+            if gone == 0 { batch.add_all(numbers.numbers, numbers.others) } else {
+                for i in 0..links.len() { if others[i] != 0 { batch.add(links[i], others[i]) } }
+            }
         }
         if !more || gone < links.len() { return more }
         from = .Some(links[links.len() - 1])
