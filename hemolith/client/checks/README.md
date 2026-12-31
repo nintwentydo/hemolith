@@ -60,7 +60,7 @@ A reply that doesn't say which request it's for could be an old one. So for a wr
 
 ## Asking `conformance/` questions of a server
 
-`conformance_target.py` is a program that `conformance/run.py --target` can start. It needs a way to make an empty database, which the server doesn't have yet. `make_empty_database` in that file is the one place to change.
+`conformance_target.py` is a program that `conformance/run.py --target` can start. Each question needs an empty database. Making one over HTTP isn't written yet, and `make_empty_database` in that file is the one place to change.
 
 Until then, `conformance_server.py` stands in for the server, with the reference evaluator behind it:
 

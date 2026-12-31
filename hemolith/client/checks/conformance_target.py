@@ -41,11 +41,11 @@ class WrongAnswer(Exception):
 
 
 def make_empty_database(client, number):
-    """STILL NEEDED FROM THE SERVER: a way to make a new, empty database, and to delete it again.
+    """STILL TO DO: make a new, empty database with `POST /manage`, and delete the one before it.
 
-    conformance_server.py makes one when it first hears its name, so for now a new name is all this takes. Hemolith
-    has nothing for it yet. When it does, this is the only place to change: ask for the database here, and delete
-    the one before it, or a run leaves about a thousand behind. The user needs the right to do both.
+    conformance_server.py makes one when it first hears its name, so for now a new name is all this takes. A real
+    server needs to be asked, and this is the only place to change. Without the deleting, a run leaves about a
+    thousand behind. The user needs the right to do both.
     """
     client.database = f"conformance_{os.getpid()}_{number}"
 

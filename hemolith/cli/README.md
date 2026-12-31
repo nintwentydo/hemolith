@@ -174,4 +174,4 @@ On a private network that you trust, `--allow-unprotected` lets it connect direc
 
 ## What isn't here yet
 
-There's nothing for making databases, users or roles, because the server can't do that over HTTP yet. They would be commands beside `run` and `shell`.
+There's nothing yet for making databases, users or roles. The server takes them at `POST /manage`, as [its page](../wire/README.md) describes. They'll be commands beside `run` and `shell`.
