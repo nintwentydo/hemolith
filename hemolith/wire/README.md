@@ -241,6 +241,8 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 **Keep that password. It's never shown again.** Hemolith makes one unless you send your own, and only keeps a hash of it.
 
 - **One request makes one change,** and all of it happens or none. An answer means it's saved, and it works for every request that starts from then on.
+- **Once you have the answer to `replace_password` or `remove_user`, the old password can't start anything.** That includes a request that the server had let in, and that was still arriving or waiting for its turn. It gets `bad_login`. A query that the server has already let run goes on to its end, and can still save what it changes. Replacing a password with the same one stops nothing.
+- **What a login may do in a database is looked at once,** when all of the request has arrived. If you take a role or a permission away after that, the request goes on without noticing, even if it was still waiting for its turn.
 - Only one change is made at a time. The others wait a second for their turn, and then get `management_busy`. A list only has to wait if users or roles keep changing while it's being made, or after the server's disk failed.
 - Admins can do all of this. A manager can only make ordinary users, and look after the ones it made. It can only hand out the roles that an admin put on its list, and it can't replace its own password. Everyone else is refused with `not_allowed`.
 - A manager who names a user, role or database that it can't manage gets the same answer as if there were none. There's one exception: `name_taken` tells it that a user has that name.

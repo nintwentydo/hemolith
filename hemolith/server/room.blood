@@ -13,6 +13,8 @@ priv linear struct Room {
     priv reading: u64 = 0,
     /// The place it runs in. Having one is what lets it run.
     priv place: Option<u64> = .None,
+    /// Whether it had to wait for any of this.
+    priv waited: bool = false,
 }
 
 /// What's free of each thing that requests share.
@@ -68,7 +70,7 @@ priv fn give_place(places: [std.sync.Atomic<u64>], place: u64) { let _ = places[
 /// Gives back all that a request holds, and it can't be used again.
 priv fn leave(move room: Room, shared: Shared) {
     give_back(mut room, shared)
-    let Room { bodies: _, structure: _, reading: _, place: _ } = move room
+    let Room { bodies: _, structure: _, reading: _, place: _, waited: _ } = move room
 }
 
 /// Gives back all that a request holds now. It's fine to call it twice.
@@ -126,7 +128,7 @@ priv fn take_room(mut room: Room, kind: RequestKind, text: str, deadline: u64, s
     let s = shared.settings
     let until = std.num.min(std.sys.Clock.now() + s.turn_wait_ms * MS, deadline)
     if kind == .Structure {
-        if !take(shared.free.structures, 1, until, shared) {
+        if !take(shared.free.structures, 1, until, mut room.waited, shared) {
             return .Some(too_late(deadline, shared) ?? busy("structure_busy", "This server reads ${s.structures_running} structure requests at once, and there's one already."))
         }
         room.structure = true
@@ -134,12 +136,12 @@ priv fn take_room(mut room: Room, kind: RequestKind, text: str, deadline: u64, s
     let cost = reading_cost(kind, text, s)
     // Small ones are covered by how many can run at once, so nothing big can keep them waiting.
     if cost > s.small_reading_bytes {
-        if !take(shared.free.reading, cost, until, shared) {
+        if !take(shared.free.reading, cost, until, mut room.waited, shared) {
             return .Some(too_late(deadline, shared) ?? busy("memory_busy", "Reading this could take $cost bytes of memory, and other requests are using too much of it."))
         }
         room.reading = cost
     }
-    if !take(shared.free.turns, 1, until, shared) {
+    if !take(shared.free.turns, 1, until, mut room.waited, shared) {
         return .Some(too_late(deadline, shared) ?? busy("too_busy", "This server runs ${s.running} requests at once, and none finished in time for this one."))
     }
     room.place = .Some(take_place(shared.free.places))
@@ -152,11 +154,13 @@ priv fn too_late(deadline: u64, shared: Shared) -> Option<hemolith.wire.Error> n
     if std.sys.Clock.now() >= deadline { .Some(out_of_time()) } else { .None }
 }
 
-/// Waits for `n` until then, or until the server is stopping.
+/// Waits for `n` until then, or until the server is stopping. `waited` is set if it wasn't there straight away.
 ///
 /// Waiting a piece at a time costs a request nothing. Blood's semaphore has no queue to lose a place in: each time
 /// something is given back, everyone who's waiting tries, and the first that fits gets it.
-priv fn take(free: std.sync.Semaphore, n: u64, until: u64, shared: Shared) -> bool needs { std.sys.Clock } {
+priv fn take(free: std.sync.Semaphore, n: u64, until: u64, mut waited: bool, shared: Shared) -> bool needs { std.sys.Clock } {
+    if free.try_acquire(n) { return true }
+    waited = true
     loop {
         let left = until.saturating_sub(std.sys.Clock.now())
         if free.acquire_timeout(n, std.time.nanos(std.num.min(left, LOOK_NS))) { return true }

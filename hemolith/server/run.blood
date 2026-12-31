@@ -24,13 +24,18 @@ priv const CLIENT_LOOK_NS: u64 = 50_000_000
 
 /// Runs a request and sends the answer. Says whether the connection can take another request.
 priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
-    if take_room(mut room, ready.work.kind, ready.work.request.query, ready.work.until, shared) is .Some(e) {
+    let refused: Option<Refusal> = match take_room(mut room, ready.work.kind, ready.work.request.query, ready.work.until, shared) {
+        .Some(e) => .Some(Refusal { status: status_of(e.refusal()), error: e }),
+        // What the login may do stays as it was, but its password could have been replaced during the wait.
+        .None => if room.waited && !still_works(ready.work.by) { .Some(bad_login()) } else { .None },
+    }
+    if refused is .Some(r) {
         give_back(mut room, shared)
-        outcome.status = status_of(e.refusal())
-        outcome.code = e.code.clone()
-        outcome.bytes = put_error(mut c, outcome.status, e, "", may_keep)
+        outcome.status = r.status
+        outcome.code = r.error.code.clone()
+        outcome.bytes = put_error(mut c, r.status, r.error, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
     ready.work.place = room.place ?? 0
