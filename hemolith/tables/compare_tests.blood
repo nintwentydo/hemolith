@@ -134,8 +134,9 @@ priv fn look(schema: hemolith.schema.Schema, move d: Dice, mut out: str) needs {
         out.push("table ${t.name}\n")
         let own = [(n, id) for (table, n, id) in all if table == t.number]
         let after: Option<u64> = .None
+        let sizes = Dice { state: d.pick(1 << 30) }
         while true {
-            rows.reset(1 + d.pick(4), 1 + d.pick(3000))
+            rows.reset(1 + sizes.pick(4), 1 + sizes.pick(3000))
             let more = hemolith.run.Rows.scan(t.number, after, mut rows)?
             for i in 0..rows.len() { out.push("${rows.id(i).lo & 0xffff_ffff} ${row_text(t, 0, rows.row(i))}\n"); after = .Some(rows.number(i)) }
             if !more { break }
