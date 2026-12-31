@@ -131,7 +131,8 @@ test "lists can go 32 deep, and one more is refused before anything runs" {
         // The deepest thing in a pair counts, wherever it is.
         assert say(store, "select list(${lists_in_lists(MOST_LISTS, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("too_deep ")
         assert say(store, "select list(${lists_in_lists(MOST_LISTS - 1, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
-        // Lists next to each other don't add up.
+        // Lists next to each other don't add up, inside a list or out of one.
+        assert say(store, "select list(${lists_in_lists(20, "n")}, ${lists_in_lists(20, "n")} from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
         let wide = std.text.join(["list(n from kids) as x$i" for i in 0..40u64], ", ")
         assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0, x1, ")
         // A change in the same request isn't kept, and neither is one that comes with nothing to run.
