@@ -39,13 +39,15 @@ pub struct Settings {
     /// **This isn't all that answers can take.**
     ///
     /// - Every connection can hold 1 MiB of its answer without asking, so that a small one never needs any room, and 256 KiB that's
-    ///   copied to be sent. With 200 connections that's 250 MiB more, so slow readers can take up 506 MiB of the server's memory.
+    ///   copied to be sent. With 200 connections that's 250 MiB more, so 506 MiB in all.
+    /// - **What a [[Database.run]] keeps for itself while it calls `send` isn't counted,** and a slow reader makes `send` wait. A `run` that
+    ///   finds every row before it writes the first one keeps them all until the last piece is sent. The setting `running` limits how many can
+    ///   do that at once, and `run` has to limit how much each one keeps.
     /// - Linux keeps what it has taken from the server and the client hasn't read yet. That's memory of the machine, and doesn't show as
     ///   the server's. The most for one connection is the last number in `net.ipv4.tcp_wmem`, which is usually 4 MiB. With 200
     ///   connections that's 800 MiB more.
-    /// - What a request wrote since it last called `send` isn't counted yet. No reader can make that last, unless a [[Database.run]]
-    ///   writes to its answer after its last `send`, which it mustn't. It's hardly ever much. With the longest rows it's 16 MiB, so
-    ///   1 GiB if all 64 that can run did that at the same moment.
+    /// - What a request wrote since it last called `send` isn't counted yet. No reader can make that last, unless a `run` writes to its
+    ///   answer after its last `send`, which it mustn't. How much it is depends on how often `run` calls `send`.
     pub max_answers_bytes: u64 = 268_435_456
     /// Structure requests at once.
     pub structures_running: u64 = 1

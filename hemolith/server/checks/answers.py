@@ -584,6 +584,10 @@ def messages_name_real_settings(server):
     too_much = lambda name: 10_001 if name == "running" else 10**14
     names = re.findall(r"^    pub (\w+): u64 =", (Path(__file__).parents[1] / "settings.blood").read_text(), re.M)
     expect(len(names) > 20, f"only found {names}")
+    # Whoever runs the real server has to be able to set them too, apart from the one that it works out from its databases.
+    settable = (Path(__file__).parents[2] / "program/settings.blood").read_text()
+    missing = [name for name in names if name != "other_files" and f'"{name}" => s.{name} = n,' not in settable]
+    expect(not missing, f"hemolith/program doesn't take {missing}")
     # The stand-in itself makes a place for each request that can run, so that one is only a little too much.
     for name, said in zip(names, side_by_side([lambda name=name: start(**{name: too_much(name)}) for name in names], 6)):
         expect(f"The setting {name} is {too_much(name)}." in said, f"with {name} too big, it said {said}")

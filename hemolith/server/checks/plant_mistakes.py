@@ -553,6 +553,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("every connection keeps the memory of its biggest request", S + "server.blood", "limit_kept_memory() { limit, value => set_limit(limit, value) }", "true", attack("memory comes back")),
     ("every thread has a pool of memory to itself", S + "heap.blood", "POOLS: i32 = 16", "POOLS: i32 = 1_000", attack("memory comes back")),
     ("a pool of memory keeps all it gets", S + "heap.blood", "KEPT_IN_EACH_BYTES: i32 = 8_388_608", "KEPT_IN_EACH_BYTES: i32 = 1_073_741_824", attack("memory comes back")),
+    ("the program doesn't know one of the server's settings", "hemolith/program/settings.blood", '        "max_answers_bytes" => s.max_answers_bytes = n,\n', "",
+     answers("messages name real settings")),
     ("a message calls a setting something else", S + "settings.blood", "The setting host_name is", "The setting host_names is", answers("messages name real settings")),
     ("an answer calls a setting something else", S + "head.blood", "with its host_name setting", "with its host_names setting", answers("messages name real settings")),
     ("a pool of memory keeps next to nothing", S + "heap.blood", "KEPT_IN_EACH_BYTES: i32 = 8_388_608", "KEPT_IN_EACH_BYTES: i32 = 131_072", BLOOD_SERVER),
