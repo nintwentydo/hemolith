@@ -1,0 +1,466 @@
+/// The server only deletes files that it made, whatever else is in the folder with them.
+namespace hemolith.engine
+
+/// How far a database got before the server was killed.
+@derive(Copy, Eq, Show)
+priv enum Reached { Folder, HalfTheFiles, AllFiles }
+
+/// Leaves a database behind that never got a name, with files that someone put in its folder. Gives back their names.
+priv fn never_finished(server: str, reached: Reached, theirs: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error, std.sys.IoError, hemolith.tables.Error } {
+    let e = new_server(server)?
+    defer e.close()
+    let (number, id) = e.take_number()?
+    let folder = e.database_folder(number)
+    make_folder(folder, id)?
+    if reached != .Folder {
+        let files = hemolith.tables.NewDatabase.create(folder, e.options_for(id))?
+        files.close()
+        std.sys.Fs.write("$folder/${sort_name(id)}", std.bytes.of_str("half"))?
+    }
+    if reached == .HalfTheFiles {
+        std.sys.Fs.rename("$folder/data", "$folder/data.new")?
+        std.sys.Fs.remove("$folder/log1")?
+    }
+    let put: Vec<str> = []
+    for name in theirs {
+        // What the server has made already can't be someone else's.
+        if std.sys.Fs.exists("$folder/$name")? { continue }
+        std.sys.Fs.write("$folder/$name", std.bytes.of_str("mine, in $name"))?
+        put.push(name.clone())
+    }
+    put.sort()
+    put
+}
+
+priv const OTHERS: [str; 7] = ["log0", "log1", "lock", "sort", "sort.1", "sort.0198b3c0-0000-7000-8000-000000000001", "notes.txt"]
+
+/// Leaves another one behind, with nothing but its folder.
+priv fn never_finished_again(server: str) -> u32 needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
+    let e = open(server, small())?
+    defer e.close()
+    let (number, id) = e.take_number()?
+    make_folder(e.database_folder(number), id)?
+    number
+}
+
+test "folders: clearing up after a database that was never finished takes the server's files, and nobody else's" {
+    for (reached, count) in [(Reached.Folder, 7u64), (.HalfTheFiles, 5), (.AllFiles, 4)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let put = never_finished("/server", reached, OTHERS)?
+            assert put.len() == count
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            let left = files_in("/server/databases/1")?
+            if left != put { let _ = dbg((reached, left.clone())); assert false }
+            for name in put { assert std.sys.Fs.read_text("/server/databases/1/$name")? == "mine, in $name" }
+            let said = e.trouble() ?? ""
+            assert said.contains("databases/1 stays, because what's still in it may not be the server's: ")
+        }
+    }
+}
+
+/// Everything in a folder, with what's in each file.
+priv fn all_in(folder: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<(str, Vec<u8>)> = []
+    for name in files_in(folder)? { all.push((name.clone(), std.sys.Fs.read("$folder/$name")?)) }
+    all
+}
+
+/// A log doesn't say whose it is. So if the data file beside it is someone's, the log can be theirs too.
+test "folders: nothing goes if the data file isn't surely this database's own" {
+    for whose in ["another database's", "one with a damaged start", "text", "a few words"] {
+        for (reached, name) in [(Reached.Folder, "data"), (.Folder, "data.new"), (.HalfTheFiles, "data"), (.HalfTheFiles, "data.new"), (.AllFiles, "data")] {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let _ = never_finished("/server", reached, [])?
+                let folder = "/server/databases/1"
+                // The server's own small one is another database too. Its logs come with it.
+                for log in ["log0", "log1"] { std.sys.Fs.write("$folder/$log", std.sys.Fs.read("/server/users/$log")?)? }
+                let theirs = std.sys.Fs.read("/server/users/data")?
+                if whose == "text" { theirs = b"Hemolith, a database for the shop. These are my notes from Monday, and I need them.".to_vec() }
+                if whose == "a few words" { theirs = b"mine".to_vec() }
+                if whose == "one with a damaged start" { theirs[20] ^= 1 }
+                std.sys.Fs.write("$folder/$name", theirs)?
+                let before = all_in(folder)?
+                for _ in 0u64..2 {
+                    let e = open("/server", small())?
+                    defer e.close()
+                    e.finish_removals()
+                    if all_in(folder)? != before { let _ = dbg((whose.clone(), reached, name.clone(), files_in(folder)?)); assert false }
+                }
+            }
+        }
+    }
+}
+
+test "folders: a removed database's folder stays as it is if someone put another database's files in it" {
+    for with_logs in [false, true] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            let e = new_server("/server")?
+            defer e.close()
+            e.create_database("first")?
+            e.create_database("second")?
+            for name in ["data", "log0", "log1"] { if name == "data" || with_logs { std.sys.Fs.write("/server/databases/1/$name", std.sys.Fs.read("/server/databases/2/$name")?)? } }
+            let before = all_in("/server/databases/1")?
+            e.remove_database("first")?
+            e.finish_removals()
+            let after = all_in("/server/databases/1")?
+            // Closing the first one can still have written to its own files.
+            assert after.len() == before.len()
+            for i in 0..before.len() { if before[i].0 == "data" { assert after[i] == before[i] } }
+            assert (e.trouble() ?? "").contains("databases/1 stays, because the server can't be sure that the file called data in it is from this database")
+        }
+    }
+}
+
+test "folders: a database that was never finished goes completely if nobody put anything there" {
+    for reached in [Reached.Folder, .HalfTheFiles, .AllFiles] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let _ = never_finished("/server", reached, [])?
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert folders_in("/server")?.is_empty() && e.trouble() is .None
+        }
+    }
+}
+
+/// Deletes that many files and no more, as if the server was killed there. Whatever comes after the first one that fails is never tried.
+priv layer Killed(count: std.sync.Atomic<u64>, after: u64): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        if count.fetch_add(1, .AcqRel) >= after { fail std.sys.IoError { path: path.clone(), kind: .Other { code: 5 } } }
+        std.sys.Fs.remove(path)?
+    }
+    ..
+}
+
+/// Puts a file with each of these names in a folder, if there's nothing with that name. Gives back the ones that it put.
+priv fn put_theirs(folder: str, bytes: Vec<u8>, names: [str]) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let put: Vec<str> = []
+    for name in names {
+        if std.sys.Fs.exists("$folder/$name")? { continue }
+        std.sys.Fs.write("$folder/$name", bytes)?
+        put.push(name.clone())
+    }
+    put.sort()
+    put
+}
+
+/// What's in a folder, in order.
+priv fn files_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [f.name.clone() for f in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+/// Whether these files and nothing else are in a folder, just as someone left them.
+priv fn has_just_theirs(folder: str, names: Vec<str>, bytes: Vec<u8>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let left = files_in(folder)?
+    if left != names { let _ = dbg((left, names.clone())); return false }
+    for name in names { if std.sys.Fs.read("$folder/$name")? != bytes { let _ = dbg(name.clone()); return false } }
+    true
+}
+
+test "folders: a removal that was cut off never takes what someone has put there since" {
+    // It starts like the server's own data file.
+    let mine = std.bytes.of_str("Hemolith, a database for the shop. These are my notes from Monday, and I need them.")
+    // The data file, two logs and the lock go in turn. A database that's removed never had a `data.new`.
+    for gone in 0u64..=4 {
+        // Someone can also take the server's files away first, and put theirs there instead.
+        for (is_swapped, with_data) in [(false, false), (false, true), (true, false), (true, true)] {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                {
+                    let e = new_server("/server")?
+                    defer e.close()
+                    e.create_database("first")?
+                    provide { Killed(std.sync.Atomic.new(0u64), gone) } {
+                        e.remove_database("first")?
+                        e.finish_removals()
+                    }
+                }
+                let folder = "/server/databases/1"
+                if is_swapped { for name in hemolith.store.FILES { if std.sys.Fs.exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name")? } } }
+                let put = put_theirs(folder, mine, [name.clone() for name in hemolith.store.FILES if name != "data" || with_data])?
+                // If the server's own is still there, it stands in the way of theirs.
+                let is_theirs = put.contains("data")
+                assert put.len() == (if is_swapped { 4 } else { std.num.max(gone, 1) }) + (if is_theirs { 1 } else { 0 })
+                let before = all_in(folder)?
+                let e = open("/server", small())?
+                defer e.close()
+                e.finish_removals()
+                let said = e.trouble() ?? ""
+                if is_theirs {
+                    assert all_in(folder)? == before
+                    assert said.contains("can't be sure that the file called data in it is from this database")
+                } else {
+                    assert has_just_theirs(folder, put, mine)?
+                    assert said.contains("what's still in it may not be the server's: ${std.text.join(put, ", ")}. The rest is gone")
+                }
+            }
+        }
+    }
+}
+
+test "folders: a file that only starts with nothing isn't taken for the server's" {
+    for blank in [512u64, 4096, 1 << 20, (1 << 20) + 5] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let _ = never_finished("/server", .Folder, [])?
+            let disc: Vec<u8> = []
+            disc.resize_u8(blank, 0)
+            disc.push_str("mine")
+            let put = put_theirs("/server/databases/1", disc, ["log0", "log1", "lock"])?
+            {
+                let e = open("/server", small())?
+                defer e.close()
+                e.finish_removals()
+                assert has_just_theirs("/server/databases/1", put, disc)?
+            }
+            // The next one is number 2.
+            let _ = never_finished_again("/server")?
+            let put = put_theirs("/server/databases/2", disc, ["data.new", "log0"])?
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            for name in put { assert std.sys.Fs.read("/server/databases/2/$name")? == disc }
+        }
+    }
+}
+
+test "folders: a log that lost the start of its first write is still the server's, and so is a data file with a damaged start" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let _ = never_finished("/server", .AllFiles, [])?
+        // One write can cover many blocks, and a power cut can lose any of them. The small database has used at least one of its logs.
+        let used: Vec<u8> = []
+        for name in ["log0", "log1"] {
+            let log = std.sys.Fs.read("/server/users/$name")?
+            if log[4] != 0 { used = log }
+        }
+        assert used.len() >= 8192
+        for i in 0u64..4096 { used[i + 4096] = used[i]; used[i] = 0 }
+        for name in ["log0", "log1"] { std.sys.Fs.write("/server/databases/1/$name", used)? }
+        // Nobody else's data file has this one's ID, whatever else in its first bytes is wrong.
+        let data = std.sys.Fs.read("/server/databases/1/data")?
+        for i in 0u64..16 { data[i] = 0xA5; data[i + 32] = 0xA5 }
+        std.sys.Fs.write("/server/databases/1/data", data)?
+        let e = open("/server", small())?
+        defer e.close()
+        e.finish_removals()
+        assert folders_in("/server")?.is_empty() && e.trouble() is .None
+    }
+}
+
+test "folders: a lock with anything in it that the server didn't put there is someone's" {
+    // A power cut can leave any part of what the server puts in it.
+    for (text, is_ours) in [("", true), ("Hemolith", true), ("Hemo\0\0\0\0", true), ("\0", true), ("mine", false), ("Hemolith!", false), ("\0\0\0\0\0\0\0\0\0", false)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let _ = never_finished("/server", .Folder, [])?
+            let bytes = std.bytes.of_str(text)
+            std.sys.Fs.write("/server/databases/1/lock", bytes)?
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert std.sys.Fs.exists("/server/databases/1")? != is_ours
+            if !is_ours { assert has_just_theirs("/server/databases/1", ["lock"], bytes)? }
+        }
+    }
+}
+
+/// A file that this program may not read.
+priv layer Private(name: str): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path == name { fail std.sys.IoError { path: path.clone(), kind: .Denied } }
+        std.sys.Fs.open(path, how)?
+    }
+    ..
+}
+
+test "folders: a file that the server may not read stays, and the rest still goes, unless it's the data file" {
+    for name in ["log0", "data.new"] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let _ = never_finished("/server", .HalfTheFiles, [])?
+            let before = files_in("/server/databases/1")?
+            provide { Private("/server/databases/1/$name") } {
+                let e = open("/server", small())?
+                defer e.close()
+                e.finish_removals()
+                assert (e.trouble() ?? "").contains(if name == "log0" { "what's still in it may not be the server's: log0. The rest is gone" } else { "can't be sure that the file called data.new in it is from this database" })
+            }
+            assert files_in("/server/databases/1")? == if name == "log0" { ["log0"] } else { before }
+        }
+    }
+}
+
+test "folders: a removed database's files stay if another server can have the same files or the same list" {
+    let cases: Vec<(str, bool, str)> = [
+        ("databases", true, "`databases` is a link, so another server can have the same files"),
+        ("users", true, "`users` is a link, so another server can have the same list"),
+    ]
+    for name in ["users/data", "users/log0", "users/log1"] {
+        cases.push((name.clone(), true, "`$name` is a link, so another server can have the same list"))
+        cases.push((name.clone(), false, "`$name` has another name too, so another server can have the same list"))
+    }
+    for (name, is_link, why) in cases {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            {
+                let e = new_server("/server")?
+                defer e.close()
+                e.create_database("first")?
+                let _ = e.take_number()?
+            }
+            if is_link {
+                std.sys.Fs.rename("/server/$name", "/far")?
+                std.sys.Fs.symlink("/far", "/server/$name")?
+            } else {
+                std.sys.Fs.link_os(std.path.OsPath.from_str("/server/$name"), std.path.OsPath.from_str("/far"))?
+            }
+            let folder = if name == "databases" { "/far" } else { "/server/databases" }
+            let before = files_in("$folder/1")?
+            // Nobody needs a database that was never finished, so that one goes.
+            std.sys.Fs.create_dir_mode("$folder/2", 0o700)?
+            let e = open("/server", small())?
+            defer e.close()
+            e.remove_database("first")?
+            e.finish_removals()
+            assert files_in("$folder/1")? == before && !std.sys.Fs.exists("$folder/2")?
+            assert (e.trouble() ?? "").contains("databases/1 stays, because $why")
+        }
+    }
+}
+
+test "folders: someone's folders and links with the names of the server's files stay, and so does what a link leads to" {
+    for (reached, with_data) in [(Reached.Folder, false), (.Folder, true), (.HalfTheFiles, false), (.HalfTheFiles, true)] {
+        for is_link in [false, true] {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let _ = never_finished("/server", reached, [])?
+                // The server would take this file for its own if it was in there.
+                std.sys.Fs.write("/blank", [0u8; 512].to_vec())?
+                let put: Vec<str> = []
+                for name in hemolith.store.FILES {
+                    let path = "/server/databases/1/$name"
+                    // Nothing goes at all if the lock is one of these. The next test has that.
+                    if name == "lock" || (name.starts_with("data") && !with_data) || std.sys.Fs.exists(path)? { continue }
+                    if is_link { std.sys.Fs.symlink("/blank", path)? } else { std.sys.Fs.create_dir_mode(path, 0o700)? }
+                    put.push(name.clone())
+                }
+                put.sort()
+                assert !put.is_empty()
+                // With someone's data file there, everything stays.
+                if with_data { put = files_in("/server/databases/1")? }
+                let e = open("/server", small())?
+                defer e.close()
+                e.finish_removals()
+                let left = files_in("/server/databases/1")?
+                if left != put { let _ = dbg((reached, is_link, left.clone())); assert false }
+                assert std.sys.Fs.read("/blank")?.len() == 512
+            }
+        }
+    }
+}
+
+test "folders: nothing goes if the lock isn't a file, because another server can hold the one that a link leads to" {
+    for is_link in [false, true] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let e = new_server("/server")?
+            defer e.close()
+            e.create_database("first")?
+            let folder = "/server/databases/1"
+            // The server itself has the first one open, so its lock has to go somewhere.
+            std.sys.Fs.rename("$folder/lock", "/lock")?
+            if is_link { std.sys.Fs.symlink("/lock", "$folder/lock")? } else { std.sys.Fs.create_dir_mode("$folder/lock", 0o700)? }
+            let before = files_in(folder)?
+            e.remove_database("first")?
+            e.finish_removals()
+            assert files_in(folder)? == before
+            assert (e.trouble() ?? "").contains("databases/1 stays, because its lock isn't a file, so another server can be using it")
+        }
+    }
+}
+
+test "folders: someone's copy of a data file stays, whether the server's own is beside it or gone" {
+    // Whether the database ever had a name, whether its own data file is gone already, and whether the copy is of that one.
+    for (had_name, is_gone, is_same) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, false, true), (true, true, true), (false, false, true)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let folder = "/server/databases/1"
+            let own: Vec<u8> = []
+            if had_name {
+                let e = new_server("/server")?
+                defer e.close()
+                e.create_database("first")?
+                own = std.sys.Fs.read("$folder/data")?
+                // Only the second kind gets as far as the data file.
+                provide { Killed(std.sync.Atomic.new(0u64), if is_gone { 1 } else { 0 }) } { e.remove_database("first")?; e.finish_removals() }
+            } else {
+                let _ = never_finished("/server", .AllFiles, [])?
+                own = std.sys.Fs.read("$folder/data")?
+                if is_gone { std.sys.Fs.remove("$folder/data")? }
+            }
+            assert std.sys.Fs.exists("$folder/data")? != is_gone
+            // The server makes `data.new` and then renames it, so it never has both. And once a database has had a name, it has no `data.new`.
+            let mine = if is_same { own } else { std.sys.Fs.read("/server/users/data")? }
+            std.sys.Fs.write("$folder/data.new", mine)?
+            // In the last case, the server could have been making it when it ended, and only the ID says that it wasn't.
+            let stays: Vec<str> = ["data.new"]
+            if !had_name && is_gone { stays = files_in(folder)? }
+            let e = open("/server", small())?
+            defer e.close()
+            e.finish_removals()
+            assert files_in(folder)? == stays && std.sys.Fs.read("$folder/data.new")? == mine
+        }
+    }
+}
+
+/// Someone swaps the folders of the first two databases as soon as the first one's data file has gone.
+priv layer Swapping(): std.sys.Fs needs { std.sys.Fs } {
+    fn remove(path: str) fails { std.sys.IoError } {
+        std.sys.Fs.remove(path)?
+        if path != "/server/databases/1/data" { return }
+        for (from, to) in [("1", "away"), ("2", "1"), ("away", "2")] { std.sys.Fs.rename("/server/databases/$from", "/server/databases/$to")? }
+    }
+    ..
+}
+
+test "folders: a removal stops if there's another database's folder in the same place all of a sudden" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Live } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        e.create_database("second")?
+        let before = files_in("/server/databases/2")?
+        provide { Swapping() } { e.remove_database("first")?; e.finish_removals() }
+        let after = files_in("/server/databases/1")?
+        if after != before { let _ = dbg((before, after)); assert false }
+        assert (e.trouble() ?? "").contains("databases/1 stays, because this server can't be sure that it's the one it was going to delete")
+    }
+}
+
+// A power cut can take back whatever wasn't flushed, in any order.
+test "folders: the mark of a removed database goes once it's certain that its files have" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        let id = e.list.with { mut l => l.all[0].id }
+        std.sys.Fs.write("/steps", [])?
+        provide { Stepping() } { e.remove_database("first")?; e.finish_removals() }
+        let folder = "/server/databases/1"
+        let steps = [step.clone() for step in std.sys.Fs.read_text("/steps")?.split("\n") if step.contains(folder)]
+        assert steps == [
+            "remove $folder/data", "remove $folder/log0", "remove $folder/log1", "remove $folder/lock",
+            "flush $folder", "remove $folder/database.$id", "remove $folder",
+        ]
+    }
+}
+
+test "folders: a new index sorts in a file that only this database can have" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let e = new_server("/server")?
+        defer e.close()
+        e.create_database("first")?
+        tell_it(e, "first", "create table T (n int); insert into T set n = 1")?
+        std.sys.Fs.write("/steps", [])?
+        provide { Stepping() } { tell_it(e, "first", "alter table T add unique (n)")? }
+        let removed = [step.clone() for step in std.sys.Fs.read_text("/steps")?.split("\n") if step.starts_with("remove ")]
+        let id = e.list.with { mut l => l.all[0].id }
+        assert removed == ["remove /server/databases/1/${sort_name(id)}"]
+    }
+}

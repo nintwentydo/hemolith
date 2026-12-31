@@ -121,7 +121,7 @@ class Real:
             self.command("create-database", self.data, name)
 
     def command(self, *words, works=True):
-        if words[0] in ("setup", "create-database") and len(words) == 3:
+        if (words[0], len(words)) in (("setup", 3), ("create-database", 3), ("load", 4), ("load-users", 3)):
             words += (ANY_DISK,)
         ran = subprocess.run([self.program, *map(str, words)], capture_output=True, text=True, timeout=60)
         if works and ran.returncode:

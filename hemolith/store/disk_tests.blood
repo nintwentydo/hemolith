@@ -534,6 +534,11 @@ priv fn slot_of(fd: std.os.Fd) -> u64 { number_of(fd) % MOST_FILES }
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
     fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Drive.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Drive.exists(path) }
+    fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
+        if !Drive.exists(path) { fail std.sys.io(.NotFound, path) }
+        let file = Drive.find(path)
+        std.sys.Stat { kind: .File, len: Drive.size(file), modified: std.time.Timestamp { ns: 0 }, inode: file }
+    }
     fn remove(path: str) fails { std.sys.IoError } { Drive.remove(path)? }
     fn rename(from: str, to: str) fails { std.sys.IoError } { Drive.rename(from, to)? }
     fn make_dir_all(path: str) fails { std.sys.IoError } { let _ = path }

@@ -1,0 +1,170 @@
+// The users and roles of a server in one file, by name.
+//
+// It's apart from the export of a database, because it's about a whole server and holds password hashes. **Keep it as private as the
+// data.** It's written the same way as `export.json`: one JSON document, with a checksum of itself on its last line.
+namespace hemolith.export
+
+/// The form of the file.
+priv const USERS_FORMAT: u64 = 1
+priv const ABOUT_USERS: str = "These are the users and roles of one Hemolith server. It has password hashes in it, so keep it private. Databases and tables go by name."
+/// The most bytes it can have.
+priv const MAX_USERS: u64 = 256 << 20
+
+@derive(Eq, std.Json)
+pub struct People {
+    pub hemolith_users: u64,
+    pub about: str,
+    /// When it was made.
+    pub taken: str,
+    pub roles: Vec<ListedRole>,
+    /// A manager comes before the users it made.
+    pub users: Vec<ListedUser>,
+}
+
+@derive(Eq, std.Json)
+pub struct ListedRole { pub name: str, pub permissions: Vec<ListedPermission> }
+
+/// Written the way `POST /manage` takes one, such as `{"allow": "read", "database": "shop", "table": "Order"}`, and with the table's
+/// number. A table that was dropped and made again has the same name and another number.
+@derive(Eq, std.Json)
+pub struct ListedPermission {
+    pub allow: str,
+    pub database: Option<str>,
+    pub all_databases: Option<bool>,
+    pub table: Option<str>,
+    pub table_number: Option<u32>,
+    pub all_tables: Option<bool>,
+}
+
+@derive(Eq, std.Json)
+pub struct ListedUser {
+    pub name: str,
+    /// `admin`, `manager` or `ordinary`.
+    pub kind: str,
+    pub made_by: Option<str>,
+    pub roles: Vec<str>,
+    pub hands_out: Vec<str>,
+    /// The SHA-256 of the password, in hex.
+    pub password_sha256: str,
+}
+
+/// One with nobody in it, from now.
+pub fn new_people() -> People needs { std.sys.Clock } fails { Error } {
+    People { hemolith_users: USERS_FORMAT, about: ABOUT_USERS, taken: time_text(now_micros())?, roles: [], users: [] }
+}
+
+fn People.to_bytes(p: People) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_str("{\n  \"hemolith_users\": ")
+    out.push_u64(p.hemolith_users)
+    push_member(mut out, "about", p.about)
+    push_member(mut out, "taken", p.taken)
+    out.push_str(",\n  \"roles\": [")
+    for i in 0..p.roles.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        push_role(mut out, p.roles[i])
+    }
+    out.push_str(if p.roles.is_empty() { "]" } else { "\n  ]" })
+    out.push_str(",\n  \"users\": [")
+    for i in 0..p.users.len() {
+        out.push_str(if i == 0 { "\n    " } else { ",\n    " })
+        push_user(mut out, p.users[i])
+    }
+    out.push_str(if p.users.is_empty() { "]" } else { "\n  ]" })
+    push_own_sum(mut out)
+    out
+}
+
+priv fn push_role(mut out: Vec<u8>, r: ListedRole) {
+    out.push_str("{\"name\": ")
+    push_string(mut out, r.name)
+    out.push_str(", \"permissions\": [")
+    for i in 0..r.permissions.len() {
+        if i > 0 { out.push_str(", ") }
+        out.push_str("{\"allow\": ")
+        push_string(mut out, r.permissions[i].allow)
+        push_place(mut out, "database", r.permissions[i].database, r.permissions[i].all_databases)
+        push_place(mut out, "table", r.permissions[i].table, r.permissions[i].all_tables)
+        if r.permissions[i].table_number is .Some(number) {
+            out.push_str(", \"table_number\": ")
+            out.push_u64(number.to_u64())
+        }
+        out.push('}')
+    }
+    out.push_str("]}")
+}
+
+priv fn push_place(mut out: Vec<u8>, name: str, one: Option<str>, all: Option<bool>) {
+    if one is .Some(text) {
+        out.push_str(", \"$name\": ")
+        push_string(mut out, text)
+    }
+    if all is .Some(yes) { out.push_str(", \"all_${name}s\": $yes") }
+}
+
+priv fn push_user(mut out: Vec<u8>, u: ListedUser) {
+    out.push_str("{\"name\": ")
+    push_string(mut out, u.name)
+    out.push_str(", \"kind\": ")
+    push_string(mut out, u.kind)
+    if u.made_by is .Some(maker) {
+        out.push_str(", \"made_by\": ")
+        push_string(mut out, maker)
+    }
+    push_names(mut out, "roles", u.roles)
+    push_names(mut out, "hands_out", u.hands_out)
+    out.push_str(", \"password_sha256\": ")
+    push_string(mut out, u.password_sha256)
+    out.push('}')
+}
+
+/// Writes them to a new file that only its owner can read. Until all of it is on the disk, the file is called `FILE.partial`.
+pub fn write_people(p: People, file: str) needs { std.sys.Fs } fails { Error } {
+    let partial = "$file.partial"
+    // This comes first. If the last run was killed at the very end, both are there, and this one has password hashes that nobody needs.
+    must_not_be_left(partial, "an export of users")?
+    must_be_free(file)?
+    let (o, own) = new_out(partial, "")?
+    o.waiting.push_bytes(p.to_bytes())
+    let done = try {
+        let _ = o.finish()?
+        own.must_be_there()?
+        publish(partial, file)?
+    }
+    let left = take_back([own])
+    if done is .Err(why) { fail with_leftovers(why, left) }
+    if left is .Some(what) { fail trouble(.Disk, "", 0, "All of it is at $file. But there's a second copy, and it has the same password hashes. $what") }
+    keep_name(file)?
+}
+
+/// Gives a finished file its name, and never takes that name away from another one.
+priv fn publish(partial: str, file: str) needs { std.sys.Fs } fails { Error } {
+    let named = try std.sys.Fs.link_os(std.path.OsPath.from_str(partial), std.path.OsPath.from_str(file))
+    let .Err(e) = named else { return }
+    must_be_free(file)?
+    if e.kind == .Exists { fail disk_trouble("", e) }
+    // Some disks can't give one file two names, such as a memory stick. A copy can't take the place of another file either, where a
+    // rename could. It keeps who can read it.
+    let _ = std.sys.Fs.copy_file_with(partial, file, std.sys.CopyOptions { overwrite: .FailIfExists }) catch { why => fail disk_trouble("", why) }
+    flush_file(file) catch { why => fail not_safe_yet(file, why) }
+}
+
+priv fn flush_file(path: str) needs { std.sys.Fs } fails { Error } {
+    let fd = open_plain(path, "")?
+    let done = try std.sys.Fs.sync(fd, .Stable)
+    std.sys.Fs.close_quiet(move fd)
+    if done is .Err(e) { fail disk_trouble("", e) }
+}
+
+/// Reads them back, and refuses a file that's changed at all.
+pub fn read_people(file: str) -> People needs { std.sys.Fs } fails { Error } {
+    let is_here = std.sys.Fs.exists(file) catch { e => fail disk_trouble("", e) }
+    if !is_here { fail trouble(.NotThere, "", 0, "There's nothing at $file.") }
+    let bytes = read_document(file, "", MAX_USERS)?
+    let version = version_of(bytes.view_of(), "hemolith_users") ?? fail damaged("", "$file isn't an export of users, or its first line is damaged.")
+    if version > USERS_FORMAT { fail trouble(.TooNew, "", 0, "This export of users has form $version, and this version of Hemolith knows up to form $USERS_FORMAT. Load it with a newer Hemolith.") }
+    let p = std.json.decode_bytes<People>(bytes.view_of()) catch { _ => fail damaged("", "$file isn't the way it was written.") }
+    if !std.bytes.eq(p.to_bytes(), bytes.view_of()) { fail damaged("", "$file isn't the way it was written. Its checksum doesn't match.") }
+    if read_time(p.taken).is_none() { fail refused("", 0, "$file doesn't say when it was made.") }
+    p
+}

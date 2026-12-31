@@ -128,6 +128,10 @@ test "check: it names every kind of damage" {
             (rows_tree(k), one.to_vec(), .Some(padded), ["damaged_row $k 0 1"]),
             (rows_tree(t), one.to_vec(), .Some(lonely), ["points_at_nothing $t 0 1"]),
             (rows_tree(p), number_key(3).to_vec(), .Some(nameless), ["bad_row_id $p 0 3"]),
+            // The row that a link and a reference point at: gone, damaged, or there and no longer found by its ID.
+            (rows_tree(p), one.to_vec(), .None, ["extra_entry $p 0 1"]),
+            (rows_tree(p), one.to_vec(), .Some([1, 2, 3]), ["damaged_row $p 0 1"]),
+            (ids_tree(p), id_key(uid(1)).to_vec(), .None, ["missing_entry $p 0 1", "points_at_nothing $l 0 1", "points_at_nothing $t 0 1"]),
             // The settings.
             (META, next_key(p).to_vec(), .Some(number_key(3).to_vec()), ["number_not_set_aside $p 0 3", "number_not_set_aside $p 0 4"]),
             (META, next_key(99).to_vec(), .Some(one.to_vec()), ["extra_setting 0 0 0"]),
