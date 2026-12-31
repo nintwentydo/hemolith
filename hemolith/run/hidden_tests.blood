@@ -564,7 +564,7 @@ priv fn work_to_refuse(known: Structure, text: str, params: Params, seen: [u32])
     let _ = check_as(request, text, known, params, 0, true, { need =>
         let _ = asked.fetch_add(1, .Relaxed)
         is_one_of(seen, need.table)
-    }, Cutoff {}, NO_LIMIT, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
+    }, Cutoff {}, NO_MEMORY_LIMIT, mut effort) catch { e => return (effort, asked.load(.Relaxed), "${e.code()} ${e.message}") }
     (effort, asked.load(.Relaxed), "")
 }
 
