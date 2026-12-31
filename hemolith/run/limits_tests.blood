@@ -733,18 +733,35 @@ test "the memory limit counts rows that are checked again" {
         let store = store_with("create table Owner (n int); create table T (words text, n int, owner references Owner optional on delete set null, check (n > 0)); insert into Owner set n = 1")?
         defer MemoryStore.release(move store)
         let params = Params.new()
-        params.set("words", .Text("a".repeat(60_000)))
-        assert say(store, "insert into T set words = $$words, n = 1, owner = one(Owner)", params, anything) == "changed 1 "
-        // Each row is there twice: as it was read, and as the row that's being checked.
+        params.set("words", .Text("a".repeat(70_000)))
+        assert say(store, "insert into T set words = $$words, n = 1, owner = one(Owner);".repeat(3), params, anything) == "changed 3 "
+        // Each row is there twice: as it was read, and as the row that's being checked. Both go before the next one.
         for text in ["alter table T add check (n < 9)", "delete from Owner where n = 1"] {
             let limits = PLENTY
-            limits.memory = 100_000
+            limits.memory = 120_000
             assert limited(store, text, limits) == "memory_limit"
-            limits.memory = 130_000
+            limits.memory = 150_000
             let said = limited(store, text, limits)
             if !said.starts_with("changed") { dbg("$text: $said") }
             assert said.starts_with("changed")
         }
+    }
+}
+
+test "dropping rows out of the running costs work for what it copies" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Long (words text); create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(10_000)))
+        assert say(store, "insert into Long set words = $$words", params, anything) == "changed 1 "
+        assert say(store, "insert into T set n = 1;".repeat(300), Params.new(), anything) == "changed 300 "
+        // Every row is better than the last one, so all 300 are copied either way. With a limit, it packs the best
+        // 100 of the first 216 together.
+        let text = "select one(Long).words as w from T order by id desc"
+        let (all, some) = (least_work(store, text), least_work(store, "$text limit 100"))
+        if some < all + 100 * 10_000 / BYTES_PER_UNIT { dbg("$all without a limit, and $some with one") }
+        assert some >= all + 100 * 10_000 / BYTES_PER_UNIT
     }
 }
 
