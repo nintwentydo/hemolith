@@ -75,10 +75,7 @@ priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Row
     r.routes.whole = !r.batches || r.allowed is .Carefully | .OnlyPlainly || r.reads_steps || found.ask is .Cheapest || l.rest.len() > MOST_END_TESTS
     // Reading more links at once and looking up rows for the tests first can take a little more than one route at a time, before a filter would
     // have ended the search. See [[next_try]].
-    if !r.routes.whole {
-        r.took_a_chance = true
-        r.took_batches = true
-    }
+    if !r.routes.whole { take_extra(mut r) }
     find_end_tests(p, mut r, l, found)?
     if most == 0 { return }
     r.routes.highest = if found.start.table == found.end.table { Rows.highest(found.start.table) catch { e => fail read_failed(mut r, e) } } else { .None }

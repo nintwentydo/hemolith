@@ -259,7 +259,7 @@ MISTAKES = [
     ("how many routes each group has isn't counted as memory", "runner.blood",
      " + r.counts.len() * std.mem.size_of<u64>()", ""),
     ("a request that counts routes doesn't start over when that ran out of something", "walks.blood",
-     "        r.took_batches = true\n", ""),
+     "    if !r.routes.whole { take_extra(mut r) }\n", ""),
     ("starting over doesn't go through routes one by one", "walks.blood",
      "r.allowed is .Carefully | .OnlyPlainly || r.reads_steps", "r.reads_steps"),
     ("routes are counted though they come one by one", "tally.blood",

@@ -42,7 +42,7 @@ priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed
             .Ok(answer) => answer_text(answer),
             .Err(_) => if r.problem is .Some(why) { why.code() } else { "refused, and nothing says why" },
         }
-        Went { said, paid: limits.work - r.work_left, in_batches: r.took_batches, again: next_try(r) }
+        Went { said, paid: limits.work - r.work_left, in_batches: r.took_extra, again: next_try(r) }
     }
 }
 

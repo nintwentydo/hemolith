@@ -347,7 +347,7 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
             for (allowed, tallied) in [(Allowed.Both, 29u64), (.OnlyByLead, 29), (.Carefully, 0), (.OnlyPlainly, 0)] {
                 ready.allowed = allowed
                 let r = new_runner(ready, PLENTY, .None)?
-                assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_batches == (tallied > 0)
+                assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_extra == (tallied > 0)
             }
             // A request that also changes something has other things to give up, so it never does this.
             for more in ["update Person set n = n where n = 1; $text", "$text; update Person set n = n where n = 1"] {
