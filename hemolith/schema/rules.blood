@@ -10,7 +10,8 @@ pub const MAX_CHOICE_BYTES: u64 = 255
 /// The most digits a decimal can have in a command.
 priv const MAX_WRITTEN_DIGITS: u64 = 28
 
-priv fn check_schema(s: Schema) fails { Error } {
+/// `may_expect` allows tables that a later list creates.
+priv fn check_schema(s: Schema, may_expect: bool) fails { Error } {
     // With a 0 here, nothing could ever be added. The checks below only notice if a number is in use.
     if s.next_number == 0 || s.next_enum == 0 { fail impossible("the next number to give out") }
     check_enums(s)?
@@ -27,7 +28,10 @@ priv fn check_schema(s: Schema) fails { Error } {
         if names.contains_str(s.tables[i].name) { fail about(.TableTaken, "", s.tables[i].name) }
         names.insert(s.tables[i].name.clone(), i)
     }
-    for i in 0..s.tables.len() { check_table(s, s.tables[i])? }
+    for i in 0..s.tables.len() {
+        if may_expect && s.tables[i].version == 0 && s.tables[i].fields.is_empty() { continue }
+        check_table(s, s.tables[i])?
+    }
     check_inverses(s)?
     check_numbers(s)?
     check_enum_owners(s)?

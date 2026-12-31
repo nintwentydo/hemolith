@@ -47,7 +47,7 @@ pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } 
     }
     find_waiting(mut d)?
     check_gone(d)?
-    check_schema(d.schema)?
+    check_schema(d.schema, true)?
     let steps = find_steps(s, d)
     let Draft { schema, .. } = move d
     Applied { schema, steps }
@@ -62,6 +62,10 @@ priv fn at_change(move e: Error, change: u64) -> Error {
 priv fn make(mut d: Draft, old: Schema, change: Change) fails { Error } {
     match change {
         .CreateTable(table) => create_table(mut d, table)?,
+        .ExpectTable(name) => {
+            check_free(d.schema, name)?
+            let _ = empty_table(mut d, name)?
+        },
         .RenameTable { table, to } => {
             let at = find_table(d.schema, table)?
             if table != to { check_free(d.schema, to)? }
@@ -197,6 +201,13 @@ priv fn next_version(mut t: Table) fails { Error } {
 // Finding things by name.
 
 priv fn find_table(s: Schema, name: str) -> u64 fails { Error } {
+    let at = find_target(s, name)?
+    if s.tables[at].version == 0 { fail unknown(.UnknownTable, "", name, table_names(s)) }
+    at
+}
+
+/// A table that a reference can point at, which can be one that's still to come.
+priv fn find_target(s: Schema, name: str) -> u64 fails { Error } {
     let at = table_named_at(s, name)
     if at == s.tables.len() { fail unknown(.UnknownTable, "", name, table_names(s)) }
     at
@@ -297,25 +308,24 @@ priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {
 // Tables and fields.
 
 priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
-    check_free(d.schema, table.name)?
-    let number = next_number(mut d)?
-    let at = d.schema.tables.len()
-    d.schema.tables.push(Table {
-        number,
-        name: table.name.clone(),
-        version: 1,
-        fields: [],
-        next_slot: 0,
-        ends: .None,
-        uniques: [],
-        checks: table.checks.clone(),
-        indexes: [],
-        named_by: .None,
-    })
+    let at = table_named_at(d.schema, table.name)
+    if at == d.schema.tables.len() || d.schema.tables[at].version != 0 {
+        check_free(d.schema, table.name)?
+        at = empty_table(mut d, table.name)?
+    }
+    d.schema.tables[at].version = 1
+    d.schema.tables[at].checks = table.checks.clone()
     for i in 0..table.fields.len() { add_field(mut d, at, table.fields[i])? }
     for i in 0..table.uniques.len() { add_unique(mut d, at, table.uniques[i])? }
     if table.ends is .Some(ends) { d.schema.tables[at].ends = .Some(ends_slots(d.schema.tables[at], ends)?) }
     d.schema.tables[at].named_by = named_slot(d.schema.tables[at], table.named_by)?
+}
+
+/// Adds a table with no fields, and gives its place.
+priv fn empty_table(mut d: Draft, name: str) -> u64 fails { Error } {
+    let number = next_number(mut d)?
+    d.schema.tables.push(Table { number, name: name.clone(), version: 0, fields: [], next_slot: 0, ends: .None, uniques: [], checks: [], indexes: [], named_by: .None })
+    d.schema.tables.len() - 1
 }
 
 priv fn drop_table(mut d: Draft, name: str) fails { Error } {
@@ -495,7 +505,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     if try_in_place(mut d, at, f, kind)? { return }
     let was = d.schema.tables[at].fields[f].kind.clone()
     let to = next_slot(mut d.schema.tables[at])?
-    if kind is .Reference(names) { for i in 0..names.len() { find_table(d.schema, names[i])? } }
+    if kind is .Reference(names) { for i in 0..names.len() { find_target(d.schema, names[i])? } }
     let made = new_kind(mut d, at, to, kind)?
     if !can_convert(was, made) { fail about(.CannotConvert, table, field) }
     // Matched here and now, because the next change could rename a choice.
@@ -541,7 +551,7 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
             let .Reference(targets) = was else { return false }
             let numbers: Vec<u32> = []
             for i in 0..names.len() {
-                let t = find_table(d.schema, names[i])?
+                let t = find_target(d.schema, names[i])?
                 numbers.push(d.schema.tables[t].number)
             }
             if numbers == targets { return true }
@@ -875,7 +885,7 @@ priv fn find_waiting(mut d: Draft) fails { Error } {
             match d.waiting[i].targets[j] {
                 .Known(number) => numbers.push(number),
                 .Named(name) => {
-                    let at = find_table(d.schema, name) catch { e => fail at_change(move e, d.waiting[i].change) }
+                    let at = find_target(d.schema, name) catch { e => fail at_change(move e, d.waiting[i].change) }
                     numbers.push(d.schema.tables[at].number)
                 },
             }

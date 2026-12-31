@@ -869,6 +869,7 @@ priv fn Model.make(mut m: Model, change: Change, at: u64) {
         // None of these change what a row shows.
         .SetDefault { .. } | .SetOnDelete { .. } | .SetInverse { .. } | .AddUnique { .. } | .AddCheck { .. } | .DropRule { .. } => {},
         .SetEnds { .. } | .SetPairInverse { .. } | .SetNamedBy { .. } | .CreateIndex { .. } | .DropIndex(_) => {},
+        .ExpectTable(_) => {},
     }
 }
 
