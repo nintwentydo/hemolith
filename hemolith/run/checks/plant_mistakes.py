@@ -207,6 +207,8 @@ MISTAKES = [
      "!has_number(c.readable, target)", "hides(q, target)"),
     ("walking along the links that two rows share costs nothing", "between.blood",
      "            pay_for_bytes(mut r, times.saturating_mul(8))?\n", ""),
+    ("a search that's planned twice keeps a text for itself", "searches.blood",
+     "if c.plan.searches[i].given != given { c.plan.searches[i].shared = true }", "c.plan.searches[i].shared = true"),
     ("planning a shortcut counts toward what checking can take", "choose.blood",
      "    if c.leads > 0 {\n        take_lead(mut c, units)?\n        return\n    }\n", ""),
     ("planning a shortcut goes through any number of indexes", "choose.blood",

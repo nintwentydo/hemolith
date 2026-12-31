@@ -30,7 +30,7 @@ priv struct Searching {
 /// Looks for one search's words, in one text after another.
 priv struct TextReader {
     priv words: hemolith.search.RowSearch,
-    /// Whether more than one function looks for these words. If so, `last` is the text that was read last,
+    /// Whether more than one place in the request looks for these words. If so, `last` is the text that was read last,
     /// because the next one is probably about the same text.
     priv shared: bool,
     priv last: Vec<u8>,
@@ -46,7 +46,7 @@ priv fn new_searching(p: Plan) -> Searching fails { Error } {
         let .Some(words) = s.words else { fail refusal(.Unsupported, .Some(s.at), "This search was never split into words.") }
         let reader = hemolith.search.RowSearch.new(words)
         weight += reader.weight()
-        readers.push(TextReader { words: move reader, shared: s.uses > 1, last: [], has_last: false, counted: 0 })
+        readers.push(TextReader { words: move reader, shared: s.shared, last: [], has_last: false, counted: 0 })
     }
     let longest: u64 = 0
     for n in p.nears { longest = std.num.max(longest, n.length.to_u64()) }

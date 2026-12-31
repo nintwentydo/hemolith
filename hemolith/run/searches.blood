@@ -8,8 +8,8 @@ priv struct PlanSearch {
     /// text could be as long as the whole request.
     priv given: hemolith.query.ExprId,
     priv at: hemolith.query.Span,
-    /// How many functions look for them.
-    priv uses: u64,
+    /// Whether more than one place in the request looks for them. A place can be planned twice, and it's still only one.
+    priv shared: bool,
     /// `.None` until [[read_searches]] has split them.
     priv words: Option<hemolith.search.Search>,
 }
@@ -136,14 +136,14 @@ priv fn add_search(mut c: Checker, q: Asked, given: hemolith.query.ExprId, size:
     take_list_effort(mut c, q, c.plan.searches.len(), given, at)?
     for i in 0..c.plan.searches.len() {
         if same_given(q, c.plan.searches[i].given, given) {
-            c.plan.searches[i].uses += 1
+            if c.plan.searches[i].given != given { c.plan.searches[i].shared = true }
             return i.to_u32()
         }
     }
     // Paid for here, because [[read_searches]] comes after everything that can refuse. It never splits one that's too
     // long.
     if size <= hemolith.search.MAX_SEARCH_BYTES { take_effort(mut c, size * SPLIT_COST / BYTES_PER_EFFORT, at)? }
-    c.plan.searches.push(PlanSearch { given, at, uses: 1, words: .None })
+    c.plan.searches.push(PlanSearch { given, at, shared: false, words: .None })
     c.plan.searches.len().to_u32() - 1
 }
 
