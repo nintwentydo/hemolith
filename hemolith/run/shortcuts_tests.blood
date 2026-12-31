@@ -667,6 +667,85 @@ test "shortcuts: an index on the first field to sort by isn't taken for the whol
     }
 }
 
+/// Starts every loop that can from the other table, and gives what the request says. Each of them has to find its rows as one list for every row that
+/// they can point at. The rest is whether an index gives each of those lists in the whole order asked for, and whether the plain way is in order of ID.
+priv fn from_each(store: MemoryStore, text: str) -> (str, bool, bool) needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return ("", false, false) }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known)?
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = .OnlyByLead
+        let r = new_runner(ready, PLENTY, .None)?
+        let answer = try run_reads(ready, mut r, PLENTY)
+        let (lists, sorted, by_id) = (0u64, false, false)
+        for i in 0..ready.plan.loops.len() {
+            let .Each(way) = ready.plan.loops[i].way else { continue }
+            assert r.states[i].led is .ByEach
+            lists += 1
+            if ready.plan.ways[way.inner.to_u64()] is .ByIndex(w) { if w.sorted { sorted = true } }
+            if ready.plan.ways[way.otherwise.to_u64()] is .InOrder(_) { by_id = true }
+        }
+        assert lists > 0
+        match answer {
+            .Ok(a) => (answer_text(a), sorted, by_id),
+            .Err(_) => ("refused", sorted, by_id),
+        }
+    }
+}
+
+/// The posts of a town come as one list for each author. An index has each list in order, and the newest post of all can be in any of them.
+test "shortcuts: the first few rows of several lists can come from the last list" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Town (name text unique); create table Person (town references Town inverse people); create table Post (author references Person inverse posts, at int); create index on Post (author, at desc)"]
+        for town in 0..4u64 { parts.push("insert into Town set id = ${crowd_id(1 + town)}, name = 't$town'") }
+        for i in 0..16u64 { parts.push("insert into Person set id = ${crowd_id(10 + i)}, town = ${crowd_id(1 + i % 4)}") }
+        // Each town has four authors with five posts each. The last author has the newest one in town 0, the third in town 1, and so on.
+        // Whichever way they're sorted, there's one town where the last author has the first post.
+        let posts: Vec<(u64, u64, u64)> = []
+        for i in 0..80u64 {
+            let (town, author) = (i % 4, i % 16 / 4)
+            let at = i / 16 * 16 + (author + town) % 4 * 4 + town
+            let id = 100 + at * 73 % 80
+            parts.push("insert into Post set id = ${crowd_id(id)}, author = ${crowd_id(10 + i % 16)}, at = $at")
+            posts.push((at, id, i % 16))
+        }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for (order, is_by_id, down) in [("at desc", false, true), ("at", false, false), ("id", true, false), ("id desc", true, true)] {
+            let from_last: u64 = 0
+            for town in 0..4u64 {
+                let own = [post for post in posts if post.2 % 4 == town]
+                own.sort_by { a, b =>
+                    let (x, y) = if is_by_id { (a.1, b.1) } else { (a.0, b.0) }
+                    if down { y.cmp(x) } else { x.cmp(y) }
+                }
+                if own[0].2 / 4 == 3 { from_last += 1 }
+                let all = [post.0 for post in own]
+                for (limit, offset) in [(1u64, 0u64), (3, 0), (4, 2), (7, 0), (30, 0)] {
+                    let end = "order by $order limit $limit offset $offset"
+                    // With the second filter, the index has something to offer the order of ID too.
+                    for where_text in ["author.town.name = 't$town'", "author.town.name = 't$town' and at >= 0"] {
+                        let text = "select at as n from Post where $where_text $end"
+                        let (said, sorted, by_id) = from_each(store, text)?
+                        if said != page_of(all, limit, offset) || sorted == is_by_id || by_id != is_by_id { dbg("$text: $said, $sorted, $by_id") }
+                        assert said == page_of(all, limit, offset) && sorted != is_by_id && by_id == is_by_id
+                        assert all_say(store, text) == "changed 0 $said"
+                    }
+                    let text = "select list(at from Post where author.town.name = t.name $end) as l from Town as t where name = 't$town'"
+                    let (said, sorted, by_id) = from_each(store, text)?
+                    let want = "l | [${std.text.join(["$at" for at in all[std.num.min(offset, all.len())..std.num.min(offset + limit, all.len())]], ", ")}]"
+                    if said != want || sorted == is_by_id || by_id != is_by_id { dbg("$text: $said, $sorted, $by_id") }
+                    assert said == want && sorted != is_by_id && by_id == is_by_id
+                    assert all_say(store, text) == "changed 0 $said"
+                }
+            }
+            // Otherwise the first list could be enough.
+            assert from_last == 1
+        }
+    }
+}
+
 /// Notes can be about a shop or about a person. Only the ones about shops lead to a shop, and the others aren't damage.
 test "shortcuts: a reference to several tables only leads to the rows of one of them" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
