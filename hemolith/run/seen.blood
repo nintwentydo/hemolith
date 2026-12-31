@@ -15,6 +15,7 @@ priv struct Seen {
 priv fn new_seen() -> Seen { Seen { bytes: [], ends: [], hashes: [], slots: [] } }
 
 /// Puts something in, unless it's there already. Gives its number, and whether it's new.
+@inline(always)
 priv fn place(mut s: Seen, key: std.crypto.SipKey, identity: [u8]) -> (u64, bool) {
     if (s.ends.len() + 1) * 2 > s.slots.len() { grow_seen(mut s) }
     let hash = key.hash13(identity)
@@ -71,7 +72,7 @@ priv fn place_cells(p: Plan, mut r: Runner, mut s: Seen, cells: [Cell]) -> (u64,
 }
 
 /// Counts what it took to put something in. `long` is how many of its bytes have been paid for.
-@inline
+@inline(always)
 priv fn count_place(mut r: Runner, size: u64, long: u64, is_new: bool) needs { std.sys.Clock } fails { Stop } {
     pay_for_bytes(mut r, size - long)?
     if is_new { hold_other(mut r, size + SEEN_EXTRA)? }
