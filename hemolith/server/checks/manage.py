@@ -866,7 +866,7 @@ def slow_query_with_an_old_password(server):
 
 def query_waits_with_an_old_password(server):
     """The same, for a query that waits for memory or for its turn when the password is replaced. One that's running by then goes on.
-    If the client has left as well, the log says that, and nothing runs."""
+    If the client has left as well, the log says that, and nothing is saved."""
     root = server.client()
     root.manage("create_role", role="r")
     root.manage("grant", role="r", permissions=[permission("add:1"), permission("read:1")])
