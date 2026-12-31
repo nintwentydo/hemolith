@@ -332,8 +332,8 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         if !is_ours { fail busy() }
         let d = here.take_desk()
         let own = std.mem.take(mut d[0].plan)
-        // Every other read is refused by now. What `finish` looks at before it refuses doesn't change anything, so the rows are
-        // all still there until the undo.
+        // Every other read is refused by now. `finish` checks unique rules and what's in the way before it changes anything,
+        // so after one of those two refusals the rows are all still there. After any other they may not be.
         let done = try { if !d[0].trees.is_writing() { fail fault("not_begun", 0) }; read_find(here, pick(own, here.s.plan), mut d[0], table, ids, mut batch)? }
         d[0].plan = own
         here.give_desk(move d)
