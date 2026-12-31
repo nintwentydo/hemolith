@@ -638,7 +638,7 @@ def leaves_before_the_save(server, ann):
         for n in range(12):
             s, more = connect(server.port), {"write_id": v7()} if n % 2 else {}
             group.append((s, time.monotonic(), ways[n % 3]))
-            s.sendall(post(ann, query(f"add 1 {ms}", **more)))
+            s.sendall(post(ann, query(f"add_slowly 1 {ms}", **more)))
         # Long enough for most of them to begin.
         time.sleep(0.01)
         for s, sent, leave in group:
