@@ -5,14 +5,17 @@
 
 Without --program it builds the server. Without a PAGE it checks all of docs/. `docs/checks/example/` shows how a page is written.
 
-Each page gets a server and a database of its own. Its blocks run in order, and what they change stays.
+Each page gets a server and a database of its own, called shipping. Its blocks run in order, and what they change stays. If a page's
+sh blocks start a server, those blocks use that one.
+
+Every query is also given to the reference in conformance/, which shares nothing with Hemolith. See second.py.
 
 Only two kinds of made-up value can stand in for a real one:
 
-  - PASSWORD, where a password that the server made came back: 32 letters and digits
-  - an ID that starts with 019, where any UUIDv7 came back
+  - PASSWORD: 32 letters and digits, where a password that the server made came back. In a request it's that user's password.
+  - an ID that starts with 019: any UUIDv7. As a write_id it's a new one, because an old one is refused.
 
-Each always stands for the same real one on its page, and no other. So if a page shows a new row's ID and uses it later, that works.
+Each ID always stands for the same real one on its page, and no other. So if a page shows a new row's ID and uses it later, that works.
 """
 
 import argparse
@@ -25,18 +28,22 @@ import tempfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
+from urllib.parse import unquote
 
 sys.dont_write_bytecode = True
 WORKSPACE = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(WORKSPACE / "hemolith/program/checks"), str(Path(__file__).resolve().parent)]
 
 import pages  # noqa: E402
-from real import Real, build  # noqa: E402
+import second  # noqa: E402
+import shell  # noqa: E402
+from real import Real, build, uuid7  # noqa: E402
 
 CHECKS = Path(__file__).resolve().parent
 UUID7 = r"[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}"
 MADE_ID = r"\b019[0-9a-f]{5}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b"
 MADE_PASSWORD = r"\bPASSWORD\b"
+LOGIN = r"(?<=['\"])([^'\":\s$]+):PASSWORD(?=['\"])"  # as in curl -u 'ann:PASSWORD'
 A_PASSWORD = r"[A-Za-z0-9]{32}"
 AT_ONCE = 4
 DATABASE = "shipping"
@@ -48,6 +55,15 @@ class Digits(str):
 
 def read_json(text):
     return json.loads(text, parse_int=Digits, parse_float=Digits)
+
+
+def without_spaces(text):
+    """JSON as short as it can be, with everything in it as it was. Text that isn't JSON comes back unchanged."""
+    try:
+        read_json(text)
+    except ValueError:
+        return text
+    return re.sub(r'"(?:[^"\\]|\\.)*"|\s+', lambda m: m[0] if m[0][0] == '"' else "", text)
 
 
 def written(value):
@@ -90,9 +106,12 @@ class MadeUp:
 
     def __init__(self):
         self.real = {}  # the ID on the page, then the real one
+        self.new_password = None  # the last one that came back
 
     def fill_in(self, text):
         """A request from the page, with the real values in it. An ID that hasn't come back yet is one the page chose."""
+        for made in re.finditer(rf"\bwrite_id\W{{1,8}}({MADE_ID})", text):
+            self.real.setdefault(made[1], uuid7())
         return re.sub(MADE_ID, lambda m: self.real.setdefault(m[0], m[0]), text)
 
     def fits(self, shown, got):
@@ -102,7 +121,7 @@ class MadeUp:
             pattern += re.escape(shown[end : made.start()])
             end = made.end()
             if made[0] == "PASSWORD":
-                pattern += A_PASSWORD
+                pattern += f"({A_PASSWORD})"
             elif made[0] in self.real:
                 pattern += re.escape(self.real[made[0]])
             elif made[0] in names:
@@ -117,6 +136,8 @@ class MadeUp:
         if len({*self.real.values(), *new.values()}) < len(self.real) + len(new):
             return False  # Two IDs on the page can't be the same one.
         self.real |= new
+        if "PASSWORD" in shown:
+            self.new_password = next(value for value in reversed(found.groups()) if value not in new.values())
         return True
 
 
@@ -132,6 +153,7 @@ class Outcome:
 
     @staticmethod
     def read(body):
+        """An answer from /query, or a ValueError if it isn't one."""
         answer = read_json(body)
         if "error" in answer:
             return Outcome(answer["error"]["code"], answer["error"]["message"])
@@ -231,15 +253,31 @@ def differences(shown, got, made_up, any_order=False):
     return found
 
 
+def second_cell(kind, value, cell):
+    """A value from the reference as a cell. It writes some floats and JSON in another way, so the same value gets the page's words."""
+    if value is not None and re.search(r"\bfloat\b|\bjson\b", kind):
+        try:
+            if json.loads(cell) == value:
+                return cell
+        except ValueError:
+            pass
+    return as_cell(kind, value)
+
+
 class Session:
     """One page, with the server it runs on."""
 
-    def __init__(self, page, report, server, database):
-        self.page, self.report, self.server, self.database = page, report, server, database
+    def __init__(self, page, report, server, reference, folder):
+        self.page, self.report, self.server, self.reference = page, report, server, reference
         self.client, self.made_up = server.client(timeout=60), MadeUp()
+        # The reference makes other IDs, so the page's made-up ones stand for something else there.
+        self.second_made_up, self.write_ids = MadeUp(), set()
+        sh = [step.body for step in page.steps if step.kind == "sh"]
+        self.has_own_server = shell.runs_a_server(sh)
+        self.shell = shell.Shell(folder, server.program, shell.free_port() if self.has_own_server else str(server.port)) if sh else None
 
     def ask(self, query, parameters=None):
-        body = f'{{"database":{json.dumps(self.database)},"query":{json.dumps(query, ensure_ascii=False)}'
+        body = f'{{"database":{json.dumps(DATABASE)},"query":{json.dumps(query, ensure_ascii=False)}'
         if parameters:
             body += ',"parameters":{' + ",".join(f"{json.dumps(name)}:{value}" for name, value in parameters.items()) + "}"
         _, got = self.client.send((body + "}").encode())
@@ -254,6 +292,9 @@ class Session:
             got = self.ask(request)
             if got.code:
                 self.report.problem(line, f"the sample data was refused:\n{request}", None, got.show())
+            answer = self.reference.ask(request, {})
+            if isinstance(answer[0], str):
+                self.report.problem(line, f"the reference refused the sample data with {answer[0]}: {answer[1]}\n{request}")
 
     def sql(self, step):
         self.report.count("sql blocks")
@@ -271,18 +312,142 @@ class Session:
             self.report.problem(line, what + others, show_page(shown), got.show())
         if not found and shown.changed is None and got.changed:
             self.report.note(step.line, f"it changed {got.changed} rows too, and the page doesn't say so")
+        self.second_opinion(step.line, step.body, step.parameters, shown, got)
+
+    # --- The second opinion ---
+
+    def second_opinion(self, line, query, parameters, shown, got):
+        """Asks the reference, and compares its answer with the page."""
+        if self.reference.stopped:
+            self.report.note(line, f"no second opinion any more. {self.reference.stopped}")
+            self.report.count("without a second opinion")
+            return
+        try:
+            answer = self.reference.ask(self.second_made_up.fill_in(query), {k: self.second_made_up.fill_in(v) for k, v in parameters.items()})
+        except second.Unable as e:
+            self.report.note(line, f"no second opinion on this block: {e}")
+            self.report.count("without a second opinion")
+            if got.code is None and second.can_change(query):
+                self.reference.stopped = f"The block on line {line} changes something, and the reference can't"
+            return
+        self.report.count("with a second opinion")
+        found = self.reference_differences(shown, answer, pages.has_any_order(query))
+        for what in found:
+            self.report.problem(line, f"the reference in conformance/ disagrees: {what}", show_page(shown))
+        if found and second.can_change(query):
+            self.reference.stopped = f"The reference did something else on line {line}"
+
+    def reference_differences(self, shown, answer, any_order):
+        if isinstance(answer[0], str):
+            if not shown.code:
+                return [f"it refuses this with {answer[0]}: {answer[1]}"]
+            return [] if self.reference.same_code(answer[0], shown.code) else [f"its code is {answer[0]}: {answer[1]}"]
+        columns, groups, changed = answer
+        if shown.code:
+            return ["it doesn't refuse this"]
+        if shown.changed is not None and shown.changed != changed:
+            return [f"it changed {changed} rows"]
+        if columns is None or shown.rows is None:
+            return ["it gives rows"] if columns is not None else ["it gives no rows"] if shown.rows is not None else []
+        if shown.columns is not None and shown.columns != [name for name, _ in columns]:
+            return [f"its headings are {as_row([name for name, _ in columns])}"]
+        kinds, page_rows = [kind for _, kind in columns], [row for _, row in shown.rows]
+        if len(page_rows) != sum(take for _, take, _ in groups):
+            return [f"it gives {sum(take for _, take, _ in groups)} rows"]
+        at = 0
+        for members, take, is_loose in groups:
+            for row in page_rows[at : at + take]:
+                cells = [tidy_cell(kind, cell) for kind, cell in zip(kinds, row)]
+                hit = next((m for m in members if len(row) == len(m) and all(self.second_made_up.fits(c, second_cell(k, v, c)) for k, v, c in zip(kinds, m, cells))), None)
+                if hit is None:
+                    return [f"it has {' or '.join(as_row(map(as_cell, kinds, m)) for m in members[:3])} in place of {as_row(row)}"]
+                members = [m for m in members if m is not hit]
+            at += take
+            if is_loose and not any_order:
+                return ["it says that some of these rows tie, or that a list has no order by, so they could come in another order"]
+        return []
+
+    # --- Requests in JSON ---
+
+    def json(self, step):
+        self.report.count("json requests")
+        _, got = self.client.post(step.to, self.fill_in_passwords(self.made_up.fill_in(step.body)).encode())
+        got = got.decode()
+        if step.shown is None:
+            self.report.problem(step.line, "this is what came back", None, got)
+        elif not self.made_up.fits(without_spaces(step.shown.printed), without_spaces(got)):
+            self.report.problem(step.shown.line, "the answer is different", step.shown.printed, got)
+        self.remember_password(step.body)
+        if step.to != "/manage":
+            self.second_json(step, got)
+
+    def second_json(self, step, got):
+        try:
+            request, answer = json.loads(step.body), Outcome.read(got)
+            shown = Outcome.read(step.shown.printed)
+            parameters = {name: written(value) for name, value in read_json(step.body).get("parameters", {}).items()}
+        except (ValueError, KeyError, AttributeError):
+            return  # What's wrong with the answer has been said, and a request that isn't JSON can't be asked twice.
+        # A refusal here can be about HTTP, and a write that's sent again doesn't happen again. The reference knows neither.
+        is_again = request.get("write_id") in self.write_ids
+        self.write_ids |= {request["write_id"]} if "write_id" in request else set()
+        if answer.code or is_again:
+            self.report.note(step.line, f"no second opinion on this request, because it {'was sent before' if is_again else 'was refused'}")
+            self.report.count("without a second opinion")
+            return
+        kinds = [kind for _, kind in shown.columns or []]
+        rows = None if shown.rows is None else [(step.line, list(map(as_cell, kinds, row))) for row in shown.rows]
+        on_page = pages.Shown(step.line, shown.changed, None if shown.columns is None else [name for name, _ in shown.columns], rows)
+        self.second_opinion(step.line, request["query"], parameters, on_page, answer)
+
+    # --- Shell blocks ---
+
+    def sh(self, step):
+        self.report.count("sh blocks")
+        ran = self.shell.run(self.shell.fill_in(self.fill_in_passwords(self.made_up.fill_in(step.body))))
+        for code, command in ran.failed:
+            self.report.problem(step.line, f"this command failed with {code}: {command}", None, ran.complained or "nothing on standard error")
+        if step.shown is None:
+            if ran.printed.strip():
+                self.report.note(step.line, f"it printed something that the page doesn't show:\n{indented(ran.printed)}")
+        elif not self.made_up.fits(step.shown.printed.rstrip("\n"), ran.printed.rstrip("\n")):
+            self.report.problem(step.shown.line, "it printed something else", step.shown.printed, ran.printed + (f"(and on standard error)\n{ran.complained}" if ran.complained else ""))
+        self.remember_password(step.body)
+        if not self.has_own_server and not self.reference.stopped and re.search(r"\b(insert into|update|delete from|create|alter|drop)\b", step.body, re.I):
+            self.reference.stopped = f"The sh block on line {step.line} can change something, and the reference doesn't run those"
+
+    def fill_in_passwords(self, text):
+        def login(m):
+            name = unquote(m[1])
+            if name not in self.server.passwords:
+                raise ValueError(f"the page uses PASSWORD for {name}, and nothing on it made that user")
+            return f"{m[1]}:{self.server.passwords[name]}"
+        return re.sub(LOGIN, login, text)
+
+    def remember_password(self, request):
+        user = re.search(r'"user"\s*:\s*"([^"]+)"', request)
+        if user and self.made_up.new_password:
+            self.server.passwords[user[1]] = self.made_up.new_password
+        self.made_up.new_password = None
 
     def run(self):
         for line, name in self.page.data:
             self.load(line, name)
+        if self.has_own_server and any(step.kind != "sh" for step in self.page.steps):
+            self.report.note(1, "this page starts a server of its own, and its sql and json blocks went to the check's server")
         for step in self.page.steps:
-            if step.kind == "sql":
-                self.sql(step)
-            else:
-                self.report.problem(step.line, f"the check can't run {step.kind} blocks yet")
+            try:
+                {"sql": self.sql, "json": self.json, "sh": self.sh}[step.kind](step)
+            except (OSError, ValueError, RuntimeError) as e:
+                self.report.problem(step.line, f"the check stopped here, and ran nothing after this block: {type(e).__name__}: {e}")
+                return
+
+    def close(self):
+        if self.shell:
+            self.shell.close()
 
 
-def check_page(path, name, program, template):
+def check_page(path, name, program, template, parts):
     """Everything about one page, on a server of its own."""
     page = pages.read(name, path.read_text())
     report = Report(name)
@@ -293,22 +458,24 @@ def check_page(path, name, program, template):
         report.count("not run")
     if page.steps:
         try:
-            run_page(page, report, program, template)
+            run_page(page, report, program, template, parts)
         except (Exception, SystemExit) as e:  # One page that breaks shouldn't hide what the others have to say.
             report.problem(1, f"the check stopped here: {type(e).__name__}: {e}")
     return report
 
 
-def run_page(page, report, program, template):
+def run_page(page, report, program, template, parts):
     folder = Path(tempfile.mkdtemp(prefix="hemolith-guide-", dir=os.environ.get("CHECK_FOLDER"))).resolve()
     # Where the filesystem can, the copy shares its blocks with the first one, so nothing has to be written again.
     subprocess.run(["cp", "-a", "--reflink=auto", template.data, folder / "data"], check=True)
     with Real(program, there=(folder, template.passwords)) as server:
         server.is_mine = True  # So it removes its folder at the end.
         server.start()
+        session = Session(page, report, server, second.Second(*parts), folder)
         try:
-            Session(page, report, server, DATABASE).run()
+            session.run()
         finally:
+            session.close()
             if not server.alive():
                 report.problem(1, f"the server stopped with {server.process.returncode}. The end of its log:\n{server.log()[-2000:]}")
             elif server.odd_lines():
@@ -318,6 +485,7 @@ def run_page(page, report, program, template):
 def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program", type=Path, help="a server that's built already")
+    options.add_argument("--reference", type=Path, default=WORKSPACE, help="a folder with another conformance/ in it, to give the second opinion")
     options.add_argument("pages", nargs="*", type=Path, metavar="PAGE")
     given = options.parse_args()
     folder = WORKSPACE / "docs"
@@ -325,8 +493,9 @@ def main():
     if not paths:
         sys.exit("PROBLEM  there are no pages to check")
     program = given.program or build()
+    parts = second.load(given.reference), json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())
     with Real(program, (DATABASE,)) as template, ThreadPoolExecutor(AT_ONCE) as pool:
-        jobs = [pool.submit(check_page, p, os.path.relpath(p, WORKSPACE) if WORKSPACE in p.parents else str(p), program, template) for p in paths]
+        jobs = [pool.submit(check_page, p, os.path.relpath(p, WORKSPACE) if WORKSPACE in p.parents else str(p), program, template, parts) for p in paths]
         counts, problems = {}, 0
         for report in (job.result() for job in jobs):
             for _, text in sorted(report.notes) + sorted(report.problems):
