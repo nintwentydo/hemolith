@@ -75,11 +75,12 @@ class Maker(generate.Maker):
         self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
         self.last, self.stay = None, False      # the table and field that changed last, and whether the next change is about them too
         self.retyped = False    # whether that field is new, or has just got another type
-        self.trouble = None     # the code the list is refused with so far
+        self.trouble = None     # the code the list is refused with so far, or one it should get
+        self.piling = False     # whether this request is a list with as many problems as it can get
 
     def case(self):
         tables, rows = self.data()
-        tables, self.rows = self.with_types(tables), self.with_many(tables, self.with_huge(tables, rows))
+        tables, self.rows = self.with_types(tables), self.with_many(tables, self.with_swapped(tables, self.with_huge(tables, rows)))
         self.shape, self.params, self.free = Shape.of(tables), {}, self.rng.sample(range(100, 1000), 200)
         self.model = self.shape.tables
         self.known = self.rows_by_table()
@@ -117,6 +118,17 @@ class Maker(generate.Maker):
             number = self.pick(["9223372036854775808", "-9223372036854775809", number]) + ("." + "0" * int(places) if int(places) else "")
         new = rows | {table: [row | {f: number} if n == i else row for n, row in enumerate(rows[table])]}
         return self.if_they_fit(tables, new, rows)
+
+    def with_swapped(self, tables, rows):
+        """Sometimes adds a link the other way round. It's only the same pair if the table starts to go both ways."""
+        found = [(name, row, a, b) for name, table in self.model.items() for row in rows[name] for a, k in table.fields.items() for b, other in table.fields.items()
+                 if a < b and k[0] == "row" and len(k[1]) == 1 and k == other and not {a, b} & table.optional and row[a] != row[b]]
+        if not found or self.chance(0.2):
+            return rows
+        name, row, a, b = self.pick(found)
+        new = row | {"id": row_id(self.next_id), a: row[b], b: row[a]}
+        self.next_id += 1
+        return self.if_they_fit(tables, rows | {name: [*rows[name], new]}, rows)
 
     def with_many(self, tables, rows):
         """Sometimes gives a table more rows than a refusal lists. Links aren't copied, because their routes add up quickly."""
@@ -156,13 +168,19 @@ class Maker(generate.Maker):
         request, kinds, culprit, code, state = (), (), None, None, None
         start = self.shape, self.rows
         way_out, self.next, self.trouble = None, [], None
-        for _ in range(self.pick([1, 1, 2, 2, 3, 4, 5])):
+        self.piling = bool(self.model) and self.chance(0.12)
+        if self.piling:
+            self.trouble = self.pick(["does_not_fit", "does_not_fit", "does_not_fit", "unique_clash", "check_failed"])
+            self.last = self.easy_to_spoil(), None
+        for _ in range(self.pick([4, 5, 6, 7] if self.piling else [1, 1, 2, 2, 3, 4, 5])):
             new = way_out or self.next and self.next.pop(0)
             new, kind = (new, kind_of(new, self.shape)) if new else self.statement()
             if new is None:
                 continue
             tried = self.chance(0.6) and join(request, new) or (*request, new)
             found, rows, after = self.ask(tried)
+            if self.piling and (not kind or found and not self.by_rows):
+                continue
             if not kind and found and (code or self.chance(0.8 if found in STATIC else 0.5)):
                 continue
             request, kinds, state = tried, (*kinds, kind) if kind else kinds, after
@@ -175,9 +193,9 @@ class Maker(generate.Maker):
             what = new.edits[0].what if isinstance(new, s.Alter) else ""
             self.retyped = what in ("type", "add column") or self.retyped and what.startswith("rename")
             self.last = self.touched(new) or self.last
-            self.rows, self.trouble = self.rows_after(rows), found
+            self.rows, self.trouble = self.rows_after(rows), self.trouble if self.piling else found
             way_out = found and kind and kind == culprit and self.chance(0.4) and self.undo(new) or None
-            if found and not way_out and self.chance(0.5):      # Otherwise it can have two things wrong with its rows.
+            if found and not way_out and not self.piling and self.chance(0.5):      # Otherwise it can have two things wrong with its rows.
                 break
         if code is None and self.model and self.chance(0.4):
             new = self.sorted_by_last() or self.select()
@@ -191,6 +209,13 @@ class Maker(generate.Maker):
             self.model = self.shape.tables
             self.known = self.rows_by_table()
         return (request, kinds, culprit, code) if request else self.requested()
+
+    def easy_to_spoil(self):
+        """The table with the most values that a change of structure could take away."""
+        def count(table):
+            return sum(row.get(w) is None or k[0] == "enum" or k[0] == "row" and len(k[1]) > 1
+                       for row in self.rows.get(table.name, ()) for w, k in table.fields.items())
+        return max(self.model.values(), key=count).name
 
     def rows_by_table(self):
         return {table.made: (dict(table.fields), self.rows[name]) for name, table in self.model.items()}
@@ -243,7 +268,7 @@ class Maker(generate.Maker):
         in one field, so the next one often stays with the last."""
         kinds, self.stay = list(KINDS), self.last is not None and self.last[0] in self.model and self.chance(0.3)
         first = ()
-        if self.trouble in MORE_OF and self.last and self.last[0] in self.model and self.chance(0.7):
+        if self.trouble in MORE_OF and self.last and self.last[0] in self.model and self.chance(0.85 if self.piling else 0.7):
             # Values that don't fit go by table first, so another table would only hide which change it was.
             self.last, self.stay, first = (self.last[0], None), self.trouble == "does_not_fit", MORE_OF[self.trouble]
         elif self.stay and self.retyped and self.chance(0.6):
@@ -257,7 +282,7 @@ class Maker(generate.Maker):
                 self.stay = False
                 kind = kind_of(new, self.shape)     # It might take another change first.
                 self.done[kind] += 1
-                if not self.next and not self.simple and self.chance(0.01 + 0.3 / (1 + self.spoilt[kind]) ** 2):
+                if not (self.next or self.simple or self.piling) and self.chance(0.01 + 0.4 / (1 + self.spoilt[kind]) ** 1.5):
                     self.spoilt[kind] += 1
                     new = self.wrong_name(new)
                 return new, kind
@@ -563,7 +588,7 @@ class Maker(generate.Maker):
         return self.about("set optional", fits=lambda x, w: w not in x.optional and (w not in (x.ends or ()) or self.chance(0.1)))
 
     def make_drop_optional(self):
-        return self.about("drop optional", fits=lambda x, w: w in x.optional)
+        return self.about("drop optional", fits=lambda x, w: w in x.optional or self.chance(0.1))
 
     def make_set_on_delete(self):
         return self.about("set on delete", "row", to=self.pick(["cascade", "restrict", "set null"]))
@@ -677,7 +702,7 @@ class Maker(generate.Maker):
             pairs = [(a, b) for a in ends for b in ends if a < b and table.fields[a] == table.fields[b]
                      and {(row[a], row[b]) for row in rows if row[a] != row[b]} & {(row[b], row[a]) for row in rows}]
             return pairs[0] if pairs and not (table.ends and table.ends[2]) else None
-        table = self.chance(0.7) and self.table(swapped)
+        table = self.chance(0.85) and self.table(swapped)
         if not table:
             return self.add_ends(True)
         steps = [self.edit(table, "drop ends", value=t.NewEnds(*table.ends, None, 0, 0))] if table.ends else []
