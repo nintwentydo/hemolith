@@ -112,9 +112,11 @@ def how_it_ended(folder, number, asked):
     return "different" if compared.path.exists() and not found else "by chance" if compared.chance > chance else "same" if not compared.path.exists() else "different before that"
 
 
-def runner(folder, most, answer):
-    """What it says is wrong when the runner's program is like this."""
-    compared = same_answers.Compared(folder / f"runner-{most}")
+def runner(folder, most, answer, counted=0):
+    """What it says is wrong when the runner's program is like this. With `counted`, that many answers have been compared already."""
+    compared = same_answers.Compared(folder / f"runner-{most}-{counted}")
+    if counted:
+        Path(f"{compared.path}.count").write_text(json.dumps([counted, 0]))
     same_answers.adapter = lambda given, compared: [sys.executable, "-c", ANSWERS, str(most), json.dumps(answer), str(compared.path)]
     same_answers.by_questions(argparse.Namespace(here=SMALLEST, program="", before=""), compared)
     if not compared.done:
@@ -142,11 +144,14 @@ def main():
                 wrong.append(f"a program that stops after {most} answers: nobody heard")
         if not runner(folder, 1_000_001, []):
             wrong.append("a program whose answers make no sense: nobody heard")
+        same_answers.conformance_runner = [sys.executable, "-c", "print('1 passed, 1 failed')"]
+        if not any("went through 2 questions" in line for line in runner(folder, 1, error("x"), counted=1)):
+            wrong.append("a runner that left most questions out: nobody heard")
     for what in wrong:
         print(f"PROBLEM  {what}")
     if wrong:
         sys.exit(f"{len(wrong)} problems")
-    print(f"{tried} pairs and 4 runs of the questions went as they should.")
+    print(f"{tried} pairs and 5 runs of the questions went as they should.")
 
 
 if __name__ == "__main__":

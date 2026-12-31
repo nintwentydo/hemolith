@@ -270,6 +270,9 @@ class Twins:
         shutil.rmtree(self.copy, ignore_errors=True)
 
 
+conformance_runner = [sys.executable, __file__, "--runner"]
+
+
 def adapter(given, compared):
     """The runner's way to the servers, which is this script again."""
     return [sys.executable, __file__, "--program", given.program, "--before", given.before, "--adapter", str(compared.path)]
@@ -283,7 +286,7 @@ def by_questions(given, compared):
     with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
         json.dump(json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | questions.OVER_HTTP, f)
         f.flush()
-        ran = subprocess.run([sys.executable, __file__, "--runner", "--file", given.here, "--target", shlex.join(map(str, adapter(given, compared))), "--codes", f.name, "--timeout", "120"], capture_output=True)
+        ran = subprocess.run([*conformance_runner, "--file", given.here, "--target", shlex.join(map(str, adapter(given, compared))), "--codes", f.name, "--timeout", "120"], capture_output=True)
     counts = Path(f"{compared.path}.count")
     if counts.exists():
         compared.done, compared.chance = json.loads(counts.read_text())

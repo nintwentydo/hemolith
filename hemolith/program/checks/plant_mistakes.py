@@ -33,6 +33,9 @@ def cuts(words):
     return ("cuts.py", "--only", words, "--every", "20", "--at-once", "1")
 
 
+# Tries the comparison of two builds itself, so it needs no program.
+SAME, TRY_SAME = P + "checks/same_answers.py", ("try_same_answers.py",)
+
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
@@ -194,7 +197,19 @@ MISTAKES = [
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",
      ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
+    ("two builds may answer with different passwords anywhere", SAME,
+     "if sent.startswith(b\"POST /manage \") and head.startswith(b\"HTTP/1.1 200 \") and NEW_PASSWORD.fullmatch(body):\n                body = b\"(a new password)\"\n",
+     "if True:\n                body = re.sub(rb'\"password\":\"\\w{32}\"', b\"(a new password)\", body)\n", TRY_SAME),
+    ("a row with a busy code in it may differ between two builds", SAME,
+     "BY_CHANCE & (own_codes(old) | own_codes(new))", "any(code.encode() in answer for code in BY_CHANCE for answer in (old, new))", TRY_SAME),
+    ("any ID may differ between two builds", SAME, "if m[0] in self.asked_with or not is_new_id(m[0]):", "if False:", TRY_SAME),
+    ("two builds agree although the questions stopped half way", SAME, "        if line.startswith(NO_ANSWER):\n", "        if False:\n", TRY_SAME),
+    ("two builds agree although most questions weren't asked", SAME, "    elif (asked := sum(int(n or 0) for n in ended.groups())) != there:\n", "    elif (asked := there) != there:\n", TRY_SAME),
 ]
+
+
+def needs_program(check):
+    return check[0] != "blood" and check != TRY_SAME
 
 
 def copy_workspace(source, folder):
@@ -239,7 +254,7 @@ def plant(source, base, number, mistake, without):
                 return f"this code is there {code.count(right)} times: {right.strip()}", ""
             (folder / name).write_text(code.replace(right, wrong))
         try:
-            program = None if check[0] == "blood" else build(folder, folder)
+            program = build(folder, folder) if needs_program(check) else "none"
         except SystemExit as e:
             return str(e)[-1500:], ""
         try:
@@ -264,7 +279,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="hemolith-mistakes-", dir=os.environ.get("CHECK_FOLDER")) as base, ThreadPoolExecutor(given.at_once) as pool:
         # Everything goes by this copy, checks included. So it doesn't matter if someone edits the files meanwhile.
         source = copy_workspace(WORKSPACE, Path(base) / "as-it-is")
-        program = build(source, source) if any(c[0] != "blood" for c in checks) else None
+        program = build(source, source) if any(map(needs_program, checks)) else "none"
         without = {c: pool.submit(lambda c=c: run(source, program, c)[0]) for c in checks}
         tried = {pool.submit(plant, source, Path(base), number, m, without): m for number, m in enumerate(chosen)}
         for each in as_completed(tried):
