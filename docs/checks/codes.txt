@@ -114,6 +114,8 @@ select number from select
 select 1a from Warehouse
 --- many_rows
 select departures.number from Warehouse
+--- no_text_index
+select name from Warehouse where matches(name, 'Perth')
 --- whole_row
 select origin from Shipment
 --- type_mismatch
@@ -258,6 +260,14 @@ create index on Empty (n, n)
 create table T (a int inverse b)
 --- bad_decimal_places
 create table T (a decimal)
+--- bad_length
+create table T (a vector(0))
+--- bad_vector
+create table T (a vector)
+--- not_text
+create text index on Parcel (weight)
+--- no_text_indexes
+create text index on Parcel (code)
 --- bad_default
 alter table Road alter column fee set default 1.255
 --- default_not_allowed
@@ -729,6 +739,10 @@ never: it's sent as database_stopped or database_unavailable.
 never: the store makes room and tries again.
 --- not_finite
 never: a parameter that isn't a number gets bad_text, and a sum that gets too big number_overflow.
+--- vector_length, vector_overflow, vector_all_zeros
+never: it's sent as bad_value, with this in its words.
+--- no_words, too_many_words
+never: the query is refused first, with no_text_index. No table on a server can have a text index yet.
 --- wrong_table
 never: it's sent as bad_value, or the query is refused first, with type_mismatch.
 --- no_key

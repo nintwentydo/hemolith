@@ -109,6 +109,7 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 | `enum` | `"paid"` | `{"enum": "paid"}` |
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
+| `vector(…)` | Not yet. A query that shows one is refused with `not_supported`. | `"[0.1, -2, 3e-5]"`, as plain text |
 | `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it, and then you can't send it back. | For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `list(…)` | `[1, 2]`, or `[["bolt", 2], ["nut", 5]]` with more than one value each | |
@@ -155,6 +156,7 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 | One row of an answer | 8 MB | `hemolith.wire.MAX_ROW_BYTES` |
 | Answer to a write with a `write_id` | 1 MB | `hemolith.wire.MAX_SAVED_BYTES` |
 | One saved value | 1 MB | `hemolith.value.MAX_VALUE_BYTES` |
+| Numbers in a vector | 16,000 | `hemolith.value.MAX_VECTOR` |
 | One saved row | 1,114,112 bytes | `hemolith.value.MAX_ROW_BYTES` |
 | Fields in a table. Ones you've dropped still count, and a change of type can use another. | 4,096 | `hemolith.schema.MAX_SLOTS` |
 | Name of a table or field | 63 letters | `hemolith.schema.MAX_NAME_BYTES` |

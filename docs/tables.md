@@ -37,6 +37,7 @@ Nothing can be called by one of these words: `select`, `from`, `where`, `having`
 | `timestamp` | An exact moment. It needs a time zone, and is saved as UTC. | `'2026-12-31T09:30:00+11:00'` |
 | `enum('new', 'sent')` | One of the choices you list. They sort in the order you list them. | `'sent'` |
 | `bytes` | Raw bytes, written in hex | `'00ff'` |
+| `vector(384)` | A list of that many numbers, to [find the nearest ones](#vectors) | `'[0.1, -2, 3e-5]'` |
 | `json` | JSON, apart from a `null` by itself. You can save it and read it back, but not search or sort by what's in it. A name that's there twice, or a number with too many digits, is refused. | `'{"a": 1}'` |
 
 **Hemolith never rounds an exact number to make it fit.** It refuses the value. Only a `float` rounds: it keeps about 15 digits.
@@ -72,6 +73,32 @@ Refused: bad_value
 - `default` gives a value to rows that don't set one. For a timestamp it can be `now()`, which is the moment of the request.
 - There's no type for a length of time, and none for a list. Use a number of seconds, and another table.
 - For something at a local time in the future, such as 9 am in Melbourne next March, keep a date, a time and the name of the zone in three fields. The rules for that zone can change before then.
+
+### Vectors
+
+Some programs turn a text or a picture into a list of numbers, so that things that are alike get numbers that are close. Save each list in a `vector`, and `distance` finds the nearest:
+
+```sql
+create table Photo (name text unique, looks vector(3) optional);
+insert into Photo set name = 'harbour', looks = '[0.9, 0.1, 0]';
+insert into Photo set name = 'beach', looks = '[0.8, 0.3, 0.1]';
+insert into Photo set name = 'forest', looks = '[0, 0.2, 0.9]';
+select name from Photo where looks is not null order by distance(looks, '[1, 0, 0]') limit 2
+```
+
+*3 rows changed.*
+
+| name |
+| --- |
+| harbour |
+| beach |
+
+- **Say how many numbers each one has,** from 1 to 16,000. A list with more or fewer is refused.
+- **Write a vector as text**, in quotes or [as a parameter](http.md#values).
+- **You can't get one back yet.** A query that shows a vector is refused with `not_supported`. If you need the numbers again, save them in a `json` field too.
+- `vector(3)` compares directions, by cosine. If your numbers need another way, write `vector(3, euclidean)` or `vector(3, dot)`. You can't change it later.
+- Each number is a 32-bit float, so it keeps about 7 digits.
+- It works out the distance for every row that `where` lets through. There's no index that makes this quicker.
 
 ## Every row has an ID
 
