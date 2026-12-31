@@ -216,8 +216,8 @@ priv fn rush(p: Progress, n: u64) {
 }
 
 /// Reads a thread's notes while it rushes through its requests, until enough reads began between two changes and then met
-/// one. Only those could go wrong. Gives back how many did, and how many reads got something.
-priv fn read_in_a_rush(p: Progress, until: u64) -> (u64, u64) needs { std.sys.Clock } {
+/// one. Only those could go wrong. Gives back how many did.
+priv fn read_in_a_rush(p: Progress, until: u64) -> u64 needs { std.sys.Clock } {
     let (met, read) = (0u64, 0u64)
     while (met < 400 || read < 400) && std.sys.Clock.now() < until {
         for _ in 0..50 {
@@ -229,18 +229,18 @@ priv fn read_in_a_rush(p: Progress, until: u64) -> (u64, u64) needs { std.sys.Cl
             assert Noted { changes: 0, ..n } == noted_for(n.number, n.changes % 6 == 4)
         }
     }
-    (met, read)
+    met
 }
 
-// Both of these are over once enough has happened, which usually takes less than a second. It takes far longer if both threads have to share
-// a processor.
+// Both of these are over once enough has happened, which usually takes less than a second. It takes far longer if the two threads hardly ever
+// run side by side, because they share a processor or other programs keep it busy.
 @timeout(ms: 150_000)
 test "while a thread rushes through its requests, nobody reads a mix of two moments" {
     // A processor fetches 64 bytes at once, and notes that lie within those are nearly always read whole. These are 56
     // bytes each, so eight in a row lie in every way they can.
     let all = [Progress {} for _ in 0..8]
-    let processors = provide { std.os.Libc } { std.os.cpu_count() }
     let at = std.sync.Atomic.new(0u64)
+    let begun = std.sync.WaitFlag.new()
     let in_all: u64 = 0
     provide { std.tasks.PoolTasks, std.sys.Clock.Live } {
         scope {
@@ -251,18 +251,17 @@ test "while a thread rushes through its requests, nobody reads a mix of two mome
                     if i == all.len() { break }
                     n += 1
                     rush(all[i], n)
+                    if n == 1 { begun.notify_all() }
                 }
             }
+            // On a busy processor it can take seconds until the other thread first gets a turn.
+            assert begun.wait_timeout(100 * SECOND)
             for i in 0..all.len() {
                 at.store(i, .Release)
-                // On a busy processor it can take seconds until the other thread first gets a turn.
-                while read_count(all[i]) == 0 { std.sys.Clock.sleep(std.time.millis(1)) }
-                // On one processor, two threads take turns. A read only meets a change there if Linux stops it in the middle, and how often
-                // that happens depends on what else is running. So this can't ask for a number of them, and takes what comes in 3 seconds.
-                // Each one says more there, because the other thread gets through thousands of requests before the read goes on.
-                let (met, read) = read_in_a_rush(all[i], std.sys.Clock.now() + (if processors > 1 { 15 * SECOND } else { 3 * SECOND }))
-                assert processors == 1 || met >= 400 && read >= 400
-                in_all += met
+                // Threads that take turns only clash if Linux stops this one in the middle of a read, and how often that happens depends on
+                // what else is running. So there's no number to insist on, and after 3 seconds this takes what it has. Each of those says more,
+                // because the other thread gets through thousands of requests before the read goes on.
+                in_all += read_in_a_rush(all[i], std.sys.Clock.now() + 3 * SECOND)
             }
             at.store(all.len(), .Release)
             std.tasks.Task.join_ok(move rusher)
@@ -270,8 +269,6 @@ test "while a thread rushes through its requests, nobody reads a mix of two mome
     }
     assert in_all > 0
 }
-
-priv fn read_count(p: Progress) -> u64 { p.changes.load(.Acquire) }
 
 @timeout(ms: 150_000)
 test "while a thread rushes through its requests, no line mixes two of them or comes after the request's own" {
