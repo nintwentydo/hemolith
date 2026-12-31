@@ -102,7 +102,10 @@ priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) ->
 priv fn still_waits(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
     while c.rx.len() < READ_BYTES {
         let got = try std.sys.Net.recv_upto(fd, mut c.rx, 4096)
-        match got { .Ok(n) => { if n == 0 { return false } }, .Err(e) => return is_early(e) }
+        match got {
+            .Ok(n) => { if n == 0 { return false } },
+            .Err(e) => { if !e.kind.is_interrupted() { return e.kind is .WouldBlock } },
+        }
     }
     false
 }
