@@ -24,6 +24,8 @@ priv struct Conn {
     priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Whether it has had an answer. See [[receive_next]].
     priv answered: bool = false,
+    /// When it has to close if none of its requests has had a right name and password by then. After one that has, there's no such time.
+    priv login_by: u64 = std.u64.MAX,
 }
 
 /// How waiting for bytes ended.
@@ -46,9 +48,9 @@ priv const LOOK_NS: u64 = 500_000_000
 ///
 /// A new connection nearly always has its request with it, and a server that's stopping has no time to wait. Both look first.
 priv fn receive_next(fd: std.os.Fd, mut c: Conn, shared: Shared) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let idle = shared.settings.idle_time_ms * MS
-    let until = std.sys.Clock.now() + idle
-    if c.answered && phase(shared) < FINISHING && !wait(fd, mut c, false, idle) { return .Closed }
+    let now = std.sys.Clock.now()
+    let until = std.num.min(now + shared.settings.idle_time_ms * MS, c.login_by)
+    if c.answered && phase(shared) < FINISHING && !wait(fd, mut c, false, until.saturating_sub(now)) { return .Closed }
     receive(fd, mut c, until, FINISHING, shared)
 }
 
@@ -175,12 +177,24 @@ priv fn still_waits(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Net } {
 
 /// Says there's nothing more to come, then drops what the client is still sending for up to `ms`. Closing
 /// straight away while bytes are arriving can make the client lose the answer.
+///
+/// **If the client hasn't closed by then, this stops reading, and waits half as long again for something that it can leave unread.** Linux
+/// resets a connection that's closed with something unread, so a client that's still sending hears that nobody is there. Without that, one
+/// waited for a minute: Linux kept telling it that there was no room for more, for a connection that had closed. On Linux, the client can
+/// still read the answer after a reset. Other systems may throw it away.
+///
+/// A client that sends nothing in that time gets an ordinary close, and hears of it when it sends more.
 priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     std.sys.Net.shutdown_write(fd) catch { std.sys.IoError { .. } => return }
     let until = std.sys.Clock.now() + ms * MS
     while std.sys.Clock.now() < until && phase(shared) < STOPPING {
         c.rx.clear()
-        if receive(fd, mut c, until, STOPPING, shared) != .More { return }
+        match receive(fd, mut c, until, STOPPING, shared) { .More | .Late => (), .Closed | .Stopping => return }
+    }
+    let last = until + ms * MS / 2
+    while phase(shared) < STOPPING && (std.sys.Net.readable(fd) ?? 1) == 0 && !has_left(fd, mut c) {
+        let now = std.sys.Clock.now()
+        if now >= last || !wait(fd, mut c, false, last - now) { return }
     }
 }
 

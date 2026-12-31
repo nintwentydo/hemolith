@@ -188,6 +188,7 @@ priv fn read_settings() -> hemolith.server.Settings needs { std.sys.Env } fails 
         else if name == "head_time_ms" { s.head_time_ms = number }
         else if name == "request_time_ms" { s.request_time_ms = number }
         else if name == "idle_time_ms" { s.idle_time_ms = number }
+        else if name == "login_time_ms" { s.login_time_ms = number }
         else if name == "time_limit_ms" { s.time_limit_ms = number }
         else if name == "max_time_limit_ms" { s.max_time_limit_ms = number }
         else if name == "first_piece_bytes" { s.first_piece_bytes = number }

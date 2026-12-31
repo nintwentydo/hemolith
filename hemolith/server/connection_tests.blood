@@ -107,7 +107,7 @@ priv fn hear(settings: Settings, at: u32, said: str, piece: str = "") -> (str, u
     defer std.sync.Shared.release(move sent)
     let shared = shared_for(settings, at)
     if piece.is_empty() { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } }
-    else { provide { AlwaysMore(piece, 0, sent), SecondForEach(sent) } { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } } }
+    else { provide { AlwaysMore(piece, piece.len(), sent), SecondForEach(sent) } { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } } }
     end_shared(move shared)
     let got = std.bytes.Bytes.new()
     let _ = std.sys.Net.recv_upto(client, mut got, 1000)?
@@ -127,8 +127,9 @@ test "a head can't take longer than the whole request may" {
         for (head, all, limit) in [(10_000u64, 3_000u64, 3u64), (3_000, 10_000, 3)] {
             let (heard, pieces) = hear(Settings { head_time_ms: head, request_time_ms: all }, SERVING, "", "a")?
             assert heard.contains("head_too_slow") && heard.contains("within ${limit * 1000} ms")
-            // The time counts from the first piece. After the refusal, what still comes is dropped for a moment.
-            std.test.assert_eq("a head of $head ms, and $all in all", pieces, 1 + limit + LINGER_MS / 1000)
+            // The time counts from the first piece, and the one that's there when it's up still counts. After the refusal, what still comes is
+            // dropped for a moment. The last one is left unread, so that Linux tells the client that nobody is there.
+            std.test.assert_eq("a head of $head ms, and $all in all", pieces, 1 + limit + 1 + LINGER_MS / 1000)
         }
     }
 }

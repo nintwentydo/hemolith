@@ -63,6 +63,7 @@ priv fn set(mut s: hemolith.server.Settings, mut o: hemolith.engine.Options, nam
         "head_time_ms" => s.head_time_ms = n,
         "request_time_ms" => s.request_time_ms = n,
         "idle_time_ms" => s.idle_time_ms = n,
+        "login_time_ms" => s.login_time_ms = n,
         "time_limit_ms" => s.time_limit_ms = n,
         "max_time_limit_ms" => s.max_time_limit_ms = n,
         "first_piece_bytes" => s.first_piece_bytes = n,

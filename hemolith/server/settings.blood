@@ -77,6 +77,9 @@ pub struct Settings {
     pub request_time_ms: u64 = 30_000
     /// How long a connection may sit between requests.
     pub idle_time_ms: u64 = 60_000
+    /// How long a connection may stay before one of its requests has a right name and password. Everything counts, from when it's opened: waiting,
+    /// headers that come slowly, and requests to `/health`. So nobody can keep connections from others for long without a login.
+    pub login_time_ms: u64 = 10_000
     /// For running a request and sending its answer, when the request doesn't ask for its own limit.
     pub time_limit_ms: u64 = 30_000
     pub max_time_limit_ms: u64 = 600_000
@@ -113,7 +116,7 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
         ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),
         ("small_reading_bytes", s.small_reading_bytes, 0, 1_073_741_824),
         ("head_time_ms", s.head_time_ms, 1, LONGEST_MS), ("request_time_ms", s.request_time_ms, 1, LONGEST_MS),
-        ("idle_time_ms", s.idle_time_ms, 1, LONGEST_MS), ("max_time_limit_ms", s.max_time_limit_ms, 1, LONGEST_MS),
+        ("idle_time_ms", s.idle_time_ms, 1, LONGEST_MS), ("login_time_ms", s.login_time_ms, 1, LONGEST_MS), ("max_time_limit_ms", s.max_time_limit_ms, 1, LONGEST_MS),
         ("time_limit_ms", s.time_limit_ms, 1, s.max_time_limit_ms), ("first_piece_bytes", s.first_piece_bytes, 1, 1_073_741_824),
         ("piece_bytes", s.piece_bytes, 1, 1_073_741_824), ("stop_time_ms", s.stop_time_ms, 0, LONGEST_MS),
     ]

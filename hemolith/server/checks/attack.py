@@ -557,6 +557,86 @@ def refusal_reaches_a_sender(server, ann):
         c.close()
 
 
+def refused_early(server):
+    """A connection whose request was refused before its body came, and when."""
+    s = connect(server.port, timeout=40)
+    s.sendall(post(None, b"", b"Content-Length: 7000000", length=False))
+    return s, time.monotonic()
+
+
+def still_sending(server, ann):
+    """A client that goes on sending after it was refused hears within about 3 seconds that nobody is there, and can still read the answer
+    then. One that has nothing more to send, or closes in time, gets no reset.
+
+    Once, one didn't hear for a minute: Linux told it that there's no room for more, and by the time it asked again nobody was there to say
+    otherwise. Nothing here brings that about, not even on a server with the fault. So this also looks at what mends it: the server stays for
+    a second after it has stopped reading, and Linux asks again well within that."""
+
+    def reads_why(s):
+        s.settimeout(5)
+        got, end = read_all(s)
+        s.close()
+        expect(b"not_logged_in" in got and got.endswith(b"}"), f"the answer couldn't be read any more: {got!r}")
+        return end
+
+    def sends(s, started, piece, pause):
+        """Until it hears that nobody is there."""
+        try:
+            while time.monotonic() - started < 45:
+                s.sendall(piece)
+                time.sleep(pause)
+        except (BrokenPipeError, ConnectionResetError):
+            in_time(took_since(started) < 4, f"it went on with pieces of {len(piece)} bytes for {took_since(started):.1f} s")
+            return
+        except socket.timeout:
+            pass
+        raise Wrong(f"it sent pieces of {len(piece)} bytes for 40 seconds, and never heard that nobody is there")
+
+    def goes_on(piece, pause):
+        s, started = refused_early(server)
+        sends(s, started, piece, pause)
+        reads_why(s)
+
+    def closes(sent):
+        s, started = refused_early(server)
+        s.sendall(sent)
+        expect(s.recv(1, socket.MSG_PEEK), "it got no answer")
+        s.shutdown(socket.SHUT_WR)
+        end = reads_why(s)
+        expect(end == "closed" or took_since(started) > 1.5, f"it closed after {len(sent)} bytes, and got a {end}")
+
+    # The first of these to go counts, because a busy machine can keep any of them for longer.
+    quiet = [refused_early(server) for _ in range(3)]
+    for s, _ in quiet:
+        expect(s.recv(1, socket.MSG_PEEK), "it got no answer")
+    while server.held()["connections"] == 3:
+        expect(time.monotonic() - quiet[0][1] < 45, "it never closed a quiet connection")
+        time.sleep(0.02)
+    stayed = time.monotonic() - quiet[0][1]
+    expect(stayed > 2.9, f"the server closed a quiet connection after {stayed:.1f} s, which leaves no time for a byte to come")
+    in_time(stayed < 4.5, f"the server kept a quiet connection for {stayed:.1f} s")
+    for s, _ in quiet:
+        end = reads_why(s)
+        expect(end == "closed", f"it sent nothing more, and got a {end}")
+    side_by_side([lambda: goes_on(b"x" * 65536, 0), lambda: goes_on(b"x", 0.1)] + [lambda n=n: closes(b"x" * n) for n in (0, 1, 100_000)], 5)
+    # The server gets no processor for longer than it would read, while the client fills all the room there is. So there's nothing it could send
+    # until Linux says that there's room again, or that nobody is there.
+    s, started = refused_early(server)
+    time.sleep(0.2)
+    server.process.send_signal(signal.SIGSTOP)
+    s.settimeout(0.5)
+    try:
+        while True:
+            s.sendall(b"x" * 65536)
+    except socket.timeout:
+        pass
+    time.sleep(max(0, started + 2.5 - time.monotonic()))
+    server.process.send_signal(signal.SIGCONT)
+    s.settimeout(40)
+    sends(s, time.monotonic(), b"x" * 65536, 0)
+    reads_why(s)
+
+
 def expect_continue(server, ann):
     s = connect(server.port)
     s.sendall(post(ann, b"", b"Expect: 100-continue", b"Content-Length: %d" % len(GOOD_BODY), length=False))
@@ -1445,6 +1525,49 @@ def idle_after_an_answer(server, ann):
             time.sleep(0.01)
         for s in gone:
             s.close()
+
+
+def strangers_leave(server, ann):
+    """Until a request has a right name and password, a connection lasts 2 seconds here, whatever it does. After that it can be quiet for 6."""
+    health, wrong = b"GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", basic("ann", "wrong").encode()
+    good, slow = post(ann), b"GET /health HTTP/1.1\r\nHost: localhost\r\nX-Slow: " + b"x" * 200
+    # What each sends, how long it waits after each piece, and whether it has logged in by the end.
+    shapes = {
+        "nothing": ([], 0, False), "one /health": ([health], 0, False), "a /health every half second": ([health] * 30, 0.5, False),
+        "half a head": ([slow[:30]], 0, False), "a head at 20 bytes a second": ([slow[i:i + 1] for i in range(len(slow))], 0.05, False),
+        "half a head after a second": ([b"", slow[:30]], 1, False), "a wrong password": ([post(wrong)], 0, False),
+        "a good request": ([good], 0, True), "a good request after /health": ([health, good], 0.1, True), "/health after a good request": ([good, health], 0.1, True),
+        "a right password and a bad request": ([post(ann, b"{}")], 0, True),
+        "a good request after a second, and /health every second": ([b"", good] + [health] * 5, 1, True),
+    }
+
+    def one(what):
+        pieces, pause, known = shapes[what]
+        opened = time.monotonic()
+        s = connect(server.port, 60)
+        got = []
+        reading = threading.Thread(target=lambda: got.extend([*read_all(s), time.monotonic()]))
+        reading.start()
+        for piece in pieces:
+            with contextlib.suppress(OSError):
+                s.sendall(piece)
+            last = time.monotonic()
+            if reading.is_alive():
+                time.sleep(pause)
+        reading.join()
+        s.close()
+        answer, end, closed = got
+        if known:
+            quiet = closed - last
+            expect(end == "closed" and quiet > 5, f"after {what}, the connection was {end} after {quiet:.1f} quiet seconds, with {answer[-100:]!r}")
+            in_time(quiet < 9, f"after {what}, the connection was open for {quiet:.1f} quiet seconds")
+        else:
+            stayed = closed - opened
+            expect(stayed > 1.9 or what == "a wrong password", f"after {what}, the connection was {end} after only {stayed:.1f} s, with {answer[-100:]!r}")
+            in_time(stayed < 4.5, f"after {what}, the connection was open for {stayed:.1f} s")
+            expect("head" not in what or b"head_too_slow" in answer, f"after {what}, it got {answer!r}")
+
+    side_by_side([lambda w=w: one(w) for w in shapes], len(shapes))
 
 
 def healthy(server):
@@ -2603,6 +2726,7 @@ SLOW_ATTACKS = [
     ("a head that never ends", endless_head, {}, 0),
     ("a big body before a login", login_before_body, {}, 0),
     ("a refusal to someone still sending", refusal_reaches_a_sender, {}, 0),
+    ("still sending when the server closes", still_sending, {}, 0),
     ("asking before sending the body", expect_continue, {}, 0),
     ("600 connections, opened and dropped", dropped, {}, 0),
     ("half a request, then a reset", half_then_reset, {}, 0),
@@ -2629,6 +2753,7 @@ SLOW_ATTACKS = [
     ("random changes to good requests", random_bytes, {}, 0),
     ("an idle connection", idle_ends, {}, 0),
     ("idle after an answer", idle_after_an_answer, {}, 0),
+    ("a connection that never logs in", strangers_leave, {"login_time_ms": 2000, "idle_time_ms": 6000, "head_time_ms": 60_000, "request_time_ms": 60_000}, 0),
     ("HEAD never has a body", head_has_no_body, {}, 0),
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),

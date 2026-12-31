@@ -37,6 +37,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `Hemolith-Request` | A new name for each request, of 1 to 64 letters, digits or hyphens. The answer has the same one. You can leave it out, but **don't send a write without one**. See [below](#naming-a-request). The examples leave it out to stay short. |
 
 - **Speak HTTP/1.1.** Connections can be used again, and a refusal doesn't always close one. Follow the `Connection` header.
+- **Open a connection when you have something to send, not ahead of time.** A quiet one gets closed after 60 seconds. If no request on it has had a right name and password, that's 10 seconds after it was opened, whatever it did.
 - **Keep your side open until you have the whole answer.** Closing the side you send on counts as leaving, even if you could still read. The server stops the request when it notices, and then you get no answer. A quick read may be answered before that, and a change may still have happened.
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
@@ -425,7 +426,7 @@ These come from the server itself, from reading the request and from opening or 
 | 404 | `unknown_role` | There's no role of that name that this login can hand out. | fix it |
 | 404 | `unknown_path` | There's no such path. | fix it |
 | 405 | `wrong_method` | The path doesn't take this method. See `Allow`. | fix it |
-| 408 | `head_too_slow` | The headers took over 10 seconds to arrive. | soon |
+| 408 | `head_too_slow` | The headers took over 10 seconds to arrive, or weren't there 10 seconds after the connection was opened. | soon |
 | 408 | `request_too_slow` | The whole request took over 30 seconds to arrive. | soon |
 | 409 | `write_id_too_old` | The `write_id` is from so long ago that the server has forgotten it. | look first |
 | 409 | `write_id_reused` | The `write_id` came before with something else: another query, parameters, database or login. That write may have happened. | look first |
