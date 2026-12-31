@@ -201,7 +201,8 @@ test "data is only dropped if the request says so" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (text, wanted) in [
             ("alter table Person drop column size", "field_in_use"),
-            ("alter table Person drop column day", "loses_data at 31..34: This would lose what's in Person.day"),
+            ("alter table Person drop column day", "fine"),
+            ("update Person set day = '2026-12-31' where true; alter table Person drop column day", "loses_data at 80..83: This would lose what's in Person.day"),
             ("drop table Person", "table_in_use"),
             ("drop table Chat", "fine"),
             ("insert into Chat set title = 'One'; drop table Chat", "loses_data at 47..51: This would lose the rows of Chat"),
@@ -543,5 +544,18 @@ test "changing a big structure is refused before it starts, and an ordinary one 
         assert said.starts_with("work_limit ") && said.contains("too much in this request to check")
         assert say(store, "create table C (a references A7, b references D); insert into T set n = 1; create table D (n int)", Params.new(), anything) == "changed 1 "
         assert store.schema().tables().len() == 9_003
+    }
+}
+
+test "choices dropped from two enum types at once are looked for in the rows of both" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create type A as enum ('x', 'y'); create type B as enum ('x', 'y'); create table T (n int, a A); create table U (n int, b B);
+            insert into T set n = 1, a = 'x'; insert into U set n = 1, b = 'x'"
+        each_says(setup, [
+            ("alter type A drop value 'y'; alter type B drop value 'y'", "changed 0"),
+            ("alter type A drop value 'x'; alter type B drop value 'y'", "does_not_fit at 24..27"),
+            ("alter type A drop value 'y'; alter type B drop value 'x'", "does_not_fit at 53..56"),
+            ("alter type B drop value 'x'; alter type A drop value 'y'", "does_not_fit at 24..27"),
+        ])?
     }
 }

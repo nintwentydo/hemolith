@@ -377,3 +377,44 @@ select number from Parcel where list(place from scans) is null
 --- ask
 select number from Parcel where list(place from scans) is not null
 --- refuse type_mismatch
+
+=== Lists go 32 deep, and one more isn't
+why: Node 1 is its own parent, so every list holds one thing. A list of pairs is one list, however many things are in a pair, and lists next to each other don't add up. The last few would change something or find nothing, and they're refused all the same.
+reading: lists-in-lists
+--- schema
+create table Node (n int, up references Node optional inverse kids)
+--- rows
+table Node n up
+a [1, "@a"]
+--- ask
+select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node
+--- answer
+{"x": "list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(int))))))))))))))))))))))))))))))))"}
+[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+--- ask
+select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n, n + 1 from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x, list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as y from Node
+--- answer
+{"x": "list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(int, int))))))))))))))))))))))))))))))))", "y": "list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(int))))))))))))))))))))))))))))))))"}
+[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1, 2]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]], [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+--- ask
+select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids), list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node
+--- answer
+{"x": "list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(int))))))))))))))))))))))))))))))), list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(int))))))))))))))))))))))))))))))))"}
+[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]], [[[[[[[[[[[[[[[[[[[[[[[[[[[[[[[1]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]]
+--- ask
+select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node
+--- refuse too_deep
+--- ask
+select list(n, list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node
+--- refuse too_deep
+--- ask
+select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node where false
+--- refuse too_deep
+--- ask
+insert into Node set n = 2; select list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(list(n from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) from kids) as x from Node
+--- refuse too_deep
+--- ask
+select count(*) as n from Node
+--- answer
+{"n": "int"}
+[1]
