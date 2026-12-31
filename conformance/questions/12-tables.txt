@@ -298,6 +298,46 @@ select a.id from E;
 create table P (n int)
 --- refuse unknown_table
 
+=== A table that's pointed at and never made
+why: Something else can come before the table that a reference names, but it has to come. If it never does, the whole request is refused, so the new Place row isn't there either. The last request makes City, and adds two rows.
+reading: later-tables
+--- schema
+create table Place (name text)
+--- rows
+table Place name
+--- ask
+create table Road (a references Place, b references City optional);
+insert into Place set name = 'A';
+select count(*) as n from Road
+--- refuse unknown_table
+mentions City
+--- ask
+create table Road (a references Place, b references Place | City optional);
+insert into Place set name = 'A';
+create table Town (name text)
+--- refuse unknown_table
+mentions City
+--- ask
+select count(*) as n from Place
+--- answer
+{"n": "int"}
+[0]
+--- ask
+create table Road (a references Place, b references City optional);
+insert into Place set name = 'A';
+insert into Road set a = one(Place);
+create table City (name text);
+select a.name as a, b is null as nowhere from Road
+--- answer
+{"a": "text", "nowhere": "boolean"}
+["A", true]
+--- changed 2
+--- after
++ table Road
++ table City
++ Place A {"name": "A"}
++ Road {"a": "@A"}
+
 === A table can refer to itself
 why: Ann runs Bob and Cat, and Bob runs Dee.
 --- schema

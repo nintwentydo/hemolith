@@ -59,7 +59,7 @@ priv fn whole_row(mut c: Checker, level: u64, at: hemolith.query.Span) -> Found 
 }
 
 /// What a bare name means, or `.None` if nothing here has it.
-priv fn find_name(mut c: Checker, q: Asked, name: hemolith.query.Name) -> Option<Named> fails { Stop } {
+priv fn find_name(mut c: Checker, q: Asked, name: hemolith.query.Name) -> Option<Named> needs { std.sys.Clock } fails { Stop } {
     let top = c.levels.len() - 1
     if has_name(c, q, top, name.text) {
         let base = whole_row(mut c, top, name.span)
@@ -95,19 +95,30 @@ priv fn lost(mut c: Checker, q: Asked, name: hemolith.query.Name) -> Stop {
 }
 
 /// What follows a dot after `base`. `at` covers both.
-priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named fails { Stop } {
+priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named needs { std.sys.Clock } fails { Stop } {
     if base.is_route { return route_member(mut c, q, base, name, at)? }
     let .Row(tables) = base.kind else {
         fail refuse(mut c, .UnknownField, at, "'${said(q, base.at)}' is ${a_type(q, base)}, so it has no '${name.text}'.")
     }
-    if tables.len() != 1 {
-        fail refuse(mut c, .Unsupported, at, "'${said(q, base.at)}' can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet.")
+    let is_id = name.text == "id"
+    if is_id && q.may_restructure {
+        for i in 0..tables.len() { if hides(q, tables[i]) { fail out_of_sight(mut c, q, at) } }
+    }
+    if tables.len() != 1 && is_id && !c.in_rule {
+        count_tables(mut c, tables.len(), at)?
+        for i in 0..tables.len() { might_name(mut c, tables[i]) }
+        // It holds the table and the ID itself, so this reads as little as the ID of any other reference.
+        let node = add_over(mut c, .ThroughId(base.node), at, base.node, c.changed)
+        return .Value(Found { node, kind: .TableAndId(tables.clone()), is_route: false, soft: .No, at })
+    }
+    if tables.len() != 1 && !is_id {
+        fail refuse(mut c, .Unsupported, at, "'${said(q, base.at)}' can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet. Only ${said(q, base.at)}.id works.")
     }
     if c.in_rule && !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) {
         fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.")
     }
     let gone = c.changed
-    if name.text == "id" {
+    if is_id {
         // A reference holds the ID itself, so this reads nothing from the table it points at. After a change,
         // the row might be gone, and then it does look, but only for a login that can read that table.
         might_name(mut c, tables[0])
@@ -125,6 +136,8 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
                 fail refuse(mut c, .Unsupported, at, "${t.name} goes both ways, so reading '${name.text}' would miss the links saved the other way round. Use paths(${t.name}, 1).")
             }
         }
+        // Whatever uses it copies the list of tables that it can name.
+        if f.kind is .Reference(targets) { take_effort(mut c, targets.len() / TABLES_PER_EFFORT, at)? }
         let field = plan_field(mut c, t.number, f)?
         let node = match c.plan.nodes[base.node.to_u64()].op {
             .Row(level) => add_over(mut c, .Own { level, field }, at, base.node, false),
@@ -140,7 +153,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
     fail refuse(mut c, .UnknownField, at, "${t.name} has no '${name.text}'. $hint")
 }
 
-priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inverse, at: hemolith.query.Span) -> SmallTable fails { Stop } {
+priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inverse, at: hemolith.query.Span) -> SmallTable needs { std.sys.Clock } fails { Stop } {
     match way {
         .Field(link) => {
             let .Some((field, index)) = link_field(mut c, q, link.table, link.slot)? else {
@@ -164,7 +177,7 @@ priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inv
 }
 
 /// A reference field and the number of its index.
-priv fn link_field(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<(u32, u32)> fails { Stop } {
+priv fn link_field(mut c: Checker, q: Asked, table: u32, slot: u16) -> Option<(u32, u32)> needs { std.sys.Clock } fails { Stop } {
     let .Some(t) = seen_table(q, table) else { return .None }
     let .Some(f) = t.field(slot) else { return .None }
     let .Some(index) = f.index else { return .None }
@@ -201,7 +214,7 @@ priv fn route_member(mut c: Checker, q: Asked, base: Found, name: hemolith.query
 }
 
 /// What a dotted path means. In `order by`, a single name can be a heading too, and that comes first.
-priv fn path(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Named fails { Stop } {
+priv fn path(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Named needs { std.sys.Clock } fails { Stop } {
     let names = q.request.path(p)
     if names.is_empty() { fail refuse(mut c, .UnknownField, NOWHERE, "A name is missing here.") }
     if c.sees_headings && names.len() == 1 {
@@ -219,14 +232,16 @@ priv fn path(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Named fails { 
 }
 
 /// Follows the rest of a path, from name `from` on.
-priv fn follow(mut c: Checker, q: Asked, move first: Named, names: [hemolith.query.Name], from: u64) -> Named fails { Stop } {
+priv fn follow(mut c: Checker, q: Asked, move first: Named, names: [hemolith.query.Name], from: u64) -> Named needs { std.sys.Clock } fails { Stop } {
     loop (found: Named = move first, i: u64 = from) {
         if i >= names.len() { break move found }
         continue(step(mut c, q, move found, names[i])?, i + 1)
     }
 }
 
-priv fn step(mut c: Checker, q: Asked, move from: Named, name: hemolith.query.Name) -> Named fails { Stop } {
+priv fn step(mut c: Checker, q: Asked, move from: Named, name: hemolith.query.Name) -> Named needs { std.sys.Clock } fails { Stop } {
+    // Each name in a path is looked for among all the fields of a table, so it counts as much as an expression does.
+    look(mut c, LOOK_PER_EXPRESSION)?
     let base = one_value(mut c, q, move from, .Some(name.text.clone()))?
     let at = hemolith.query.Span { start: base.at.start, end: name.span.end }
     // Following a reference is a step down, and running the request takes the same steps.
@@ -276,9 +291,13 @@ priv fn example_field(q: Asked, t: Type) -> str {
     "id"
 }
 
-priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
+/// Refuses what only `distinct` or `group by` couldn't use.
+priv fn different(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     plain(mut c, q, f, doing)?
-    if !is_sortable(f.kind) {
-        fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and $doing can't use one.")
-    }
+    if !can_differ(f.kind) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and $doing can't use one.") }
+}
+
+priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
+    different(mut c, q, f, doing)?
+    if f.kind is .TableAndId(_) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}. Nothing says which table comes first, so $doing can't use one.") }
 }
