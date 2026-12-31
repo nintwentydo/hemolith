@@ -27,6 +27,7 @@ pub struct Ready {
     priv changes: bool,
     priv shortcuts: bool,
     priv wary: bool,
+    priv allowed: Allowed,
     /// How many levels of rows it has.
     priv levels: u64,
     /// Whether anything in it needs a set, for `distinct` or groups.
@@ -103,7 +104,7 @@ priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemol
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, wary: false, levels, has_sets }
+            Ready { plan, steps, needs, named, unseen: [], known, next, changes, shortcuts, wary: false, allowed: .Both, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c

@@ -13,8 +13,10 @@ priv struct Lead {
     priv from: u32,
     /// The reference in that loop's rows that leads here, or [[NOTHING]] if they're its rows themselves.
     priv field: u32,
-    /// What to do if it leads to too many: a place in `Plan.ways`.
+    /// The plain way: a place in `Plan.ways`.
     priv otherwise: u32,
+    /// Whether it most likely leads to a few rows, so it's worth trying before the plain way.
+    priv is_likely: bool,
 }
 
 /// The rows that point at each row that another loop finds.
@@ -24,6 +26,7 @@ priv struct Each {
     /// How to find the ones that point at one of them, while that one is the row at this loop's level: a place in `Plan.ways`.
     priv inner: u32,
     priv otherwise: u32,
+    priv is_likely: bool,
 }
 
 /// Which way a loop went, if its plan had a choice.
@@ -68,6 +71,23 @@ priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
     false
 }
 
+/// Whether a loop most likely finds only a few rows: one row at most, what points at one row, or what those lead to.
+priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
+    let l: view Loop = p.loops[n.to_u64()]
+    if l.source is .Back { .. } | .Pair { .. } { return true }
+    match l.way {
+        .ById(_) | .ByLink { .. } => return true,
+        .Lead(x) => return x.is_likely,
+        .Each(x) => return x.is_likely,
+        _ => {},
+    }
+    let .ByIndex(w) = l.way else { return false }
+    let .Table(table) = l.source else { return false }
+    let .Some(t) = seen_table(q, table) else { return false }
+    for i in 0..t.uniques.len() { if t.uniques[i].number == w.index { return t.uniques[i].fields.len() == w.equal.len() } }
+    false
+}
+
 /// Puts a better way in ahead of `way`, if a filter gives one.
 priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32, filters: Vec<u32>, safe: Vec<bool>, all_safe: bool, known: Vec<Clue>, wanted: Order, move way: Way) -> Way {
     // After a change, a reference can point at a row that's gone, and then there's more to it.
@@ -79,11 +99,11 @@ priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32
     c.leads -= 1
     if found is .Some((from, field)) {
         let otherwise = add_way(mut c, move way)
-        return .Lead(Lead { from, field, otherwise })
+        return .Lead(Lead { from, field, otherwise, is_likely: finds_few(c.plan, q, from) })
     }
     if move each is .Some((from, inner)) {
         let otherwise = add_way(mut c, move way)
-        return .Each(Each { from, inner: add_way(mut c, move inner), otherwise })
+        return .Each(Each { from, inner: add_way(mut c, move inner), otherwise, is_likely: finds_few(c.plan, q, from) })
     }
     move way
 }
@@ -249,8 +269,9 @@ priv fn take_numbers(mut s: LoopState, sorted: [u64]) {
 
 /// A share of a table's rows, and at least `least`. It's a guess from the highest row number.
 priv fn share_of(mut r: Runner, table: u32, one_in: u64, least: u64) -> u64 needs { Rows } fails { Stop } {
-    if r.wary { return 1 }
     let highest = Rows.highest(table) catch { e => fail read_failed(mut r, e) }
+    // Checks have small tables, so they go by a small part of one instead.
+    if r.wary { return if highest is .Some(n) { std.num.max(n / 8, 1) } else { 1 } }
     if highest is .Some(n) { std.num.max(n / one_in, least) } else { std.u64.MAX }
 }
 

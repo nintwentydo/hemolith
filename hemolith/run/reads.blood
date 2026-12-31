@@ -64,7 +64,9 @@ priv fn select(mut c: Checker, q: Asked, s: hemolith.query.Select) -> ReadStep f
     if c.shortcuts { source = pin_ends(mut c, q, move source, filters, mut settled) }
     let body = add_loop(mut c, q, 0, move source, move filters, settled, wanted, true)
     // It still has to find out whether the rows come in the right order.
-    let stops_early = c.shortcuts && !gathers && limit.is_some() && c.plan.loops[body.to_u64()].all_safe && columns_safe
+    // Any pair of rows can have a lowest total that's too big for an int. With no rows wanted, nothing else would come across it.
+    let hides_total = limit is .Some(0) && if c.plan.loops[body.to_u64()].source is .Routes(x) { x.ask is .Cheapest } else { false }
+    let stops_early = c.shortcuts && !gathers && limit.is_some() && c.plan.loops[body.to_u64()].all_safe && columns_safe && !hides_total
     ReadStep {
         body,
         ones,

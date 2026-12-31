@@ -79,8 +79,11 @@ are easy to break:
   example. So nothing stops early unless no later row could refuse.
 - **After a change in the same request, a reference can point at a row that's gone.** The
   shortcuts that start from another row aren't taken then.
-- **A shortcut that turns out to be no help is given up**, so a request never reads more
-  than about twice the rows it would have read without.
+- **A shortcut that turns out to be no help is given up.** Starting from another table is
+  quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
+  turns with a limited amount of work, and the first to finish gives the answer. What the
+  other one did isn't counted against the request, and it's never more than the request's
+  own limit. `turns.blood` has the details.
 
 `checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
 them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on
@@ -159,7 +162,7 @@ blood bench hemolith/run
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |

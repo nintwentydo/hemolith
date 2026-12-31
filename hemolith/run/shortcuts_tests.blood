@@ -65,9 +65,9 @@ priv fn all_say(store: MemoryStore, text: str) -> str needs { std.sys.Clock, std
     if fast.starts_with("changed") {
         let quick = rows_looked_at(store, text) catch { e => { assert error_text(e) == fast; return fast } }
         let slow = rows_looked_at_plainly(store, text) catch { e => { assert error_text(e) == fast; return fast } }
-        // Finding out that a shortcut is no help can cost something, but never as much again as going without.
-        if quick > slow * 2 + 64 { dbg("$text read $quick rows, and $slow without shortcuts") }
-        assert quick <= slow * 2 + 64
+        // Finding out that a shortcut is no help costs something. See `turns.blood` for how much it can be.
+        if quick > slow * 4 + PLAIN_LOOK + LEAD_LOOK { dbg("$text read $quick rows, and $slow without shortcuts") }
+        assert quick <= slow * 4 + PLAIN_LOOK + LEAD_LOOK
     }
     fast
 }
@@ -126,7 +126,8 @@ test "shortcuts: each one reads few rows" {
             ("select name from Person where exists(followers where a = $quiet) order by name", 8),
             // The newest few posts of each friend.
             ("select id, at from Post where exists(author.friends where id = $quiet) order by at desc, id limit 3", 30),
-            ("select id, at from Post where author.name = 'p7' order by at desc, id limit 3", 14),
+            // Someone's name says nothing about how much they write, so it has a quick look at the newest posts first.
+            ("select id, at from Post where author.name = 'p7' order by at desc, id limit 3", 14 + PLAIN_LOOK * 2),
             // Rows that tie on what the index has still get sorted. 144 posts have the lowest score, and each batch is four times the last.
             ("select id, at from Post where author = $hub order by at desc, id limit 2", 10),
             ("select id, score from Post order by score, id limit 2", 510),
@@ -230,6 +231,21 @@ test "shortcuts: a row that comes too late to be wanted can still refuse the req
     }
 }
 
+test "shortcuts: asking for no rows doesn't hide a lowest total that's too big" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Shop (n int); create table Trip (a references Shop, b references Shop, toll int check (toll >= 0), from a to b);
+            insert into Shop set id = ${crowd_id(1)}, n = 1; insert into Shop set id = ${crowd_id(2)}, n = 2; insert into Shop set id = ${crowd_id(3)}, n = 3;
+            insert into Trip set a = ${crowd_id(3)}, b = ${crowd_id(1)}, toll = 5;
+            insert into Trip set a = ${crowd_id(1)}, b = ${crowd_id(2)}, toll = 9223372036854775807; insert into Trip set a = ${crowd_id(2)}, b = ${crowd_id(3)}, toll = 1")?
+        defer MemoryStore.release(move store)
+        for end in ["", " limit 0", " limit 0 offset 2", " order by hops limit 0", " order by hops desc, start.id limit 0", " where start.n = 1 limit 0", " where end.n = 3 order by hops limit 0"] {
+            let said = all_say(store, "select hops from cheapest(Trip, toll)$end")
+            if !said.starts_with("number_overflow") { dbg("$end: $said") }
+            assert said.starts_with("number_overflow")
+        }
+    }
+}
+
 test "shortcuts: a row that something else rules out can still refuse the request" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = crowd_store()?
@@ -250,6 +266,185 @@ test "shortcuts: a row that something else rules out can still refuse the reques
             if !refused.starts_with("divide_by_zero") || !answered.starts_with("changed 0 ") { dbg("$leads: $refused, then $answered") }
             assert refused.starts_with("divide_by_zero") && answered.starts_with("changed 0 ")
         }
+    }
+}
+
+/// Lopsided on purpose. Nearly everyone lives in the first town, and the first person wrote most of the posts. `Tiny` has one row, and `Gone` has
+/// one left out of many.
+priv fn lopsided_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = []
+    for i in 0..40u64 { parts.push("insert into Town set id = ${crowd_id(i + 1)}, name = 't$i', size = $i") }
+    for i in 0..1_500u64 {
+        let town = if i % 20 != 0 { 0 } else { i / 20 % 40 }
+        parts.push("insert into Person set id = ${crowd_id(100 + i)}, name = 'p$i', town = ${crowd_id(town + 1)}, n = $i, z = ${i % 3}")
+    }
+    for i in 0..3_000u64 { parts.push("insert into Post set id = ${crowd_id(5_000 + i)}, author = ${crowd_id(if i % 4 != 0 { 100 } else { 100 + i / 4 })}, at = $i, score = ${i % 10}") }
+    for i in 0..60u64 { parts.push("insert into S set k = $i") }
+    for i in 0..500u64 { parts.push("insert into Gone set p = ${crowd_id(100 + i)}, k = $i") }
+    parts.push("insert into Tiny set p = ${crowd_id(100)}")
+    parts.push("delete from Gone where k > 0")
+    let store = store_with("create table Town (name text unique, size int); create table Person (name text unique, town references Town inverse people, n int, z int); create index on Person (n);
+        create table Post (author references Person inverse posts, at int, score int); create index on Post (at desc);
+        create table Tiny (p references Person); create table Gone (p references Person, k int); create table S (k int)")?
+    // One request can only be so long.
+    let some: Vec<str> = []
+    for i in 0..parts.len() {
+        some.push(parts[i].clone())
+        if some.len() < 1_000 && i + 1 < parts.len() { continue }
+        assert say(store, std.text.join(some, "; "), Params.new(), anything).starts_with("changed")
+        some.clear()
+    }
+    store
+}
+
+/// What a request says and how many rows it reads, if a loop with a choice may only go one way. With `.Both` it's the same as ever.
+priv fn going(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> (str, u64) needs { std.sys.Clock, std.sys.Random } {
+    let before = rows_seen(watch)
+    let said = match (try held_to(store, watch, text, allowed, limits)) { .Ok(answer) => answer_text(answer), .Err(e) => e.code() }
+    (said, rows_seen(watch) - before)
+}
+
+priv fn held_to(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Answer needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store), WatchedTables(watch) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = check(request, text, known, Params.new(), 0, anything)?
+        ready.allowed = allowed
+        read(ready, limits)?
+    }
+}
+
+/// The least of a limit that's enough for a request, if it goes the plain way.
+priv fn enough_plainly(store: MemoryStore, watch: TablesWatch, text: str, most: u64, code: str, limits: u64 -> Limits) -> u64 needs { std.sys.Clock, std.sys.Random } {
+    let (low, high) = (0u64, most)
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        if going(store, watch, text, .OnlyPlainly, limits(middle)).0 == code { low = middle } else { high = middle }
+    }
+    high
+}
+
+/// Nobody can tell which way is quicker without looking, so a request tries both a little at a time. Each of these is lopsided one way or the
+/// other, and the wrong way reads thousands of rows.
+test "shortcuts: a request that can go two ways never reads much more than the better one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let (led, plain): (u64, u64) = (0, 0)
+        for text in [
+            // One row to look at, and a condition that the whole of the other table passes or nearly passes.
+            "select count(*) as n from S as s where exists(Tiny where p.n >= 0 and p.z = s.k)",
+            "select count(*) as n from S as s where exists(Gone where p.n >= 0 and p.z = s.k)",
+            "select count(*) as n from Tiny where p.n >= 0 and p.z = 5",
+            "select count(*) as n from S as s where exists(Post where author.n >= 1400 and score = s.k)",
+            // The newest few, by people in the town where nearly everybody lives, and in one where hardly anybody does.
+            "select at from Post where author.town.name = 't0' order by at desc limit 5",
+            "select at from Post where author.town.name = 't7' order by at desc limit 5",
+            "select at from Post where author.n >= 0 order by at desc limit 5",
+            "select at from Post where author.n >= 749 and author.n < 751 order by at desc limit 5",
+            "select at from Post where author.n > 5000 order by at desc limit 5",
+            // One person is found at once. That one wrote most of the posts, or hardly any.
+            "select at, score from Post where author.name = 'p0' and at > 2990 order by score, at",
+            "select at, score from Post where author.name = 'p0' order by at desc limit 3",
+            "select at, score from Post where author.name = 'p700' and at > 5 order by score, at",
+            "select at, score from Post where author.name = 'p700' order by at desc limit 3",
+            // Nothing stops these two early.
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't0'",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't7'",
+            "select name, exists(Post where author.n = 40 and score = 0) as e, list(at from Post where author.town.name = 't3' order by at desc limit 2) as few from Town order by name limit 10",
+            "select count(*) as n from Person where exists(posts where at < 9)",
+            "select count(*) as n from Person where exists(posts where at >= 0)",
+        ] {
+            let (one, lead_rows) = going(store, watch, text, .OnlyByLead, PLENTY)
+            let (two, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
+            let (both, rows) = going(store, watch, text, .Both, PLENTY)
+            let better = std.num.min(lead_rows, plain_rows)
+            let most = better * 8 + LIKELY_ROUND + PLAIN_LOOK + LEAD_LOOK
+            if one != two || both != two || rows > most { dbg("$text read $rows, $lead_rows from the other table and $plain_rows plainly") }
+            if !one.starts_with("n") && !one.starts_with("at") { dbg("$text: $one") }
+            assert one.starts_with("n") || one.starts_with("at")
+            assert one == two && both == two && rows <= most
+            if lead_rows * 10 < plain_rows { led += 1 }
+            if plain_rows * 10 < lead_rows { plain += 1 }
+        }
+        // Otherwise this proves nothing.
+        if led < 3 || plain < 4 { dbg("The other table is much better for $led of them, and the plain way for $plain") }
+        assert led >= 3 && plain >= 4
+    }
+}
+
+test "shortcuts: turns that run out never take more than the request's own limit, and the plain way comes last with all of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        // One where the other table is the likely way, and one where it isn't.
+        for (text, likely) in [("select at from Post where author.name = 'p0'", true), ("select at from Post where author.n >= 0", false)] {
+            let request = hemolith.query.parse(text)?
+            let known = Structure.unknown()
+            provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let .Read(step) = ready.steps[0] else { assert false; return }
+            for limit in [0u64, 1, 63, 64, 65, 319, 320, 321, 1_000, 5_000, 100_000, 10_000_000, std.u64.MAX / 2] {
+                let r = new_runner(ready, Limits { work: limit, ..PLENTY }, .None)?
+                let t = first_turn(ready.plan, mut r, step.body)
+                assert t.has_choice || limit == 0
+                assert limit < LEAD_LOOK || (r.states[step.body.to_u64()].going is .ByLead) == likely
+                let (spent, turns, last): (u64, u64, u64) = (0, 0, 0)
+                while true {
+                    last = r.work_left
+                    spent += last
+                    turns += 1
+                    // Each one uses all that it's given, and that isn't enough.
+                    let _ = out_of_work(mut r)
+                    if !another_turn(mut r, mut t, true) { break }
+                }
+                if spent > limit * 2 || last != limit { dbg("$text with $limit: $spent in $turns turns, and $last in the last one") }
+                assert spent <= limit * 2 && last == limit && turns <= 60
+                assert r.states[step.body.to_u64()].going is .Plainly && r.work_left == 0
+            }
+        }
+    }
+}
+
+test "shortcuts: what one tries and gives up on never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = lopsided_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let tried: u64 = 0
+        for text in [
+            "select count(*) as n from Tiny where p.n >= 0 and p.z = 5",
+            "select at from Post where author.town.name = 't0' order by at desc limit 5",
+            "select at from Post where author.town.name = 't0' order by at desc limit 400",
+            "select at from Post where author.n >= 0 order by at desc limit 900",
+            "select at, score from Post where author.name = 'p0' order by at desc limit 3",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't0'",
+            "select count(*) as n, sum(score) as s from Post where author.town.name = 't7'",
+            "select name, list(at from Post where author.town.name = 't3' order by at desc limit 2) as few from Town order by name limit 3",
+        ] {
+            let (whole, plain_rows) = going(store, watch, text, .OnlyPlainly, PLENTY)
+            let work = enough_plainly(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let (said, rows) = going(store, watch, text, .Both, Limits { work, ..PLENTY })
+            if said != whole || work < plain_rows { dbg("$text read $rows rows with a limit of $work: ${said[..std.num.min(said.len(), 60)]}") }
+            assert work >= plain_rows && said == whole
+            if rows > plain_rows { tried += 1 }
+            // With anything less, it's refused or it gives the whole answer.
+            for less in [work / 2, work / 8, work / 64, 0] {
+                let (said, _) = going(store, watch, text, .Both, Limits { work: less, ..PLENTY })
+                if said != whole && said != "work_limit" { dbg("$text with a limit of $less: ${said[..std.num.min(said.len(), 60)]}") }
+                assert said == whole || said == "work_limit"
+            }
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            let (said, _) = going(store, watch, text, .Both, Limits { memory, ..PLENTY })
+            if said != whole { dbg("$text with $memory bytes: ${said[..std.num.min(said.len(), 60)]}") }
+            assert said == whole
+        }
+        // Otherwise this proves nothing.
+        assert tried >= 4
     }
 }
 
@@ -300,12 +495,19 @@ test "shortcuts: each one pays for the rows it reads, looks at the clock, and st
     provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
         let store = crowd_store()?
         defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
         for text in quick_requests() {
             let rows = rows_looked_at(store, text)?
             let looks = looks_of(store, text)
-            let work = least_work(store, text)
-            if work < rows || looks < rows / ROWS_PER_LOOK { dbg("$text read $rows rows for $work, and looked $looks times") }
-            assert work >= rows && looks >= rows / ROWS_PER_LOOK
+            if looks < rows / ROWS_PER_LOOK { dbg("$text read $rows rows, and looked $looks times") }
+            assert looks >= rows / ROWS_PER_LOOK
+            for allowed in [Allowed.OnlyByLead, .OnlyPlainly] {
+                let (_, held) = going(store, watch, text, allowed, PLENTY)
+                let (said, _) = going(store, watch, text, allowed, Limits { work: held - 1, ..PLENTY })
+                if said != "work_limit" { dbg("$text read $held rows, and could do it for less") }
+                assert said == "work_limit"
+            }
             // Whichever look finds that it's time to stop, nothing comes of the request. After the last one there's nothing left to stop.
             let (whole, all) = stop_at_look(store, text, 0)
             for nth in 1..all {

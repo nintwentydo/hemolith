@@ -12,6 +12,17 @@ priv fn look_up_ones(p: Plan, mut r: Runner, ones: [u32]) needs { Rows, std.sys.
 /// Runs one read. The rows are left in the keeper, and the numbers of the ones wanted come back in order.
 priv fn run_select(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keeper, Vec<u32>) needs { Rows, std.sys.Clock } fails { Stop } {
     look_up_ones(p, mut r, s.ones)?
+    let turns = first_turn(p, mut r, s.body)
+    while true {
+        let result = try select_once(p, mut r, s, most_rows)
+        if !another_turn(mut r, mut turns, result.is_err()) { return result? }
+        r.adders.clear()
+        empty_held(mut r.keys)
+    }
+    fail wrong_kind(mut r)
+}
+
+priv fn select_once(p: Plan, mut r: Runner, s: ReadStep, most_rows: u64) -> (Keeper, Vec<u32>) needs { Rows, std.sys.Clock } fails { Stop } {
     r.out.items.clear()
     r.out.bytes.clear()
     r.group = 0

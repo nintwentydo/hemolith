@@ -33,6 +33,10 @@ priv struct LoopState {
     priv near: Near,
     /// See [[start_each]]: the rows that this loop's rows can point at, which one is next, and how many rows are wanted altogether.
     priv led: Led,
+    /// See [[first_turn]]: which way to go, whether the other table led to too many rows, and which way finished last time.
+    priv going: Going,
+    priv declined: bool,
+    priv last_best: Option<Going>,
     priv members: Vec<Member>,
     priv member: u64,
     priv wants: u64,
@@ -87,6 +91,9 @@ priv fn new_state() -> LoopState {
         kept: 0,
         near: Near {},
         led: .No,
+        going: .ByLead,
+        declined: false,
+        last_best: .None,
         members: [],
         member: 0,
         wants: 0,
@@ -344,12 +351,18 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
             if !start_index(p, mut r, n, l, w, table)? { reset(mut r, n, table, .Scan) }
         },
         .Lead(x) => {
-            if start_lead(p, mut r, n, table, x)? { return }
+            if r.states[n.to_u64()].going is .ByLead {
+                if start_lead(p, mut r, n, table, x)? { return }
+                r.states[n.to_u64()].declined = true
+            }
             reset(mut r, n, table, .InHand)
             start_table(p, mut r, n, l, p.ways[x.otherwise.to_u64()], table)?
         },
         .Each(x) => {
-            if start_each(p, mut r, n, l, table, x)? { return }
+            if r.states[n.to_u64()].going is .ByLead {
+                if start_each(p, mut r, n, l, table, x)? { return }
+                r.states[n.to_u64()].declined = true
+            }
             reset(mut r, n, table, .InHand)
             start_table(p, mut r, n, l, p.ways[x.otherwise.to_u64()], table)?
         },
