@@ -223,7 +223,7 @@ def kill_again_and_again(program, parent, seed, kills):
     rnd = random.Random(seed)
     subprocess.run([program, 'cramped', db], check=True)
     counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0)
-    last, generation, loads = 0, 1, set()
+    last, generation, copied, loads = 0, 1, 0, set()
     for run in range(1, kills + 1):
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
             p = subprocess.Popen([program, 'run', db, f'callers={CALLERS}'], stdout=out, stderr=errors)
@@ -249,11 +249,14 @@ def kill_again_and_again(program, parent, seed, kills):
         there, root, records = read_database(db)
         count = count_of(there)
         assert there == expected(count, there), 'the data file holds the wrong things'
+        assert root['generation'] >= generation, 'the newest root is older than the one before the kill'
+        newest_load = struct.unpack('<Q', there.get((3, b'c'), bytes(8)))[0]
+        assert newest_load >= copied, 'the last load has gone, and an older one is back'
         for record in records:
             count += 1
             assert record == struct.pack('<Q', count) + some_row(count), f'the record of write {count} is wrong'
         assert count >= told, f'somebody was told about write {told}, and the files only have {count}'
-        if run % 3 == 0:
+        if run % 3 == 0 or run == kills:
             # Opening it moves everything into the data file, so this reader goes first.
             again = subprocess.run([program, 'show', db], capture_output=True)
             assert again.returncode == 0, f"it wouldn't open: {again.stderr.decode()}"
@@ -267,7 +270,7 @@ def kill_again_and_again(program, parent, seed, kills):
         counts['replayed'] += len(records)
         counts['unheard'] += count > told
         counts['before_open'] += not opened
-        last, generation = count, root['generation']
+        last, generation, copied = count, root['generation'], newest_load
     shutil.rmtree(folder)
     # Otherwise it never looked at one.
     assert kills < 100 or len(loads) > 2, 'there were hardly any loads'

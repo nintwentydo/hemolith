@@ -223,7 +223,13 @@ priv fn finish_tidy(s: Session, log: hemolith.log.Log, move t: Tidy) needs { std
     let Tidy { switched, state, changes, log_sizes } = move t
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
-    // Only helps to notice damage later. But if it fails, the log takes nothing more.
+    leave_note(store, log)?
+}
+
+/// Leaves a note in the log that everything so far is safe. It only helps to notice damage later, but if it fails, the log takes nothing
+/// more.
+priv fn leave_note(store: Core, log: hemolith.log.Log) needs { std.sys.Fs } fails { Error } {
+    if store.is_stopped() { fail Error.Stopped }
     log.note() catch { _ => { store.stop(); fail Error.Stopped } }
 }
 
@@ -244,8 +250,7 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     let (saved, unsure, known) = store.with_desk { mut d => (d.saved, d.unsure, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
     let generation = saved.generation + 1
     let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure, known) }
-    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
-    store.flush()?
+    write_root(store, slots, root)?
     // Only now can the old root's pages be used again.
     store.with_desk { mut d =>
         let _ = d.space.release(saved.number)
@@ -257,6 +262,14 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
         d.no_room_for = std.u64.MAX
         d.refusals = 0
     }
+}
+
+/// Puts a root in the next slot, and flushes it. The caller has `flush_turn`, or nobody else is here.
+priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
+    // It may have stopped since the last flush, and then nothing more is written.
+    if store.is_stopped() { fail Error.Stopped }
+    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
+    store.flush()?
 }
 
 /// The root slots, and which one has the newest root. If that isn't the root we last saved, it has been damaged since. Going on from an
@@ -302,7 +315,7 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     if stopped { fail Error.Stopped }
     if looks % LOOK_EVERY == 0 { s.look_for_room() }
     if log.used() >= s.store.options.log_limit { s.tidy()?; return }
-    log.note() catch { _ => { s.store.stop(); fail Error.Stopped } }
+    leave_note(s.store, log)?
 }
 
 /// After a write. Does a tidy-up if one is due and nobody else is going to. If someone is but can't keep up, this writer has to
@@ -318,13 +331,11 @@ fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
 /// If the newest root is damaged, opening goes back to the one before and makes the changes since then again from the log. After a
 /// change that isn't in the log, that would leave the change out and nobody could tell. With two copies, damage to one does no harm.
 priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
-    let data = s.store.data
     s.store.flush_turn.acquire(1)
     defer s.store.flush_turn.release(1)
     let (slots, newest) = slots_now(s.store)?
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    hemolith.pages.write_slot(data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
-    s.store.flush()?
+    write_root(s.store, slots, root)?
 }
 
 /// What the newest root still has to say about the log before anyone can hear that record `logged` is safe. That record has been flushed.
@@ -365,8 +376,7 @@ fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } {
     let .Valid { root } = slots[newest] else { fail Error.BadRoot }
     let .Some((mark, _, _)) = read_extra(root.extra) else { fail Error.BadRoot }
     let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, store.with_desk({ mut d => d.unsure }), known), ..root }
-    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), next) catch { e => fail page_error(e) }
-    store.flush()?
+    write_root(store, slots, next)?
     store.with_desk { mut d => d.known = known; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
 }
 
@@ -397,21 +407,22 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
     }
     let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }
     if done.is_none() { store.stop(); fail Error.Stopped }
-    let marked = mark_root(log) catch { _ => { store.stop(); fail Error.Stopped } }
+    let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }
     store.with_desk { mut d =>
         d.newest = state
         show(store, mut d, state)
     }
     // The change is safe, whatever happens to this.
-    if (try log.note()).is_err() { store.stop() }
+    leave_note(store, log) ?? {}
 }
 
 /// Puts a record of the store's own in the log. Every block of the log names the newest root that was safe, so if both copies of that
 /// root are damaged, opening from an older one is refused, even if nothing else is ever written.
-priv fn mark_root(log: hemolith.log.Log) -> u64 needs { std.sys.Fs } fails { hemolith.log.Error } {
-    let number = log.append_freeing(NO_TIME, [0])?
-    log.wait(number)?
+priv fn mark_root(store: Core, log: hemolith.log.Log) -> u64 needs { std.sys.Fs } fails { Error } {
+    if store.is_stopped() { fail Error.Stopped }
+    let number = log.append_freeing(NO_TIME, [0]) catch { e => fail log_error(e) }
+    log.wait(number) catch { e => fail log_error(e) }
     number
 }
 

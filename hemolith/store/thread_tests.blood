@@ -784,3 +784,93 @@ test "threads: a tidy-up doesn't trust its own flush after somebody else's faile
         }
     }
 }
+
+/// Loads one long value with a session of its own. Says whether that worked.
+priv fn loads_one(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try save_by_loading(s, "loaded ".repeat(300))).is_ok()
+}
+
+/// Something else stops the database just as one of the flushes in a tidy-up or a structure change is over. After that neither writes
+/// anything, not even a root or a note that would be true. Every flush gets its turn.
+test "threads: nothing more is written once the database has stopped, whichever flush was last" {
+    for loads in [false, true] {
+        let (flushes, hold) = (0u64, 0u64)
+        // The first time round nothing is held, and it counts the flushes.
+        while hold <= flushes {
+            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+                create("/db", small())?
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                for i in 0u64..5 { save(s, 1, "k$i", "v$i")? }
+                Drive.set_faults(Faults { hold_done: hold })
+                if hold == 0 {
+                    assert if loads { loads_one(db) } else { tidies(db) }
+                    flushes = Drive.counts().flushes
+                    // The pages and the root, at least.
+                    assert flushes >= 2
+                } else {
+                    let finished = true
+                    scope {
+                        let other = fork { if loads { loads_one(db) } else { tidies(db) } }
+                        Drive.wait_for_hold()
+                        s.store.stop()
+                        Drive.set_faults(Faults {})
+                        Drive.let_go()
+                        finished = std.tasks.Task.join_ok(move other)
+                    }
+                    let c = Drive.counts()
+                    if c.writes != 0 || c.flushes != 0 { let _ = dbg("loads $loads, flush $hold of $flushes: ${c.writes} writes and ${c.flushes} flushes after it stopped") }
+                    assert c.writes == 0 && c.flushes == 0
+                    // The last flush of a structure change is the one that makes it safe.
+                    assert !finished || (loads && hold == flushes)
+                }
+            }
+            hold += 1
+        }
+    }
+}
+
+/// A flush in a tidy-up has failed, and hasn't said so yet. The first save after the log changed files has to flush the data file too, and
+/// that flush would look fine. So it has to wait for the one before it. Every flush gets its turn to fail.
+test "threads: nobody hears that a save worked while a failed flush hasn't said so" {
+    let (flushes, hold) = (0u64, 0u64)
+    while hold <= flushes {
+        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            // It flushes after every page.
+            let options = Options { burst: 8192, log_limit: 1 << 40, ..small() }
+            create("/db", options)?
+            let db = open<Error>("/db", options, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            s.store.make_room(0, 200)?
+            for i in 0u64..3 { save(s, 1, "k$i", "$i ".repeat(3000))? }
+            Drive.set_faults(Faults { hold_done: hold, flush: hold, shows_lost: true })
+            if hold == 0 {
+                assert tidies(db)
+                flushes = Drive.counts().flushes
+                assert flushes > 4
+            } else {
+                let answered = std.sync.Atomic.new<u64>(0)
+                let (early, saved, tidied) = (1u64, true, true)
+                scope {
+                    let tidier = fork { tidies(db) }
+                    Drive.wait_for_hold()
+                    let saver = fork { let r = saves_one(db, "new", "v"); answered.fetch_add(1, .Release); r }
+                    a_moment()
+                    early = answered.load(.Acquire)
+                    Drive.let_go()
+                    tidied = std.tasks.Task.join_ok(move tidier)
+                    saved = std.tasks.Task.join_ok(move saver)
+                }
+                if early != 0 || saved || tidied { let _ = dbg("flush $hold of $flushes: $early heard early, saved $saved, tidied $tidied") }
+                assert early == 0 && !saved && !tidied
+            }
+        }
+        hold += 1
+    }
+}
