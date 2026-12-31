@@ -4,11 +4,9 @@ namespace hemolith.server
 test "the C library gets the limits that were measured" {
     // Too low makes big requests slow, and too high keeps gigabytes. So measure both again before you change one.
     let measured = [(-8i32, 16i32), (-1, 8 * 1_048_576), (-2, 6 * 1_048_576), (-3, 32 * 1_048_576)]
-    let log = new_log()
     let set: Vec<(i32, i32)> = []
-    limit_kept_memory(log) { limit, value => { set.push((limit, value)); 1 } }
+    assert limit_kept_memory() { limit, value => { set.push((limit, value)); 1 } }
     std.test.assert_eq("the limits", set.view_of(), measured[..])
-    end_log(move log)
 }
 
 test "memory goes back after a request, but at most once a second" {
@@ -37,7 +35,7 @@ test "memory goes back after a request, but at most once a second" {
 test "the log says so if the C library won't set one of the limits, and nothing if it will" {
     for (refused, lines) in [(M_ARENA_MAX, 1u64), (M_TRIM_THRESHOLD, 1), (M_TOP_PAD, 1), (M_MMAP_THRESHOLD, 1), (0, 0)] {
         let log = new_log()
-        limit_kept_memory(log) { limit, _ => if limit == refused { 0 } else { 1 } }
+        say_limits(log, limit_kept_memory() { limit, _ => if limit == refused { 0 } else { 1 } })
         let said = log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()) }
         std.test.assert_eq("lines with $refused refused", said.split("\n").len() - 1, lines)
         assert lines == 0 || said.starts_with("Warning: the C library wouldn't")

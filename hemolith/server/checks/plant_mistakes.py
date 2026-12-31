@@ -526,7 +526,7 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
     ("a big request's buffer stays", S + "socket.blood", "    if c.rx.cap() > 2 * READ_BYTES {", "    if false && c.rx.cap() > 2 * READ_BYTES {", BLOOD_SERVER),
     ("a big answer's buffer stays", S + "socket.blood", "    if c.tx.cap() > 2 * READ_BYTES && ", "    if false && ", BLOOD_SERVER),
 
-    ("every connection keeps the memory of its biggest request", S + "server.blood", "    limit_kept_memory(shared.log) { limit, value => set_limit(limit, value) }\n", "", attack("memory comes back")),
+    ("every connection keeps the memory of its biggest request", S + "server.blood", "limit_kept_memory() { limit, value => set_limit(limit, value) }", "true", attack("memory comes back")),
     ("every thread has a pool of memory to itself", S + "heap.blood", "POOLS: i32 = 16", "POOLS: i32 = 1_000", attack("memory comes back")),
     ("a pool of memory keeps all it gets", S + "heap.blood", "KEPT_IN_EACH_BYTES: i32 = 8_388_608", "KEPT_IN_EACH_BYTES: i32 = 1_073_741_824", attack("memory comes back")),
     ("a message calls a setting something else", S + "settings.blood", "The setting host_name is", "The setting host_names is", answers("messages name real settings")),
