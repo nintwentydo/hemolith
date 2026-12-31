@@ -49,8 +49,8 @@ pub fn Parked.part_pages(p: Parked) -> u64 { pages_made(p.before, p.pages()) }
 
 /// How many pages the file needs room for if the parts so far are ever made again one at a time, each as a write of its own. That's more than
 /// they take together, because each copies pages that the one before it just wrote, and long values can come and go in between. It leaves out
-/// this part until `next_part`, and it leaves out the tree of names.
-pub fn Parked.room(p: Parked) -> u64 { p.before.most }
+/// the tree of names.
+pub fn Parked.room(p: Parked) -> u64 { room_for(p.before, p.pages()) }
 
 /// Keeps everything so far, whatever happens to what comes next. From here on, `undo_part` only goes back to this.
 ///
@@ -81,10 +81,12 @@ pub fn Parked.undo_part(mut p: Parked) {
 
 priv fn pages_made(before: Before, pages: u64) -> u64 { (pages + before.spare).saturating_sub(before.pages + before.fewest) }
 
+/// What earlier parts had in use is still there while this one is made.
+priv fn room_for(before: Before, pages: u64) -> u64 { std.num.max(before.most, before.pages - before.spare + pages_made(before, pages)) }
+
 /// Keeps what's there, and starts the next part.
 priv fn begin_part(mut drafts: Vec<Draft>, mut spare: Vec<u32>, mut emptied: u64, trees: Vec<Open>, replaced: u64, mut part: u32, mut before: Before) {
-    // What earlier parts had in use is still there while this one is made.
-    before.most = std.num.max(before.most, before.pages - before.spare + pages_made(before, drafts.len() - emptied))
+    before.most = room_for(before, drafts.len() - emptied)
     for d in before.left { drop_draft(mut drafts, mut spare, mut emptied, d) }
     before.left.clear()
     before.made.clear()
