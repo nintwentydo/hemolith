@@ -253,10 +253,10 @@ priv fn serve(folder: str)
         }
         // Not any later. Once the server runs, only its own log says anything, and by then such a folder could be a new database.
         let text: Option<str> = if has_looked { unknown.with { mut u => u.clone() } } else if is_told { .None } else { .Some("Can't tell yet whether everything in $folder/databases belongs to a database, because a disk is slow or doesn't answer. The next start looks again.") }
-        if text is .Some(t) { hemolith.server.say_last(t) }
+        if text is .Some(t) { end.say_last(t) }
         // Those that are open have their files now, so they don't count twice.
         settings.other_files = shared.with { e => e.more_files() }
-        let ended: Result<bool, hemolith.server.StartError> = if is_told { hemolith.server.say_last("Told to stop before it listened."); .Ok(false) }
+        let ended: Result<bool, hemolith.server.StartError> = if is_told { end.say_last("Told to stop before it listened."); .Ok(false) }
             else if is_missing.load(.Acquire) { .Err(hemolith.server.StartError { message: "This machine didn't start the few threads that look after databases. Try again when it's less busy, or allow the server more threads." }) }
             else { provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve_ready(settings, ready, end) } }
         if ended is .Err(why) { served = .Some(why.message.clone()) }

@@ -23,7 +23,8 @@ priv struct Log {
 /// How the server's log ended, for whoever writes the last lines after it. Make one with [[LogEnd.new]], give it to [[serve_ready]], and
 /// say the rest with [[LogEnd.say_last]].
 pub struct LogEnd {
-    /// How many lines were left out, without a line that says so.
+    /// How many lines were left out, without a line that says so. If a disk took a part of some lines and then failed, nobody knows which
+    /// of them are there. Then this counts all of them.
     priv left_out: std.sync.Atomic<u64>,
     /// Whether the last thing written is only a part of a line.
     priv in_a_line: std.sync.Atomic<bool>,
@@ -36,11 +37,18 @@ fn LogEnd.set(end: LogEnd, left_out: u64, in_a_line: bool) {
     end.in_a_line.store(in_a_line, .Release)
 }
 
+/// The same as this other one.
+fn LogEnd.follow(end: LogEnd, other: LogEnd) { end.set(other.left_out.load(.Acquire), other.in_a_line.load(.Acquire)) }
+
 priv struct Waiting {
     priv text: std.bytes.Bytes,
     priv left_out: u64 = 0,
     /// Whether the writer has been woken for these lines.
     priv woken: bool = false,
+    /// The last line. See [[say_end]].
+    priv last: Option<str> = .None,
+    /// Whether there has been a last line, so that nothing can come after it.
+    priv is_closed: bool = false,
 }
 
 /// How often lines are written.
@@ -60,6 +68,14 @@ priv fn new_log() -> Log {
     Log { waiting: std.sync.Mutex.new(Waiting { text: std.bytes.Bytes.with_capacity(LOG_SOON_BYTES) }), wake: std.sync.Semaphore.new(0), ended: std.sync.Atomic.new(false), written: std.sync.Semaphore.new(0), end: LogEnd.new() }
 }
 
+/// A log that goes on after another one. It first says what that one couldn't.
+priv fn log_after(end: LogEnd) -> Log {
+    let log = new_log()
+    log.end.follow(end)
+    log.waiting.with() { mut w => w.left_out = end.left_out.load(.Acquire) }
+    log
+}
+
 priv fn end_log(move log: Log) {
     let Log { waiting, .. } = move log
     let _ = std.sync.Mutex.into_inner(move waiting)
@@ -71,8 +87,19 @@ priv fn say(log: Log, line: str) {
     log.wake.release(1)
 }
 
+/// Ends the log with this line. Everything that's waiting goes out first, and then how many lines were left out.
+///
+/// **Nobody can add a line after this,** and those that come too late aren't counted either. So if something is still running, this line has to
+/// say what.
+priv fn say_end(log: Log, line: str) {
+    log.waiting.with() { mut w => if !w.is_closed { w.last = .Some(line.clone()); w.is_closed = true } }
+    log.ended.store(true, .Release)
+    log.wake.release(1)
+}
+
 /// Adds a line, unless more than `most` would be waiting then. Says whether to wake the writer.
 priv fn add_line(mut w: Waiting, line: str, most: u64) -> bool {
+    if w.is_closed { return false }
     if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }
     w.text.push_str(line)
     w.text.push_byte('\n')
@@ -86,21 +113,29 @@ priv fn left_out_line(lost: u64) -> str { "$lost lines were left out of the log,
 /// Writes lines out until the log has ended and there are none left.
 priv fn write_lines(log: Log, started: std.sync.Atomic<u64>) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     let _ = started.fetch_add(1, .AcqRel)
-    let out = open_out()
+    write_to(open_out(), log)
+}
+
+priv fn write_to(move out: Out, log: Log) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll } {
     out.in_a_line = log.end.in_a_line.load(.Acquire)
     let lost: u64 = 0
     loop {
         let _ = log.wake.acquire_timeout(1, std.time.millis(LOG_PAUSE_MS))
         // Looked at before the lines are taken, so none can come after the last look.
-        let last = log.ended.load(.Acquire)
-        let taken = log.waiting.with() { mut w => std.mem.replace(mut w, Waiting { text: std.bytes.Bytes.with_capacity(std.num.min(w.text.len(), LOG_SOON_BYTES)) }) }
+        let has_ended = log.ended.load(.Acquire)
+        let taken = log.waiting.with() { mut w => std.mem.replace(mut w, Waiting { text: std.bytes.Bytes.with_capacity(std.num.min(w.text.len(), LOG_SOON_BYTES)), is_closed: w.is_closed }) }
         if taken.text.len() > 0 { lost += write_out(mut out, taken.text.view_of(), log) }
         lost += taken.left_out
         if lost > 0 {
             let line = "${left_out_line(lost)}\n"
             if write_out(mut out, line, log) == 0 { lost = 0 }
         }
-        if last { break }
+        if taken.last is .Some(line) {
+            // Without the line about what's missing, this one would make the log look whole. So then it's missing too.
+            lost += if lost > 0 { line.split("\n").len() } else { write_out(mut out, "$line\n", log) }
+            break
+        }
+        if has_ended { break }
     }
     if std.mem.take(mut out.poll) is .Some(poll) { std.sys.Poll.close(mut poll) ?? () }
     log.end.set(lost, out.in_a_line)
