@@ -109,7 +109,11 @@ priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemol
     match kind {
         .Enum(number) => {
             for i in 0..out.len() { if out[i].number == number { return } }
-            if schema.enum_type(number) is .Some(e) { out.push(e.to_owned()) }
+            if schema.enum_type(number) is .Some(e) {
+                let own = e.to_owned()
+                own.choices.sort_by { a, b => a.number.cmp(b.number) }
+                out.push(own)
+            }
         },
         .List(items) => for i in 0..items.len() { add_enums(schema, items[i], mut out) },
         _ => {},
@@ -119,18 +123,9 @@ priv fn add_enums(schema: hemolith.schema.Schema, kind: Type, mut out: Vec<hemol
 /// Whether every choice in an answer is one that its enum has.
 priv fn choices_exist(a: Answer) -> bool {
     if a.enums.is_empty() { return true }
-    for i in 0..a.cells.len() { if a.cells[i] is .Enum(c) { if !has_choice(a, c) { return false } } }
-    for i in 0..a.held.items.len() { if a.held.items[i] is .Enum(c) { if !has_choice(a, c) { return false } } }
+    for i in 0..a.cells.len() { if a.cells[i] is .Enum(c) { if find_choice(a, c) is .None { return false } } }
+    for i in 0..a.held.items.len() { if a.held.items[i] is .Enum(c) { if find_choice(a, c) is .None { return false } } }
     true
-}
-
-priv fn has_choice(a: Answer, c: hemolith.value.EnumChoice) -> bool {
-    for i in 0..a.enums.len() {
-        if a.enums[i].number != c.enum_type { continue }
-        let choices: view Vec<hemolith.schema.Choice> = a.enums[i].choices
-        for j in 0..choices.len() { if choices[j].number == c.choice { return true } }
-    }
-    false
 }
 
 // --- Groups ---

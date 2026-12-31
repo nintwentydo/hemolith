@@ -154,7 +154,8 @@ pub struct Answer {
     /// The columns of the first row, then of the second, and so on.
     priv cells: Vec<Cell>,
     priv held: Held,
-    /// The choices of each enum type in the answer.
+    /// Each enum type in the answer, with its choices in order of their numbers. An answer can have millions of
+    /// values, so [[find_choice]] has to be quick.
     priv enums: Vec<hemolith.schema.EnumType>,
     /// Every answer has at least one column, so this is `cells.len() / columns.len()`.
     priv rows: u64,
@@ -227,11 +228,18 @@ priv fn Answer.show(a: Answer, cell: Cell) -> Shown from { a } {
 
 /// Empty if there's no such choice, which the runner has already refused.
 priv fn Answer.choice_text(a: Answer, choice: hemolith.value.EnumChoice) -> [u8] from { a } {
+    let .Some(found) = find_choice(a, choice) else { return a.held.bytes[0..0] }
+    found.text
+}
+
+/// A choice of an enum type in the answer. The choices of each are in order of their numbers.
+priv fn find_choice(a: Answer, choice: hemolith.value.EnumChoice) -> Option<view hemolith.schema.Choice> from { a } {
     for i in 0..a.enums.len() {
         if a.enums[i].number != choice.enum_type { continue }
-        for j in 0..a.enums[i].choices.len() {
-            if a.enums[i].choices[j].number == choice.choice { return a.enums[i].choices[j].text }
-        }
+        let at = a.enums[i].choices[..].partition_point { x => x.number < choice.choice }
+        let .Some(found) = a.enums[i].choices.get_view(at) else { return .None }
+        if found.number == choice.choice { return .Some(found) }
+        return .None
     }
-    a.held.bytes[0..0]
+    .None
 }

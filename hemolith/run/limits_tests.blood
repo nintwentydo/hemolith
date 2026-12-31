@@ -336,6 +336,33 @@ priv fn looks_of(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, st
     after - before - 1
 }
 
+test "comparing long values while they're sorted brings the next look at the clock closer" {
+    provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
+        let store = store_with("create table T (words text)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("words", .Text("a".repeat(100_000)))
+        assert say(store, "insert into T set words = $$words;".repeat(64), params, anything) == "changed 64 "
+        // They're all equal, so each comparison goes through both to the end. Sorting 64 rows takes at least 63.
+        let (plain, sorted) = (looks_of(store, "select words from T"), looks_of(store, "select words from T order by words"))
+        // It looks after each megabyte, and that's 11 of them.
+        let least = 63 / (ROWS_PER_LOOK * BYTES_PER_UNIT / 100_000 + 1)
+        if sorted < plain + least { dbg("$plain looks, and $sorted with a sort, not $least more") }
+        assert least == 5 && sorted >= plain + least
+    }
+}
+
+test "every choice of an enum comes out as its own text, wherever it was put" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create type Kind as enum ('m', 'z', 'a'); create table T (n int, k Kind, more enum ('y', 'x') optional)")?
+        defer MemoryStore.release(move store)
+        assert say(store, "alter type Kind add value 'b'; alter type Kind drop value 'z'; alter type Kind rename value 'a' to 'q'; alter type Kind add value 'c'", Params.new(), anything) == "changed 0 "
+        assert say(store, "insert into T set n = 1, k = 'c', more = 'x'; insert into T set n = 2, k = 'm'; insert into T set n = 3, k = 'q', more = 'y'; insert into T set n = 4, k = 'b'", Params.new(), anything) == "changed 4 "
+        assert say(store, "select k, more, list(k from T order by n) as all_of_them from T order by n", Params.new(), anything)
+            == "changed 0 k, more, all_of_them | c, x, [c, m, q, b] | m, null, [c, m, q, b] | q, y, [c, m, q, b] | b, null, [c, m, q, b]"
+    }
+}
+
 test "going past something costs work and time, even if nothing reads it" {
     provide { Ticking(new_ticks()), std.sys.Random.Fixed } {
         let store = store_with("create table Spot (n int); create table Step (a references Spot, b references Spot, from a to b); insert into Spot set n = 0;
@@ -501,6 +528,12 @@ test "every copy of a long value counts while a request is checked" {
         defer MemoryStore.release(move ruled)
         let (ruled_effort, _) = checking_effort(ruled, "insert into T set n = 1", Params.new())?
         assert ruled_effort >= rule.len()
+        // Reading a choice goes through all the choices of its type.
+        let kinds = store_with("create table T (k enum (${std.text.join(["'c$i'" for i in 0..1_600u64], ", ")}))")?
+        defer MemoryStore.release(move kinds)
+        let (once, _) = checking_effort(kinds, "select k from T where k = 'c5'", Params.new())?
+        let (often, _) = checking_effort(kinds, "select k from T where k = 'c5'${" or k = 'c5'".repeat(9)}", Params.new())?
+        assert often - once >= 9 * 1_600 / CHOICES_PER_EFFORT
         // So the places of all of them fit in 32 bits, whatever a request holds.
         assert MOST_EFFORT * (BYTES_PER_EFFORT + 1) < MOST_HELD_BYTES
     }

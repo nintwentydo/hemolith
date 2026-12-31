@@ -337,11 +337,16 @@ priv fn to_float(mut c: Checker, move f: Found) -> Found fails { Stop } {
     Found { node, kind: .Float, is_route: false, soft: .No, at: f.at }
 }
 
+/// How many choices of an enum type count as one comparison, when something looks for one of them.
+priv const CHOICES_PER_EFFORT: u64 = 16
+
 /// Reads text as the type it meets, such as a date or an enum's choice.
 priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.query.Span) -> Found fails { Stop } {
     let words = shorten(text)
     match other {
         .Enum(number) => {
+            // It goes through all of them.
+            if q.everything.enum_type(number) is .Some(e) { take_effort(mut c, e.choices.len() / CHOICES_PER_EFFORT, at)? }
             let choice = q.everything.choice(number, text) catch {
                 e => {
                     let choices = choice_names(q.everything, number)
