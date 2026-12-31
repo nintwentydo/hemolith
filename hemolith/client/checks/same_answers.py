@@ -604,11 +604,12 @@ ENDLESS = {
 }
 GIVES_UP = ("headers", "waits")     # Both clients say that there are too many of these, long before their time is up.
 ENDLESS_LIMIT = 0.5     # How long each client gets, in seconds.
-A_LITTLE = 1.0          # How much longer it can take. It may still have to look through what came before that.
+A_LITTLE = {"read": 1.0, "write": 1.0, "read_each": 3.5}     # How much longer it can take. The time that an app spends on its rows doesn't count.
+SENDS_FOR = 6.0         # When the server gives up, so a client that never looks at the time takes this long.
 
 
 class EndlessServer:
-    """Sends one of ENDLESS, for `select endless NAME`, as fast as the client takes it. After 2.5 seconds it gives up."""
+    """Sends one of ENDLESS, for `select endless NAME`, as fast as the client takes it, until SENDS_FOR is over."""
 
     def __init__(self):
         self.listener = socket.create_server(("127.0.0.1", 0), backlog=64)
@@ -621,7 +622,7 @@ class EndlessServer:
             threading.Thread(target=self.serve, args=(sock,), daemon=True).start()
 
     def serve(self, sock):
-        until = time.monotonic() + 2.5
+        until = time.monotonic() + SENDS_FOR
         try:
             with sock:
                 held = b""
@@ -668,7 +669,7 @@ def check_endless(command, folder):
                     # The Blood client can stop sooner, because it only holds so much of an answer or a row. This one holds anything.
                     if quickest < ENDLESS_LIMIT * 0.9 and kind not in GIVES_UP and who == "Python":
                         failures.append(f"{who}: a {do} stopped after {quickest:.1f} s when it got {kind} without an end, so this checks nothing: {str(found)[:300]}")
-                    if quickest < ENDLESS_LIMIT + A_LITTLE:
+                    if quickest < ENDLESS_LIMIT + A_LITTLE[do]:
                         break
                 else:
                     failures.append(f"{who}: a {do} went on for {quickest:.1f} s when it got {kind} without an end, and its limit is {ENDLESS_LIMIT} s")
