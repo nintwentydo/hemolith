@@ -14,9 +14,13 @@ pub fn words(text: str) -> Vec<str> {
     let s = Splitter.new(false)
     // A fair guess for most text, to save growing it over and over.
     s.words.reserve(text.len() / 8)
-    s.split(text)
+    let none = no_tally()
+    let _ = s.split([], mut none, text, never)
     s.words
 }
+
+/// The `give_up` of a call that always runs to the end.
+priv fn never() -> bool { false }
 
 /// A word, and how many times a text has it.
 @derive(Eq, Show)
@@ -36,14 +40,27 @@ pub fn CountedWords.words(c: CountedWords) -> [WordCount] { c.words }
 pub fn CountedWords.total(c: CountedWords) -> u64 { c.total }
 
 pub fn count_words(text: str) -> CountedWords {
-    let all = words(text)
-    let order = [Spot { start: first_bytes(all[at]), at } for at in 0..all.len()]
-    order.sort_unstable_by { (a: Spot, b: Spot) -> Ordering =>
-        // A zero at the end means the whole word is in `start`.
-        if a.start != b.start || a.start & 0xFF == 0 { a.start.cmp(b.start) } else { all[a.at].cmp(all[b.at]) }
-    }
+    count_words_until(text, never) ?? CountedWords { words: [], total: 0 }
+}
+
+/// [[count_words]] for a text that can be long. A text of 1 MiB can take half a second, so this calls
+/// `give_up` every few milliseconds, and stops with `.None` as soon as that says so.
+pub fn count_words_until(text: str, give_up: () -> bool) -> Option<CountedWords> {
+    let s = Splitter.new(false)
+    s.words.reserve(text.len() / 8)
+    let none = no_tally()
+    if !s.split([], mut none, text, give_up) { return .None }
+    let all = std.mem.take(mut s.words)
+    let order = in_order(all)
+    if give_up() { return .None }
     let counted: Vec<WordCount> = []
+    let steps: u64 = 0
     for spot in order {
+        steps += 1
+        if steps == STEPS_PER_LOOK {
+            steps = 0
+            if give_up() { return .None }
+        }
         let last = counted.len()
         if last > 0 && counted[last - 1].word == all[spot.at] {
             counted[last - 1].times += 1
@@ -51,17 +68,29 @@ pub fn count_words(text: str) -> CountedWords {
             counted.push(WordCount { word: all[spot.at].clone(), times: 1 })
         }
     }
-    CountedWords { words: move counted, total: all.len() }
+    if give_up() { return .None }
+    .Some(CountedWords { words: move counted, total: all.len() })
 }
 
 /// Where a word is, with its first bytes beside it. Most comparisons need nothing more.
 @derive(Copy)
 priv struct Spot { start: u64, at: u64 }
 
+/// Where the words are, in byte order.
+priv fn in_order(words: [str]) -> Vec<Spot> {
+    let order = [Spot { start: first_bytes(words[at]), at } for at in 0..words.len()]
+    order.sort_unstable_by { (a: Spot, b: Spot) -> Ordering =>
+        // A zero at the end means the whole word is in `start`.
+        if a.start != b.start || a.start & 0xFF == 0 { a.start.cmp(b.start) } else { words[a.at].cmp(words[b.at]) }
+    }
+    order
+}
+
 /// The first 8 bytes as one number that sorts the same way, with zeros after a shorter word. No word
 /// has a zero byte in it.
-priv fn first_bytes(word: str) -> u64 {
+priv fn first_bytes(word: view str) -> u64 {
     let bytes: [u8] = word
+    if bytes.len() >= 8 { return std.bytes.load_u64_be(bytes, 0) }
     let out: u64 = 0
     for i in 0u64..8 { out = (out << 8) | (if i < bytes.len() { bytes[i].to_u64() } else { 0 }) }
     out
@@ -76,6 +105,25 @@ pub struct Search {
     priv groups: Vec<Group>
 }
 
+/// About how many bytes it holds, apart from itself.
+pub fn Search.weight(s: Search) -> u64 {
+    let bytes = heap_bytes(s.words.cap() * std.mem.size_of<str>()) + heap_bytes(s.groups.cap() * std.mem.size_of<Group>())
+    for word in s.words { bytes += text_bytes(word.len()) }
+    for group in s.groups { bytes += heap_bytes(group.parts.cap() * std.mem.size_of<u64>()) }
+    bytes
+}
+
+/// What a list of this many bytes takes. Each one that isn't empty has a few more around it, and that's most of what a
+/// search with many short lists holds.
+priv fn heap_bytes(size: u64) -> u64 { if size == 0 { 0 } else { std.num.max(size.saturating_add(23) / 16 * 16, 32) } }
+
+/// The most that the letters of a text take besides the `str` itself, which has room for a short one. Blood rounds the rest up to
+/// a power of two, or one and a half times one.
+priv fn text_bytes(len: u64) -> u64 { if len <= INLINE { 0 } else { heap_bytes(len + len / 2) } }
+
+/// The longest text that needs no list of its own.
+priv const INLINE: u64 = 23
+
 /// One thing typed. The numbers are positions in [[Search]]'s words, in order, with no repeats.
 @derive(Eq, Ord, Show)
 priv struct Group {
@@ -85,27 +133,100 @@ priv struct Group {
     joined: Option<u64>
 }
 
+/// The most different words a search in a request can have, counting joined words and neighbouring pairs.
+pub const MAX_SEARCH_WORDS: u64 = 1_000
+
+/// The most bytes of text a search in a request can have. Working out which words are different takes more
+/// room and time than the words are worth, long before there's an answer to refuse.
+pub const MAX_SEARCH_BYTES: u64 = 65_536
+
+/// Reads what somebody typed, as [[read_search]] does. Refuses more than [[MAX_SEARCH_BYTES]] without looking
+/// at the text, and then more than [[MAX_SEARCH_WORDS]] different words. Anything that comes from a request
+/// has to use this one.
+pub fn read_request_search(text: str) -> Search fails { Error } {
+    read_request_search_until(text, never)? ?? fail Error { kind: .NoWords }
+}
+
+/// [[read_request_search]] for a text that can be long. It gives up as [[count_words_until]] does.
+pub fn read_request_search_until(text: str, give_up: () -> bool) -> Option<Search> fails { Error } {
+    if text.len() > MAX_SEARCH_BYTES { fail Error { kind: .SearchTooLong { bytes: text.len() } } }
+    let s = Splitter.new(true)
+    let none = no_tally()
+    if !s.split([], mut none, text, give_up) { return .None }
+    let found = search_of(move s)?
+    if found.words.len() > MAX_SEARCH_WORDS { fail Error { kind: .TooManyWords { found: found.words.len() } } }
+    .Some(move found)
+}
+
 /// Refuses a search with no words in it, because no row could be the right answer.
 pub fn read_search(text: str) -> Search fails { Error } {
     let s = Splitter.new(true)
-    s.split(text)
+    let none = no_tally()
+    let _ = s.split([], mut none, text, never)
+    search_of(move s)?
+}
+
+/// The search that a splitter has found, once it's been through all of what was typed.
+priv fn search_of(move from: Splitter) -> Search fails { Error } {
+    let s = move from
     if s.words.is_empty() { fail Error { kind: .NoWords } }
-    let distinct = s.words.clone()
-    distinct.sort_unstable()
-    distinct.dedup()
-    let place = [distinct.binary_search(w) ?? 0 for w in s.words]
-    // Typing something again asks for nothing more, and each repeat would cost another look at every
-    // matching row.
-    let groups: Vec<Group> = []
-    for g in s.groups {
-        let parts = [place[i] for i in g.parts]
-        parts.sort_unstable()
-        parts.dedup()
-        groups.push(Group { parts: move parts, joined: if g.joined is .Some(i) { .Some(place[i]) } else { .None } })
+    s.drop_repeats()
+    Search { words: std.mem.take(mut s.words), groups: fitted(std.mem.take(mut s.groups)) }
+}
+
+/// Keeps one of each word and one of each thing typed. Typing something again asks for nothing more, and each repeat
+/// would cost another look at every matching row.
+///
+/// Afterwards the words are in byte order, and no list has more room than it needs, apart from the one of groups.
+priv fn Splitter.drop_repeats(mut s: Splitter) {
+    let order = in_order(s.words)
+    let count: u64 = 0
+    for i in 0..order.len() { if i == 0 || s.words[order[i].at] != s.words[order[i - 1].at] { count += 1 } }
+    // Where each word goes.
+    let place = Vec.filled(s.words.len(), 0u64)
+    let kept: Vec<str> = Vec.with_capacity(count)
+    for spot in order {
+        if kept.is_empty() || kept[kept.len() - 1] != s.words[spot.at] { kept.push(std.mem.take(mut s.words[spot.at])) }
+        place[spot.at] = kept.len() - 1
     }
-    groups.sort_unstable()
-    groups.dedup()
-    Search { words: move distinct, groups: move groups }
+    s.words = move kept
+    for i in 0..s.groups.len() {
+        s.groups[i].parts = moved_to(place, s.groups[i].parts)
+        if s.groups[i].joined is .Some(at) { s.groups[i].joined = .Some(place[at]) }
+    }
+    s.groups.sort_unstable()
+    s.groups.dedup()
+    s.parts = moved_to(place, s.parts)
+}
+
+/// Where each of these words went, in order, once each.
+priv fn moved_to(place: [u64], parts: [u64]) -> Vec<u64> {
+    let out = [place[i] for i in parts]
+    out.sort_unstable()
+    out.dedup()
+    fitted(move out)
+}
+
+/// The same list with no room left over. Blood's own lists never give any back.
+priv fn fitted<T>(move list: Vec<T>) -> Vec<T> {
+    let from = move list
+    if from.cap() == from.len() { return from }
+    let out: Vec<T> = Vec.with_capacity(from.len())
+    for x in move from { out.push(move x) }
+    out
+}
+
+/// How many words and groups to collect before the first look for repeats.
+priv const FEW_WORDS: u64 = 1_024
+
+/// Drops repeats now and then, so that what's held grows with the different words and not with the length of the text.
+/// It comes before a word that's added to a search, because the words change places.
+@inline
+priv fn Splitter.make_room(mut s: Splitter) {
+    if !s.keep_groups || s.words.len() + s.groups.len() < s.tidy_at { return }
+    s.drop_repeats()
+    // Twice as many next time, so that all the looks together cost little more than the last one.
+    s.tidy_at = FEW_WORDS + 2 * (s.words.len() + s.groups.len())
 }
 
 /// The different words to look for, in byte order.
@@ -119,10 +240,47 @@ priv const KEPT: u64 = 160
 /// A long word becomes its first 160 bytes, a `0x01` byte, and 32 hex digits of its SHA-256.
 priv fn shorten(word: view str) -> str {
     if word.len() <= LONGEST { return word.to_owned() }
-    let out = word[0..word.floor_char_boundary(KEPT)].clone()
+    let out = std.text.with_capacity(KEPT + 33)
+    out.push(word[0..word.floor_char_boundary(KEPT)])
     out.push_byte(1)
     out.push(std.enc.hex_str(std.crypto.sha256(word)[0..16]))
     out
+}
+
+/// Whether [[shorten]] cut this word. Nothing else puts a `0x01` in one.
+priv fn is_cut(word: str) -> bool { word.len() > 33 && word.byte(word.len() - 33) == 1 }
+
+/// Room to split one text at a time. It grows to fit the longest one.
+pub struct Workspace {
+    priv splitter: Splitter
+    /// The text being read, without ASCII capitals.
+    priv low: Vec<u8>
+}
+
+pub fn Workspace.new() -> Workspace { Workspace { splitter: Splitter.new(false), low: [] } }
+
+/// About the most bytes it has held at once.
+pub fn Workspace.weight(w: Workspace) -> u64 { heap_bytes(w.low.cap()) + w.splitter.weight() }
+
+/// Counts the `wanted` words in a text. Gives false if it gave up. The only copy of the text is the one in `room`.
+priv fn count_in(mut room: Workspace, wanted: [str], mut tally: Tally, text: [u8], give_up: () -> bool) -> bool fails { std.Malformed } {
+    let low = std.mem.take(mut room.low)
+    low.clear()
+    // The old one goes first, so that there are never two.
+    if low.cap() < text.len() { low = [] }
+    low.reserve(text.len())
+    low.push_bytes(text)
+    for b in mut low { if b >= 'A' && b <= 'Z' { b |= 0x20 } }
+    let lower = low.into_str()?
+    let done = room.splitter.split_lower(wanted, mut tally, lower, give_up)
+    room.low = std.text.into_bytes(move lower).into_vec()
+    done
+}
+
+/// Lists a word, or only counts it.
+@inline
+priv fn put_word(mut words: Vec<str>, wanted: [str], mut tally: Tally, word: view str) {
+    if tally.on { count_word(wanted, mut tally, word) } else { words.push(shorten(word)) }
 }
 
 /// What each byte of a text does.
@@ -142,6 +300,9 @@ priv fn byte_table() -> [Byte; 256] {
 }
 
 /// Words joined by joiners make a chain. A chain is one thing typed.
+///
+/// Every function that goes through a text is also given a [[Tally]], and the words it's for. If it's on, those words are
+/// counted and none are listed. It can't keep groups as well.
 priv struct Splitter {
     words: Vec<str>
     known: Known
@@ -154,18 +315,59 @@ priv struct Splitter {
     keep_groups: bool
     groups: Vec<Group>
     parts: Vec<u64>
+    /// How many words and groups to have before [[Splitter.make_room]] looks for repeats.
+    tidy_at: u64
+    /// Steps until `give_up` is asked again.
+    steps: u64
+    /// It gave up part way, so nothing it holds means anything.
+    cut: bool
+    /// Room for marks to be put in order.
+    marks: Vec<Scalar>
+    longest_run: u64
+    /// Of the runs that [[composed_with]] had to copy.
+    longest_copy: u64
+    longest_chain: u64
 }
 
 priv fn Splitter.new(keep_groups: bool) -> Splitter {
-    Splitter { words: [], known: Known { slots: [] }, run: Run { letters: "" }, chain: "", runs: 0, spaced: true, keep_groups, groups: [], parts: [] }
+    Splitter { words: [], known: Known { slots: [] }, run: Run { letters: "" }, chain: "", runs: 0, spaced: true, keep_groups, groups: [], parts: [], tidy_at: FEW_WORDS, steps: 0, cut: false, marks: [], longest_run: 0, longest_copy: 0, longest_chain: 0 }
 }
 
-priv fn Splitter.split(mut s: Splitter, text: str) {
-    // Doing ASCII case first means an ASCII word is simply a slice of this.
-    let low = std.text.ascii_lower_str(text)
+/// About the most bytes that its buffers have held at once. Marks are copied while they're put in order.
+priv fn Splitter.weight(s: Splitter) -> u64 {
+    let marks = s.marks.cap() * std.mem.size_of<Scalar>()
+    s.known.slots.len() * std.mem.size_of<Slot>() + grown_bytes(s.longest_run) + s.longest_copy + grown_bytes(s.longest_chain) + 2 * marks
+}
+
+/// The most that a text takes if it was made a piece at a time, because its room doubles.
+priv fn grown_bytes(len: u64) -> u64 { if len <= INLINE { 0 } else { len.saturating_mul(2) } }
+
+/// How many letters or words go by before `give_up` is asked. A letter takes up to a microsecond.
+priv const STEPS_PER_LOOK: u64 = 2_048
+
+/// Whether to stop now.
+@inline
+priv fn Splitter.look(mut s: Splitter, give_up: () -> bool) -> bool {
+    if s.steps > 0 {
+        s.steps -= 1
+        return false
+    }
+    s.steps = STEPS_PER_LOOK
+    // Once it has given up, it stays that way, whatever `give_up` says next.
+    if give_up() { s.cut = true }
+    s.cut
+}
+
+/// Finds every word. Gives false if it gave up.
+priv fn Splitter.split(mut s: Splitter, wanted: [str], mut tally: Tally, text: str, give_up: () -> bool) -> bool { s.split_lower(wanted, mut tally, std.text.ascii_lower_str(text), give_up) }
+
+/// [[Splitter.split]] for a text with no ASCII capitals. That way, an ASCII word is simply a slice of it.
+priv fn Splitter.split_lower(mut s: Splitter, wanted: [str], mut tally: Tally, low: str, give_up: () -> bool) -> bool {
+    if s.cut { s.start_again() }
     let bytes: [u8] = low
     let at: u64 = 0
     while at < bytes.len() {
+        if s.look(give_up) { return false }
         match BYTES[bytes[at].to_u64()] {
             .Letter => {
                 let end = at + 1
@@ -173,7 +375,7 @@ priv fn Splitter.split(mut s: Splitter, text: str) {
                 // Anything outside ASCII on either side could belong to the same word.
                 if s.run.letters.is_empty() && (end == bytes.len() || bytes[end] < 128) {
                     let joiner = end < bytes.len() && BYTES[bytes[end].to_u64()] == .Joins
-                    s.add_ascii(low[at..end], joiner)
+                    s.add_ascii(wanted, mut tally, low[at..end], joiner)
                     at = end + 1
                 } else {
                     push_ascii(mut s.run, low[at..end])
@@ -185,45 +387,66 @@ priv fn Splitter.split(mut s: Splitter, text: str) {
                 at += next.len
                 match look_up(mut s.known, next.c) {
                     .Ignored => {},
-                    .Joins => s.end_run(true),
-                    .Ends => s.end_run(false),
+                    .Joins => s.end_run(wanted, mut tally, true, give_up),
+                    .Ends => s.end_run(wanted, mut tally, false, give_up),
                     .Settled => push_settled(mut s.run, next.c),
                     .Becomes(f) => push_done(mut s.run, f),
                     .Folds => push_folded(mut s.run, next.c),
                 }
             },
             .Joins => {
-                s.end_run(true)
+                s.end_run(wanted, mut tally, true, give_up)
                 at += 1
             },
             .Ends => {
-                s.end_run(false)
+                s.end_run(wanted, mut tally, false, give_up)
                 at += 1
             },
         }
+        if s.cut { return false }
     }
-    s.end_run(false)
+    s.end_run(wanted, mut tally, false, give_up)
+    !s.cut
+}
+
+/// Forgets a text that it gave up on.
+priv fn Splitter.start_again(mut s: Splitter) {
+    s.cut = false
+    s.run = Run { letters: "" }
+    s.chain.clear()
+    s.runs = 0
+    s.spaced = true
+    s.words.clear()
+    s.groups.clear()
+    s.parts.clear()
 }
 
 /// Adds a whole ASCII word and deals with whatever byte came after it.
 @inline
-priv fn Splitter.add_ascii(mut s: Splitter, word: view str, joiner: bool) {
+priv fn Splitter.add_ascii(mut s: Splitter, wanted: [str], mut tally: Tally, word: view str, joiner: bool) {
+    s.make_room()
     if s.keep_groups { s.parts.push(s.words.len()) }
-    s.words.push(shorten(word))
+    put_word(mut s.words, wanted, mut tally, word)
     if joiner || s.runs > 0 { s.chain.push(word) }
     s.runs += 1
-    if !joiner { s.end_chain() }
+    if !joiner { s.end_chain(wanted, mut tally) }
 }
 
 /// Ends the word being collected, at a joiner or at anything else.
-priv fn Splitter.end_run(mut s: Splitter, joiner: bool) {
+priv fn Splitter.end_run(mut s: Splitter, wanted: [str], mut tally: Tally, joiner: bool, give_up: () -> bool) {
+    s.longest_run = std.num.max(s.longest_run, s.run.letters.len())
     if s.run.unsettled {
-        s.run.letters = composed(s.run.letters)
+        s.longest_copy = std.num.max(s.longest_copy, s.run.letters.len())
+        s.run.letters = composed_with(mut s.marks, s.run.letters, give_up) ?? {
+            s.cut = true
+            return
+        }
         s.run.unsettled = false
     }
     let empty = s.run.letters.is_empty()
     if !empty {
-        if s.run.unspaced { s.add_unspaced() } else { s.add_part(0, s.run.letters.len()) }
+        if s.run.unspaced { s.add_unspaced(wanted, mut tally, give_up) } else { s.add_part(wanted, mut tally, 0, s.run.letters.len()) }
+        if s.cut { return }
         if joiner || s.runs > 0 { s.chain.push(s.run.letters) }
         s.runs += 1
         s.run.letters.clear()
@@ -231,65 +454,95 @@ priv fn Splitter.end_run(mut s: Splitter, joiner: bool) {
         s.run.unspaced = false
     }
     // A second joiner in a row ends the chain, like anything else.
-    if (!joiner || empty) && s.runs > 0 { s.end_chain() }
+    if (!joiner || empty) && s.runs > 0 { s.end_chain(wanted, mut tally) }
 }
 
-priv fn Splitter.end_chain(mut s: Splitter) {
+priv fn Splitter.end_chain(mut s: Splitter, wanted: [str], mut tally: Tally) {
     let joined: Option<u64> = .None
     if s.runs > 1 && s.spaced {
+        s.make_room()
         joined = .Some(s.words.len())
-        s.words.push(shorten(s.chain))
+        put_word(mut s.words, wanted, mut tally, s.chain)
     }
     if s.keep_groups { s.groups.push(Group { parts: std.mem.take(mut s.parts), joined }) }
-    if !s.chain.is_empty() { s.chain.clear() }
+    if !s.chain.is_empty() {
+        s.longest_chain = std.num.max(s.longest_chain, s.chain.len())
+        s.chain.clear()
+    }
     s.runs = 0
     s.spaced = true
 }
 
 /// Adds the run's letters from byte `from` up to `to` as one word that a match needs.
 @inline
-priv fn Splitter.add_part(mut s: Splitter, from: u64, to: u64) {
+priv fn Splitter.add_part(mut s: Splitter, wanted: [str], mut tally: Tally, from: u64, to: u64) {
+    s.make_room()
     if s.keep_groups { s.parts.push(s.words.len()) }
-    s.words.push(shorten(s.run.letters[from..to]))
+    put_word(mut s.words, wanted, mut tally, s.run.letters[from..to])
 }
 
 /// Splits a run with unspaced letters into stretches of one kind. `東京2020` is two stretches.
-priv fn Splitter.add_unspaced(mut s: Splitter) {
+priv fn Splitter.add_unspaced(mut s: Splitter, wanted: [str], mut tally: Tally, give_up: () -> bool) {
     let size = s.run.letters.len()
     let from: u64 = 0
     let first = std.text.decode_char(s.run.letters, 0)
     let unspaced = is_unspaced(first.c)
-    // Where each letter of an unspaced stretch starts. Its marks go with it.
-    let starts: Vec<u64> = [0]
+    if unspaced { s.spaced = false }
+    // The last letter of an unspaced stretch so far, and how many it has. A letter's marks go with it.
+    let (last, count): (u64, u64) = (0, 1)
     let at = first.len
     while at < size {
+        if s.look(give_up) { return }
         let next = std.text.decode_char(s.run.letters, at)
         let same = is_unspaced(next.c) == unspaced
         let mark = is_known_mark(mut s.known, next.c)
         if !same && !mark {
-            s.add_stretch(from, at, unspaced, starts)
+            s.end_stretch(wanted, mut tally, from, last, at, unspaced && count > 1, give_up)
+            if s.cut { return }
             from = at
             unspaced = !unspaced
-            starts.clear()
-            starts.push(at)
+            if unspaced { s.spaced = false }
+            last = at
+            count = 1
         } else if unspaced && !mark {
-            starts.push(at)
+            s.make_room()
+            put_word(mut s.words, wanted, mut tally, s.run.letters[last..at])
+            last = at
+            count += 1
         }
         at += next.len
     }
-    s.add_stretch(from, size, unspaced, starts)
+    s.end_stretch(wanted, mut tally, from, last, size, unspaced && count > 1, give_up)
 }
 
-priv fn Splitter.add_stretch(mut s: Splitter, from: u64, to: u64, unspaced: bool, starts: [u64]) {
-    if !unspaced || starts.len() == 1 {
-        if unspaced { s.spaced = false }
-        s.add_part(from, to)
+/// Adds what's left of a stretch. If it has `pairs`, the letters before `last` are words already.
+priv fn Splitter.end_stretch(mut s: Splitter, wanted: [str], mut tally: Tally, from: u64, last: u64, to: u64, pairs: bool, give_up: () -> bool) {
+    if !pairs {
+        s.add_part(wanted, mut tally, from, to)
         return
     }
-    s.spaced = false
-    let count = starts.len()
-    for i in 0..count {
-        s.words.push(shorten(s.run.letters[starts[i]..if i + 1 < count { starts[i + 1] } else { to }]))
+    s.make_room()
+    put_word(mut s.words, wanted, mut tally, s.run.letters[last..to])
+    // The pairs come after all the letters, so this goes through them again. Keeping where each one starts would take
+    // several times as much memory as the text.
+    let start = from
+    let middle = s.letter_end(start, to, give_up)
+    while middle < to && !s.cut {
+        let end = s.letter_end(middle, to, give_up)
+        if s.cut { return }
+        s.add_part(wanted, mut tally, start, end)
+        start = middle
+        middle = end
     }
-    for i in 0..count - 1 { s.add_part(starts[i], if i + 2 < count { starts[i + 2] } else { to }) }
+}
+
+/// Where the letter at `at` ends, with its marks.
+priv fn Splitter.letter_end(mut s: Splitter, at: u64, to: u64, give_up: () -> bool) -> u64 {
+    let end = at + std.text.decode_char(s.run.letters, at).len
+    while !s.look(give_up) && end < to {
+        let next = std.text.decode_char(s.run.letters, end)
+        if !is_known_mark(mut s.known, next.c) { break }
+        end += next.len
+    }
+    end
 }

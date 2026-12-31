@@ -1,0 +1,325 @@
+/// Searches and text indexes when the storage fails, someone stops the request, or its time runs out.
+///
+/// A long text or a long vector is far more work than a row, so counting rows isn't enough. Some tests here stop
+/// a request at every look it takes at the clock, and check that it looks often enough.
+namespace hemolith.run
+
+/// Every op that a request with searches uses.
+priv const SEARCHING_OPS: [TablesOp; 20] = [.Structure, .Scan, .Get, .Find, .NumberOf, .Range, .Links, .Targets, .TextEntry, .TextEntries, .TextRange, .Begin, .Earlier, .Insert, .Update, .Delete, .Restructure, .Finish, .KeepRefusal, .Settle]
+
+priv const SEARCHED_ROWS: str = "
+    insert into Writer set name = 'w1', bio = 'a quick fox'; insert into Writer set name = 'w2', bio = 'SKU-1042';
+    insert into Page set code = 1, title = 'one', body = 'fox dog', writer = one(Writer where name = 'w1');
+    insert into Page set code = 2, title = 'two', body = 'fox fox', writer = one(Writer where name = 'w2');
+    insert into Page set code = 3, title = 'three', body = 'cat';
+    insert into Page set code = 4, title = 'four', body = 'cat, bird and others: other';
+    insert into Page set code = 5, title = 'five'; $MORE_ROWS"
+
+/// Enough other rows that an index is less work than reading them all. One word is in most of them, so a search
+/// for it together with a rare one looks it up row by row.
+priv const MORE_ROWS: str = "
+    insert into Page set code = 11, title = 'more', body = 'other words'; insert into Page set code = 12, title = 'more', body = 'other words';
+    insert into Page set code = 13, title = 'more', body = 'other words'; insert into Page set code = 14, title = 'more', body = 'other words';
+    insert into Page set code = 15, title = 'more', body = 'other words'; insert into Page set code = 16, title = 'more', body = 'other words';
+    insert into Page set code = 17, title = 'more', body = 'other words'; insert into Page set code = 18, title = 'more', body = 'other words';
+    insert into Page set code = 19, title = 'more', body = 'other words'; insert into Page set code = 20, title = 'more', body = 'other words';
+    insert into Page set code = 21, title = 'more', body = 'other words'; insert into Page set code = 22, title = 'more', body = 'other words';
+    insert into Page set code = 23, title = 'more', body = 'other words'; insert into Page set code = 24, title = 'more', body = 'other words';
+    insert into Page set code = 25, title = 'more', body = 'other words'; insert into Page set code = 26, title = 'more', body = 'other words';
+    insert into Page set code = 27, title = 'more', body = 'other words'; insert into Page set code = 28, title = 'more', body = 'other words';
+    insert into Page set code = 29, title = 'more', body = 'other words'; insert into Page set code = 30, title = 'more', body = 'other words'"
+
+priv const SEARCHING_WRITE: str = "
+    insert into Page set code = 6, title = 'six', body = 'dog and fox', writer = one(Writer where name = 'w2');
+    update Page set body = 'a bird' where matches_all(body, 'bird other');
+    delete from Writer where matches(bio, 'quick');
+    create text index titles on Page (title);
+    select code, score(body, 'fox dog') as a, score(title, 'six') as b from Page where matches(body, 'fox') order by a desc"
+
+priv const SEARCHING_READ: str = "select code, score(body, 'fox dog') as a from Page where matches_all(body, 'fox dog') or matches(writer.bio, 'sku') order by a desc"
+
+test "a search or a change to an index can fail at any call to the storage, and leaves nothing" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        fail_searches(watch)?
+    }
+}
+
+priv fn fail_searches(watch: TablesWatch) needs { std.sys.Random } fails { ReadError, hemolith.search.Error } {
+    provide { WatchClock(watch) } {
+        let tried: u64 = 0
+        for text in [SEARCHING_WRITE.clone(), SEARCHING_READ.clone()] {
+            let counts: Vec<(TablesOp, u64)> = []
+            let whole = ""
+            {
+                let store = store_with("$PAGES$SEARCHED_ROWS")?
+                defer MemoryStore.release(move store)
+                reset_watch(watch)
+                whole = send_cut(store, watch, text, .None)
+                counts = [(op, calls_of(watch, op)) for op in SEARCHING_OPS]
+            }
+            if whole.contains(":") { dbg("Uncut: $whole") }
+            assert !whole.contains(":")
+            for (op, calls) in counts {
+                for nth in 1..=calls {
+                    for way in 0..3u64 {
+                        let store = store_with("$PAGES$SEARCHED_ROWS")?
+                        defer MemoryStore.release(move store)
+                        let before = saved_rows(store, ["Page", "Writer"])?
+                        reset_watch(watch)
+                        let code: str = match way {
+                            0 => "torn",
+                            1 => "stopped",
+                            _ => "time_limit",
+                        }
+                        match way {
+                            0 => fail_change(watch, op, nth, .Failed(ReadError { code: "torn", at: 4 })),
+                            1 => cut_short_at(watch, op, nth, .Stopped),
+                            _ => cut_short_at(watch, op, nth, .OutOfTime),
+                        }
+                        let said = send_cut(store, watch, text, .None)
+                        tried += 1
+                        // Once it's saved, nothing undoes it.
+                        if op is .Settle { continue }
+                        // A short read can be done before it next looks at the clock.
+                        if !(text == SEARCHING_WRITE) && way == 2 && said == whole { continue }
+                        if said != "nothing changed: $code" { dbg("$op $nth, $code: $said") }
+                        assert said == "nothing changed: $code"
+                        assert saved_rows(store, ["Page", "Writer"])? == before
+                        assert check_text_indexes(store)? > 20
+                        reset_watch(watch)
+                        assert send_cut(store, watch, text, .None) == whole
+                        let _ = check_text_indexes(store)?
+                    }
+                }
+            }
+            if text == SEARCHING_WRITE {
+                for (op, calls) in counts { if op is .TextEntry | .TextEntries | .TextRange { assert calls > 0 } }
+            }
+        }
+        assert tried > 100
+    }
+}
+
+// --- Stopping at every look ---
+
+/// A clock that counts how often someone looks at it. At one of those looks, the request is stopped or out of
+/// time.
+priv layer CountedLooks(looks: std.sync.Atomic<u64>, at: u64, by_flag: bool, stop: std.sync.Atomic<bool>): std.sys.Clock {
+    fn now() -> u64 {
+        let nth = looks.fetch_add(1, .Relaxed) + 1
+        if nth < at { return 1 }
+        if !by_flag { return LOOKS_UP }
+        set_flag(stop, true)
+        1
+    }
+    fn wall() -> std.time.Timestamp { std.time.Timestamp { ns: 1_798_675_200_000_000_000 } }
+    fn zone_offset(_t: std.time.Timestamp) -> i64 fails { std.sys.IoError } { 0 }
+    fn sleep(_d: std.time.Duration) { () }
+}
+
+priv const LOOKS_UP: u64 = 1_000_000
+
+/// Sends a request that has to give up at its look number `at`, and says how often it looked.
+priv fn send_looking(store: MemoryStore, text: str, params: Params, at: u64, by_flag: bool) -> (str, u64) needs { std.sys.Random } {
+    let looks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let said = ask_with_looks(store, text, params, looks, at, by_flag, stop)
+    (said, looks.load(.Relaxed))
+}
+
+// Blood doesn't let a layer borrow an atomic from the function that provides it.
+priv fn ask_with_looks(store: MemoryStore, text: str, params: Params, looks: std.sync.Atomic<u64>, at: u64, by_flag: bool, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
+    provide { CountedLooks(looks, at, by_flag, stop) } { ask_looking(store, text, params, stop) }
+}
+
+priv fn ask_looking(store: MemoryStore, text: str, params: Params, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let known = Structure.unknown()
+    let q = Question { request, text, params, now: 0, limits: Limits { until: .Some(LOOKS_UP), memory: 1_000_000_000, ..PLENTY }, stop: .Some(stop) }
+    let done: Result<str, Error> = provide { Tables.InMemory(store) } {
+        if changes_anything(request) {
+            match (try change_request(q, mut known, anything) { move done => .Some(done_text(done)) }) {
+                .Ok(words) => .Ok(words),
+                .Err(e) => .Err(e),
+            }
+        } else {
+            match (try read_request(q, mut known, anything)) {
+                .Ok(a) => .Ok(answer_text(a)),
+                .Err(e) => .Err(e),
+            }
+        }
+    }
+    match done {
+        .Ok(words) => words,
+        .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+    }
+}
+
+/// What a request says within these limits, and how often it looks at the clock.
+priv fn looks_within(store: MemoryStore, text: str, limits: Limits) -> (str, u64) needs { std.sys.Random } {
+    let looks = std.sync.Atomic.new(0u64)
+    let stop = std.sync.Atomic.new(false)
+    let said = limited_with_looks(store, text, limits, looks, stop)
+    (said, looks.load(.Relaxed))
+}
+
+priv fn limited_with_looks(store: MemoryStore, text: str, limits: Limits, looks: std.sync.Atomic<u64>, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Random } {
+    provide { CountedLooks(looks, std.u64.MAX, false, stop) } { limited(store, text, limits) }
+}
+
+/// Splitting a long text looks at the clock again and again, so a request that hardly looks hasn't split one.
+test "a text that a request can't pay for is never split" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (t text); create text index on T (t)")?
+        defer MemoryStore.release(move store)
+        assert say(store, "insert into T set t = $$p", with_param(.Text(filled_with("\u{6771}", 900_000))), anything) == "changed 1 "
+        for text in ["select matches(t, 'x') as a from T", "select matches_all(t, 'x') as a from T", "select score(t, 'x') as a from T"] {
+            let work = work_needed(store, text, Params.new())
+            let (whole, all) = looks_within(store, text, Limits { work, until: .Some(LOOKS_UP), ..PLENTY })
+            let (short, few) = looks_within(store, text, Limits { work: work / 2, until: .Some(LOOKS_UP), ..PLENTY })
+            if !whole.contains(" | ") || !short.starts_with("work_limit") || few * 10 > all { dbg("$text: $whole after $all looks, and $short after $few") }
+            assert whole.contains(" | ") && short.starts_with("work_limit") && all >= 30 && few * 10 <= all
+        }
+    }
+}
+
+/// Stops a request at each of its looks, one after the other, and then lets it finish. It has to look at least
+/// `least` times. That's close to how often it does now, so that losing the looks in any one loop shows.
+priv fn stop_at_every_look(setup: str, params: Params, text: str, least: u64) needs { std.sys.Random, std.sys.Clock } fails { ReadError, hemolith.search.Error } {
+    for by_flag in [true, false] {
+        let store = MemoryStore.new()?
+        defer MemoryStore.release(move store)
+        assert say_with_room(store, setup, params).starts_with("changed")
+        let schema = store.schema()
+        let tables: Vec<str> = [t.name.clone() for t in schema.tables()]
+        let before = saved_rows(store, tables)?
+        let entries = check_text_indexes(store)?
+        let at: u64 = 1
+        while true {
+            let (said, looked) = send_looking(store, text, params, at, by_flag)
+            if looked < at {
+                assert !said.starts_with("nothing changed") && !said.starts_with("nobody") && !said.starts_with("not read")
+                if looked < least { dbg("${shorten(text)} looked $looked times, and $least is the least that's fine") }
+                assert looked >= least
+                break
+            }
+            let wanted = "nothing changed: ${if by_flag { "stopped" } else { "time_limit" }}"
+            if said != wanted { dbg("${shorten(text)} at look $at of $looked: $said") }
+            assert said == wanted
+            // It doesn't go on for long.
+            assert looked - at <= 3
+            assert saved_rows(store, tables)? == before
+            assert check_text_indexes(store)? == entries
+            // The last looks are the slowest to get to, so there are fewer of them.
+            at += 1 + at / 6
+        }
+        let _ = check_text_indexes(store)?
+    }
+}
+
+priv fn say_with_room(store: MemoryStore, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    match (try send(store, request, text, params, Limits { memory: 1_000_000_000, ..PLENTY }, anything)) {
+        .Ok(done) => done_text(done),
+        .Err(e) => error_text(e),
+    }
+}
+
+/// A text of about `size` bytes, with a different word every few letters.
+priv fn many_words(size: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    while out.len() < size {
+        out.push("w$i ")
+        i += 1
+    }
+    out
+}
+
+priv fn long_vector(length: u64, first: u64) -> str { "[${std.text.join([if i == 0 { "$first" } else { "${i % 7}.5" } for i in 0..length], ",")}]" }
+
+priv fn times_over(count: u64, one: str) -> str { std.text.join([one.clone() for _ in 0..count], ";") }
+
+test "comparing long vectors stops at any look, and it looks every few vectors" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params = Params.new()
+        params.set("v", .Text(long_vector(4_096, 1)))
+        params.set("w", .Text(long_vector(4_096, 5)))
+        let setup = "create table T (v vector(4096) optional); ${times_over(48, "insert into T set v = $$v")}"
+        // Four of these are 1,024 units of work. Counted as rows, they would never get one look.
+        stop_at_every_look(setup, params, "select count(*) as n from T where distance(v, $$w) < 0.5", 12)?
+        stop_at_every_look(setup, params, "select v is null as m from T order by distance(v, $$w) limit 1", 12)?
+        stop_at_every_look(setup, params, "update T set v = null where distance(v, $$w) < 0.5", 12)?
+    }
+}
+
+test "splitting long texts stops at any look, and it looks inside each text" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params = Params.new()
+        params.set("t", .Text(many_words(40_000)))
+        // Each text has about 7,000 words, and there's a look every 2,048.
+        let setup = "create table T (t text); create text index on T (t); ${times_over(4, "insert into T set t = $$t")}"
+        stop_at_every_look(setup, params, "select count(*) as n from T where not matches(t, 'w1 w9000')", 16)?
+        stop_at_every_look(setup, params, "select matches_all(t, 'w1 w2') as m, score(t, 'w3') as s from T order by s desc", 32)?
+    }
+}
+
+@tag("slow")
+test "reading the entries of common words stops at any look" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (t text optional); create text index on T (t); ${times_over(2_500, "insert into T set t = 'fox'")}"
+        stop_at_every_look(setup, Params.new(), "select count(*) as n from T where matches(t, 'fox')", 5)?
+    }
+}
+
+test "building a text index stops at any look, and nothing is left of it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params = Params.new()
+        params.set("t", .Text(many_words(40_000)))
+        let long = "create table T (t text); create table U (t text); create text index on U (t); insert into U set t = 'x'; ${times_over(4, "insert into T set t = $$t")}"
+        stop_at_every_look(long, params, "create text index on T (t)", 72)?
+        let short = "create table T (t text); ${times_over(4_000, "insert into T set t = 'a b'")}"
+        stop_at_every_look(short, params, "create text index on T (t)", 8)?
+    }
+}
+
+test "changing the words of a row stops at any look, and the old words are still there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params = Params.new()
+        params.set("t", .Text(many_words(60_000)))
+        params.set("u", .Text(many_words(50_000).replace("w", "v")))
+        let setup = "create table T (n int, t text optional); create text index on T (t); insert into T set n = 1, t = $$t; insert into T set n = 2, t = 'fox'"
+        stop_at_every_look(setup, params, "update T set t = $$u where n = 1", 44)?
+        stop_at_every_look(setup, params, "insert into T set n = 3, t = $$u; update T set t = 'dog' where n = 2; delete from T where n = 1", 57)?
+        // An undo goes through everything that was done to the same row.
+        stop_at_every_look(setup, params, "update T set t = 'dog' where n = 2; update T set t = 'cat' where n = 2; update T set t = $$u where n = 2", 48)?
+    }
+}
+
+test "splitting a long search stops while the request is still being checked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let params = Params.new()
+        params.set("t", .Text("a ".repeat(32_768)))
+        // As long as a search can be: about 32,000 words, and a look every 2,048.
+        stop_at_every_look("create table T (t text); create text index on T (t); insert into T set t = 'a'", params, "select count(*) as n from T where matches(t, $$t)", 16)?
+        stop_at_every_look("create table T (t text); create text index on T (t); insert into T set t = 'a'", params, "delete from T where matches(t, $$t)", 16)?
+    }
+}
+
+test "many functions with the same words stop at any look, though the text is only split once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (t text); create text index on T (t); insert into T set t = $$t"
+        // Each function has to see that it's still the same text, which is 256 MiB to compare in all.
+        let params = Params.new()
+        // One word, so that splitting it hardly looks at all.
+        params.set("t", .Text(filled_with("w", 262_144)))
+        stop_at_every_look(setup, params, "select ${std.text.join(["matches(t, 'x')" for _ in 0..1_000], " or ")} as m from T", 15)?
+        // Here it's the words that take the time, a million in all.
+        params.set("t", .Text("short"))
+        params.set("w", .Text(std.text.join(["w$i" for i in 0u64..1_000], " ")))
+        stop_at_every_look(setup, params, "select ${std.text.join(["matches(t, $$w)" for _ in 0..1_000], " or ")} as m from T", 15)?
+        stop_at_every_look(setup, params, "select ${std.text.join(["score(t, $$w) > 0" for _ in 0..1_000], " or ")} as s from T", 15)?
+    }
+}

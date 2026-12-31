@@ -92,7 +92,7 @@ priv fn delete_some(schema: hemolith.schema.Schema, table: str, ids: [u64], cuto
     let numbers: Vec<u64> = []
     for id in ids { if (hemolith.run.Rows.number_of(t, uid(id)) catch { e => fail read_refusal(e) }) is .Some(n) { numbers.push(n) } }
     let cleared: Vec<hemolith.run.RowAt> = []
-    let _ = hemolith.run.Changes.delete(t, numbers, 1000, cutoff, mut cleared)?
+    let _ = hemolith.run.Changes.delete(t, numbers, 1000, cutoff, mut cleared, mut [])?
 }
 
 /// One whole request, as a server would do it, up to where it's told that it worked.
@@ -290,7 +290,7 @@ priv fn looks_at_hub(db: Database, w: Watch, cut_at: u64, by_time: bool) -> (u64
         begin_now()?
         cut_at_look(w, 0, false)
         let cleared: Vec<hemolith.run.RowAt> = []
-        let _ = hemolith.run.Changes.delete(number_of_table(m.schema(), "P"), [1], 1_000_000, cutoff_of(w), mut cleared)?
+        let _ = hemolith.run.Changes.delete(number_of_table(m.schema(), "P"), [1], 1_000_000, cutoff_of(w), mut cleared, mut [])?
         let deleting = count_in(w.looks)
         cut_at_look(w, cut_at, by_time)
         let done = try hemolith.run.Changes.finish(.None, cutoff_of(w))
@@ -560,15 +560,15 @@ priv fn looks_in(m: view Moment, w: Watch, part: Long) -> (u64, u64, str) needs 
                 least = LONG
             },
             .Gone => {
-                // `finish` doesn't look for rows in the way in an index that's empty.
+                // A delete doesn't look for rows in the way in an index that's empty.
                 let _ = put_row(schema, "P", 1, [])?
                 let _ = put_row(schema, "Hard", 1, [("p", ref_to(p, 1))])?
                 cut_at_look(w, 0, false)
                 delete_some(schema, "P", ids, cutoff_of(w))?
                 made = count_in(w.looks)
-                // It reads each row, follows its links, takes it out, and looks for references to clear. Then `finish` notes which table each
-                // one was in, and looks for rows in its way.
-                least = LONG * 6
+                // It reads each row, follows its links, takes it out, and looks for references to clear. Then it notes which table each one was in,
+                // and looks for rows in its way. `finish` only finds that there were none.
+                least = LONG * 7
             },
             .Cleared => {
                 let _ = put_row(schema, "P", 2, [])?
@@ -624,9 +624,9 @@ test "stopping: every long part of a request looks at each row, or each tree it 
 
 priv fn with_look_at_each(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { look_at_each(w)? } }
 
-/// How often `finish` looks after a delete of `LONG` rows that nothing points at. `with_target` deletes one more row, which many other
-/// references could point at.
-priv fn looks_at_strangers(db: Database, w: Watch, with_target: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+/// How often a delete of `LONG` rows looks, and `finish` after it. Nothing points at the rows. `could_be` says whether they're from the table that
+/// many references could point at.
+priv fn looks_at_strangers(db: Database, w: Watch, could_be: bool) -> (u64, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
     let s = db.open_session()?
     defer s.close()
     let m = s.start()?
@@ -634,14 +634,65 @@ priv fn looks_at_strangers(db: Database, w: Watch, with_target: bool) -> u64 nee
     let schema = m.schema()
     provide { Tables.Stored(m) } {
         begin_now()?
-        let from: u64 = if with_target { 5000 } else { 1000 }
+        let table = if could_be { "P" } else { "Loose" }
         let numbers: Vec<u64> = []
-        for i in 1..=LONG { numbers.push(put_row(schema, "Loose", from + i, [])?) }
-        let _ = remove(schema, "Loose", numbers, LONG)?
-        if with_target { let _ = remove(schema, "P", [2], 1)? }
+        for i in 1..=LONG { numbers.push(put_row(schema, table, 5000 + i, [])?) }
+        cut_at_look(w, 0, false)
+        let _ = hemolith.run.Changes.delete(number_of_table(schema, table), numbers, LONG, cutoff_of(w), mut [], mut [])?
+        let in_delete = count_in(w.looks)
+        cut_at_look(w, 0, false)
+        hemolith.run.Changes.finish(.None, cutoff_of(w))?
+        (in_delete, count_in(w.looks))
+    }
+}
+
+/// How often `finish` looks after `LONG` rows went while something pointed at each, and then that went too. If there's `another`, so did a row
+/// that each of the many references pointed at, and none of those can point at the rest.
+priv fn looks_at_noted(db: Database, w: Watch, another: bool) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    let (p, held) = (number_of_table(schema, "P"), number_of_table(schema, "Held"))
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let first: u64 = if another { 20_000 } else { 10_000 }
+        let (rows, users): (Vec<u64>, Vec<u64>) = ([], [])
+        for i in first..first + LONG {
+            rows.push(put_row(schema, "Held", i, [])?)
+            users.push(put_row(schema, "User", i, [("of", ref_to(held, i))])?)
+        }
+        let _ = remove(schema, "Held", rows, LONG)?
+        let _ = remove(schema, "User", users, LONG)?
+        if another {
+            let row = put_row(schema, "P", first, [])?
+            let user = put_row(schema, "C", first, [("r$i", ref_to(p, first)) for i in 1..=STRANGERS])?
+            let _ = remove(schema, "P", [row], 1)?
+            let _ = remove(schema, "C", [user], 1)?
+        }
         cut_at_look(w, 0, false)
         hemolith.run.Changes.finish(.None, cutoff_of(w))?
         count_in(w.looks)
+    }
+}
+
+/// How often a delete of one row looks that takes `LONG` rows of another table with it. Many references could point at the one, and none at the rest.
+priv fn looks_at_parts(db: Database, w: Watch) -> u64 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let whole = put_row(schema, "P", 30_000, [])?
+        for i in 1..=LONG { let _ = put_row(schema, "Part", i, [("whole", ref_to(number_of_table(schema, "P"), 30_000))])? }
+        cut_at_look(w, 0, false)
+        assert hemolith.run.Changes.delete(number_of_table(schema, "P"), [whole], LONG + 1, cutoff_of(w), mut [], mut [])? == LONG + 1
+        let looks = count_in(w.looks)
+        hemolith.run.Changes.undo()
+        looks
     }
 }
 
@@ -649,7 +700,8 @@ priv const STRANGERS: u64 = 20
 
 priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let fields = [ref_field("r$i", ["P"], .Restrict) for i in 1..=STRANGERS]
-    let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Loose", [int_field("n")], [], .None), new_table("C", fields, [], .None)])?
+    let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("Loose", [int_field("n")], [], .None), new_table("C", fields, [], .None),
+        new_table("Held", [int_field("n")], [], .None), new_table("User", [ref_field("of", ["Held"], .Restrict)], [], .None), new_table("Part", [ref_field("whole", ["P"], .Cascade)], [], .None)])?
     defer db.close()
     {
         let s = db.open_session()?
@@ -662,19 +714,33 @@ priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys
             for i in 1u64..=2 { let _ = put_row(m.schema(), "P", i, [])? }
             // So that no index is empty.
             let _ = put_row(m.schema(), "C", 1, [("r$i", ref_to(p, 1)) for i in 1..=STRANGERS])?
+            let _ = put_row(m.schema(), "Held", 1, [])?
+            let _ = put_row(m.schema(), "User", 1, [("of", ref_to(number_of_table(m.schema(), "Held"), 1))])?
             save_it()?
         }
     }
-    // None of the references can point at what went, so it goes through the rows once, and not once for each reference. There can be
-    // hundreds of those, so it looks at each of them too.
-    let few = looks_at_strangers(db, w, false)?
+    // None of the references can point at what goes, so the delete goes through the rows five times, and `finish` once. Neither does that for
+    // each reference. There can be hundreds of those, so `finish` looks at each of them too.
+    let (deleting, few) = looks_at_strangers(db, w, false)?
+    // Now they all can, so the delete looks for each reference at each row. `finish` doesn't do any of that again.
+    let (wide, after) = looks_at_strangers(db, w, true)?
+    // Something did point at these, so `finish` goes through them again, for the one reference that can point at them.
+    let alone = looks_at_noted(db, w, false)?
+    // And here for all of them, because one more row went that they can point at.
+    let both = looks_at_noted(db, w, true)?
+    let parts = looks_at_parts(db, w)?
+    let _ = dbg("$LONG rows: $deleting and $few, $wide and $after, $alone, $both, $parts")
+    assert deleting >= LONG * 5 && deleting < LONG * 6
     assert few >= LONG + STRANGERS && few < LONG * 2
-    // Now they all can. Most of the rows are still nothing to them, and it looks at each of those as well.
-    assert looks_at_strangers(db, w, true)? >= LONG * STRANGERS
+    assert wide >= LONG * (STRANGERS + 5)
+    assert after == few
+    assert alone >= LONG * 3 && alone < LONG * 4
+    assert both >= LONG * (STRANGERS + 3)
+    assert parts >= LONG * STRANGERS
     check_database(db)?
 }
 
-test "stopping: finish looks at every deleted row, even ones that nothing can point at" {
+test "stopping: a delete looks at each row for each reference that could point at it, and finish only at the ones it noted" {
     provide { std.sys.MemFs, std.sys.Random.Fixed } { with_look_past_strangers(new_watch())? }
 }
 

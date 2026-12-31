@@ -63,6 +63,7 @@ priv fn case_text(v: Value) -> str {
         .Date(_) => "date:${to_text(v) ?? "?"}",
         .Time(_) => "time:${to_text(v) ?? "?"}",
         .Timestamp(_) => "ts:${to_text(v) ?? "?"}",
+        .Vector(_) => "vec:${to_text(v) ?? "?"}",
     }
 }
 

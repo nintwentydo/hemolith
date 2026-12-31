@@ -166,7 +166,7 @@ priv fn job_of(old: hemolith.schema.Schema, new: hemolith.schema.Schema, table: 
                 sources[at].rewrite = .Some((i, choices.clone()))
                 if rewrite.is_none() { rewrite = .Some(i) }
             },
-            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .NeedsNoRows => {},
+            .LosesData | .BuildIndex { .. } | .BuildUnique { .. } | .BuildText { .. } | .NeedsNoRows => {},
         }
     }
     // If the rows stay as they are, only some fields are worth a look.

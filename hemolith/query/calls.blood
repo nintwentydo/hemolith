@@ -10,7 +10,7 @@ priv fn call(mut p: Parser) -> Parsed fails { Stop } {
         .Min => .Min,
         .Max => .Max,
         .Avg => .Avg,
-        _ => fail unknown_function(mut p),
+        _ => return search_call(mut p)?,
     }
     p.at += 1
     enter(mut p)?

@@ -68,7 +68,7 @@ class Maker(generate.Maker):
 
     def __init__(self, seed, simple=False):
         """`simple` leaves out what Postgres can't do the same way."""
-        super().__init__(seed, nul=not simple)
+        super().__init__(seed, nul=not simple, search=False)      # Postgres has no vectors, and its text indexes are another thing.
         self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
         self.last, self.stay = None, False      # the table and field that changed last, and whether the next change is about them too
         self.retyped = False    # whether that field is new, or has just got another type

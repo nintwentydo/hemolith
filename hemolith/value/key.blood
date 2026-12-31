@@ -19,7 +19,7 @@
 //   text, bytes      the bytes, with 00 written as 00 FF, then 00 01 to end it
 //   reference        16 bytes. The table's number first, in 4, if there's more than one it could be
 //
-// JSON has no key, because it has no order.
+// JSON and vectors have no key, because they have no order.
 namespace hemolith.value
 
 priv const HERE: u8 = 0x01u8
@@ -30,7 +30,7 @@ priv const MISSING: u8 = 0x02u8
 ///
 /// If it's refused, `out` is left as it was.
 pub fn push_key(mut out: Vec<u8>, v: Value, t: FieldType, descending: bool) fails { Error } {
-    if t is .Json { fail bad(.NoKey) }
+    if t is .Json | .Vector { .. } { fail bad(.NoKey) }
     if v is .Missing {
         out.push(MISSING)
         return
@@ -189,7 +189,7 @@ pub fn KeyReader.next(mut r: KeyReader, t: FieldType, descending: bool) -> Read<
     if r.at >= r.bytes.len() { return .Damaged }
     let marker = r.bytes[r.at]
     if marker == MISSING {
-        if t is .Json { return .Damaged }
+        if t is .Json | .Vector { .. } { return .Damaged }
         r.at += 1
         return .Missing
     }
@@ -207,7 +207,7 @@ pub fn KeyReader.next(mut r: KeyReader, t: FieldType, descending: bool) -> Read<
 /// Reads one body and moves `at` past it. `.None` means the bytes are damaged.
 priv fn key_body(bytes: [u8], mut at: u64, t: FieldType, mask: u8) -> Option<Value> {
     match t {
-        .Json => .None,
+        .Json | .Vector { .. } => .None,
         .Text => {
             let data = take_escaped(bytes, mut at, mask)?
             match (try data.into_str()) {

@@ -234,7 +234,7 @@ priv fn change_it(schema: hemolith.schema.Schema, table: str, number: u64, given
 /// Deletes rows, and gives the numbers of those that had a reference cleared.
 priv fn remove(schema: hemolith.schema.Schema, table: str, numbers: [u64], most: u64) -> Vec<u64> needs { hemolith.run.Changes } fails { hemolith.run.ChangeError } {
     let cleared: Vec<hemolith.run.RowAt> = []
-    let _ = hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared)?
+    let _ = hemolith.run.Changes.delete(number_of_table(schema, table), numbers, most, hemolith.run.Cutoff {}, mut cleared, mut [])?
     [x.number for x in cleared]
 }
 

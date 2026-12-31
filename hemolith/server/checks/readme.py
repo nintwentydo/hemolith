@@ -149,14 +149,17 @@ def check_types(text, server):
     client, sent = server.client(), 0
     seen = set()
     for name, answer, parameters in rows_under(text, "## Values"):
+        # A vector goes as text, and the stand-in has no fields that could say what it is.
+        query = "vectors" if name.startswith("`vector(") else "echo"
         for parameter in re.findall(r"`([^`]+)`", parameters):
-            status, body = client.send('{"database":"shop","query":"echo","parameters":{"v":%s}}' % parameter)
+            status, body = client.send('{"database":"shop","query":"%s","parameters":{"v":%s}}' % (query, parameter))
             want = '{"columns":[{"name":"v","type":"%s"}],"rows":[[%s]],"changed":0,"complete":true}' % (name.strip("`"), answer.strip("`"))
             check(status == 200 and as_written(body) == as_written(want), f"{parameter} came back as {status} {body.decode()}")
-            seen.add(name.strip("`"))
+            seen.add(name.strip("`").split("(")[0])
             sent += 1
     source = (HEMOLITH / "wire/types.blood").read_text().split("pub fn ColumnType.name", 1)[1].split("\n}\n", 1)[0]
-    known = set(re.findall(r'=> "(\w+)",', source))
+    # A vector has its length after the name, as in `vector(3)`.
+    known = set(re.findall(r'=> "(\w+)(?:\(\$\w+\))?",', source))
     check(seen == known, f"the README's types and the source's differ by {seen ^ known}")
     print(f"      {sent} parameters sent, of {len(seen)} types")
 

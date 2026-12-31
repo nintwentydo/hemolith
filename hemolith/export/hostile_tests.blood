@@ -96,6 +96,7 @@ test "hostile: files that are whole and wrong are refused, and the message says 
             Trick { file: USED_IDS, from: "${id}3", to: "${id}2", kind: .Refused, line: 0, why: "same ID" },
             Trick { file: STRUCTURE, from: "code text", to: "code int", kind: .Refused, line: 0, why: "doesn't match structure.txt" },
             Trick { file: STRUCTURE, from: "create table Person", to: "create table  Person", kind: .Refused, line: 0, why: "isn't written the way" },
+            Trick { file: STRUCTURE, from: "between a and b\n);\n", to: "between a and b\n);\ncreate text index on Person (code);\n", kind: .Refused, line: 0, why: "can't have one yet" },
             Trick { file: STRUCTURE, from: "create table Pair", to: "drop table Person; create table Pair", kind: .Refused, line: 0, why: "" },
             Trick { file: STRUCTURE, from: "create table Pair", to: "create tble Pair", kind: .Refused, line: 14, why: "" },
             Trick { file: STRUCTURE, from: "create table Person", to: "insert into Person set code = 'x'; create table Person", kind: .Refused, line: 2, why: "" },

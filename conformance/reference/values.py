@@ -1,12 +1,14 @@
 """Types, exact arithmetic, and the form each value takes in JSON.
 
 In here an int is an `int`, a decimal is a `Fraction`, and a float is a `float`. Fractions never
-round, so nothing exact is ever turned into a float by accident. A missing value is None.
+round, so nothing exact is ever turned into a float by accident. A vector is a tuple of floats that
+each fit in 32 bits. A missing value is None.
 """
 import datetime
 import json
 import math
 import re
+import struct
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
 from fractions import Fraction
@@ -20,21 +22,28 @@ DECIMAL_SIZE = 2**96
 MOST_PLACES = 28
 MOST_DIGITS = 28        # in a decimal that's written in a request. A parameter can have 29, if it fits.
 MOST_NESTING = 100
+MOST_LENGTH = 16_000    # numbers in a vector
+MEASURES = ("cosine", "euclidean", "dot")
 
 
 @dataclass(frozen=True)
 class Type:
     """`places` is for decimals, where None means as few as needed. `choices` is for enums.
-    `tables` says which rows a row, rows or id type can be. `items` is what a list holds."""
+    `tables` says which rows a row, rows or id type can be. `items` is what a list holds.
+    `length` and `measure` are for vectors."""
     name: str
     places: int | None = None
     choices: tuple = ()
     tables: tuple = ()
     items: tuple = ()
+    length: int = 0
+    measure: str = ""
 
     def __str__(self):
         if self.name == "decimal" and self.places is not None:
             return f"decimal({self.places})"
+        if self.name == "vector":
+            return f"vector({self.length})"
         if self.name == "list":
             return f"list({', '.join(map(str, self.items))})"
         if self.name in ("row", "rows"):
@@ -67,8 +76,10 @@ class Choice(NamedTuple):
 
 @dataclass(frozen=True)
 class Unkept:
-    """Something in JSON that would come back different. `why` finishes the sentence "The JSON …"."""
+    """Something in JSON that would come back different. `why` finishes the sentence "The JSON …".
+    If it's a number, `near` is the nearest float, because a vector rounds its numbers anyway."""
     why: str
+    near: float | None = None
 
 
 # Exact numbers
@@ -226,7 +237,9 @@ def parse_json(text):
     """Reads JSON without losing anything. Whatever would change becomes an Unkept."""
     def whole(digits):
         value = int(digits) if len(digits) <= 20 else INT_MOST + 1
-        return value if INT_LEAST <= value <= INT_MOST else Unkept("holds a whole number that's too big for an int")
+        if INT_LEAST <= value <= INT_MOST:
+            return value
+        return Unkept("holds a whole number that's too big for an int", float(digits))
 
     def fraction(digits):
         value = float(digits)
@@ -234,7 +247,7 @@ def parse_json(text):
             same = math.isfinite(value) and Decimal(digits) == Decimal(repr(value))
         except InvalidOperation:        # The power has more digits than Decimal takes. Only 0 can come through that.
             same = not re.search("[1-9]", re.split("[eE]", digits)[0])
-        return value if same else Unkept("holds a number with more digits than a float can keep")
+        return value if same else Unkept("holds a number with more digits than a float can keep", value)
 
     def once(pairs):
         found = dict(pairs)
@@ -265,6 +278,57 @@ def check_json(value, at=None):
     raise Refused("too_deep", f"JSON can't be nested more than {MOST_NESTING} levels deep.", at)
 
 
+# Vectors
+
+def to_32_bits(value):
+    """The nearest 32-bit float, halves to even, or None if it's too big for one. Minus zero becomes zero."""
+    try:
+        return struct.unpack("<f", struct.pack("<f", value))[0] + 0.0
+    except OverflowError:
+        return None
+
+
+def shortest_32(value):
+    """The shortest decimal that gives this 32-bit float when it's read, and the nearest one if several are as short.
+    At a power of two the floats below are closer together than the ones above. The nearest decimal can then give
+    another float while the next one along is right, so this tries both sides."""
+    if not value:
+        return 0.0
+    exact_value = Fraction(abs(value))
+    for digits in range(1, 10):
+        step = Fraction(10) ** (Decimal(value).adjusted() + 1 - digits)
+        below = exact_value // step
+        fits = [n for n in (below, below + 1) if to_32_bits(float(n * step)) == abs(value)]
+        if fits:
+            best = min(fits, key=lambda n: (abs(n * step - exact_value), n % 2))        # A dead heat goes to the even one.
+            return math.copysign(float(best * step), value)
+    raise AssertionError(value)
+
+
+def read_vector(found, type, at=None):
+    """Turns a list from JSON into a vector. Each number is read as a float first, then rounded to 32 bits."""
+    if not isinstance(found, list) or len(found) != type.length:
+        size = f"This one has {len(found)}." if isinstance(found, list) else "This isn't a list."
+        raise Refused("bad_value", f"A {type} is a list of {type.length} numbers. {size}", at)
+    numbers = []
+    for item in found:
+        near = item.near if isinstance(item, Unkept) else item
+        if isinstance(near, bool) or not isinstance(near, (int, float)):
+            raise Refused("bad_value", f"A {type} can only hold numbers, and this one has something else in it.", at)
+        rounded = to_32_bits(float(near))
+        if rounded is None or not math.isfinite(rounded):
+            raise Refused("bad_value", f"A {type} keeps its numbers as 32-bit floats, and one of these is too big.", at)
+        numbers.append(rounded)
+    return check_vector(tuple(numbers), type, at)
+
+
+def check_vector(numbers, type, at=None):
+    """All zeros have no direction, so the cosine to them means nothing. This looks after rounding."""
+    if type.measure == "cosine" and not any(numbers):
+        raise Refused("bad_value", "A vector of zeros has no direction, so cosine can't measure from it.", at)
+    return numbers
+
+
 def check_text(value, at=None):
     if any("\ud800" <= c <= "\udfff" for c in value):
         raise Refused("bad_value", "The text holds half of a character pair, so it isn't valid Unicode.", at)
@@ -288,6 +352,12 @@ def read_text_as(text, type, at=None):
         if value is None:
             raise Refused("bad_value", "A JSON field can't hold a bare null. Leave the field out if it's missing.", at)
         return value
+    if kind == "vector":
+        try:
+            found = parse_json(text)
+        except (ValueError, RecursionError):
+            raise Refused("bad_value", f"{shorten(text)} isn't a list of numbers, such as [0.1, -2, 3e-5].", at) from None
+        return read_vector(found, type, at)
     if kind in ("row", "id"):
         value = read_id(text)
         if value is None:
@@ -329,6 +399,8 @@ def to_json(value, type):
         return f"{value.date().isoformat()}T{clock_text(value.time())}Z"
     if kind in ("row", "table_and_id"):
         return value.id if kind == "row" and len(type.tables) == 1 else {"table": value.table, "id": value.id}
+    if kind == "vector":
+        return [shortest_32(n) for n in value]
     return value
 
 
@@ -348,6 +420,8 @@ def from_json(value, type):
         return None
     if kind == "json":
         return check_json(value)
+    if kind == "vector":
+        return read_vector(value, type)
     if kind == "boolean":
         if not isinstance(value, bool):
             raise wrong()

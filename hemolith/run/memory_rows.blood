@@ -179,12 +179,14 @@ priv fn mem_set_row(mut s: MemState, table: u32, number: u64, move bytes: Vec<u8
         }
         if was != now { moves.push(MemMove { index: i, was, now }) }
     }
+    let texts = mem_texts_due(s, table, number, s.tables[t].rows[number - 1].bytes, bytes)?
     for m in move moves {
         let MemMove { index, was, now } = move m
         if was is .Some(key) { mem_drop_entry(mut s.indexes[index].entries, key, number) }
         if move now is .Some(key) { mem_add_entry(mut s.indexes[index].entries, move key, number) }
     }
     s.tables[t].rows[number - 1].bytes = bytes
+    mem_note_texts(mut s, move texts)
 }
 
 /// Changes a row, and notes how to change it back.
