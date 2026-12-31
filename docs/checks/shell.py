@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 BUILD = re.compile(r"^blood build hemolith\.program\.main --release -o (\S+)$", re.M)
+BUILD_TOOL = re.compile(r"^blood build --release hemolith/cli -o (\S+)$", re.M)
 SERVE = re.compile(r"\bserve +(?!.*\bport=)([^\s&;|>]+)")
 PORT = re.compile(r"(?<=\bport=)\d+|(?<=127\.0\.0\.1:)\d+|(?<=localhost:)\d+")
 USUAL_PORT = "7654"
@@ -120,6 +121,8 @@ def why_refused(parts):
 
 
 class Shell:
+    tool = None  # hemolith-cli, for a page that shows it
+
     def __init__(self, folder, program, port):
         """`port` is the one that 7654 stands for."""
         self.folder, self.program, self.ports, self.count = Path(folder), Path(program).resolve(), {USUAL_PORT: port}, 0
@@ -141,7 +144,14 @@ class Shell:
         self.process.stdin.flush()
 
     def fill_in(self, block):
-        """The block with the check's own program and ports in it."""
+        """The block with the check's own programs and ports in it."""
+        if BUILD_TOOL.search(block) and not self.tool:
+            raise RuntimeError("this block builds the command-line tool, so say --tool with one that's built already")
+        block = BUILD_TOOL.sub(lambda m: f"cp {shlex.quote(str(self.tool))} {m[1]}", block)
+        if "hemolith-cli" in block:
+            # It goes to the usual port by itself, without saying so on the page.
+            self.ports[USUAL_PORT] = self.ports[USUAL_PORT] or free_port()
+            block = f"export HEMOLITH_SERVER=127.0.0.1:{USUAL_PORT}\n{block}"
         block = BUILD.sub(lambda m: f"cp {shlex.quote(str(self.program))} {m[1]}", block)
         block = SERVE.sub(rf"serve \1 port={USUAL_PORT}", block)
         for port in PORT.findall(block):
