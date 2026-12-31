@@ -78,7 +78,7 @@ Postgres makes the same changes with real `alter table` commands. It does some t
 | A list is judged by where it ends up. | Each command is judged by itself. | Drops the rules of each table the list touches, moves the values, then adds the rules the list ends with. |
 | A unique rule can wait until the request ends, even if its table changes on the way. | It looks at the rule before it changes the table. | Runs the request again without its unique rules. It asks for clashes at the moments Hemolith should look, and adds the rules at the end. |
 | A refusal lists the rows in the way. | It names one at most. | Asks for every one of them before it adds the rule. |
-| Losing data waits for `with data`. | It drops a field or a table without asking. | Asks whether there are rows first. |
+| Losing data waits for `with data`. | It drops a field or a table without asking. | Asks first whether the table has rows, or the field has something in it. |
 | An enum can lose a choice, and changes type by its text. | An enum type can't lose one. | Keeps the choice as text, with a check. |
 | A reference can point at several tables. | A foreign key has one table. | Uses two columns, the table and the ID, with no foreign key. |
 | `between a and b` is one pair in either order. | There's nothing like it. | Uses a unique index on the smaller ID and the larger one. |

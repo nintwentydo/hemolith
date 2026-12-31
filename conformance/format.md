@@ -31,7 +31,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
            "blockers": [{"table": "Inspection", "field": "shipment", "count": 2}]}}
 ```
 
-**When saved rows don't fit a structure change**, the error says which ones in `misfits`. That goes for `does_not_fit`, `unique_clash` and `check_failed`. It also goes for the arithmetic codes, such as `divide_by_zero`, when a new check can't be worked out for a saved row. Leave `misfits` out when an insert or update breaks a rule. Leave it out of `not_empty` and `loses_data` too, because those are about every row in the table.
+**When saved rows don't fit a structure change**, the error says which ones in `misfits`. That goes for `does_not_fit`, `unique_clash` and `check_failed`. It also goes for the arithmetic codes, such as `divide_by_zero`, when a new check can't be worked out for a saved row. Leave `misfits` out when an insert or update breaks a rule. Leave it out of `not_empty` and `loses_data` too, because those are about the whole table or field.
 
 ```json
 {"error": {"code": "does_not_fit", "misfits": {"table": "Item", "count": 12, "first": ["019b…01", "019b…05"]}}}
@@ -127,7 +127,7 @@ These come from changing the structure. The first five depend on the rows there 
 
 | Code | When |
 | --- | --- |
-| `loses_data` | Dropping a field or a table that has rows, without `with data` |
+| `loses_data` | Dropping a table that has rows, or a field with something in it, without `with data` |
 | `not_empty` | A new required field with no default, in a table that has rows |
 | `does_not_fit` | A saved value that can't become the new type exactly, a missing value in a field that's now required, or a choice or a target table that a row still uses. Also a default that can't become its field's new type, unless it's a choice. |
 | `unique_clash`, `check_failed` | As above. Saved rows break a new rule, or a check that's asked again after its field changed type. |

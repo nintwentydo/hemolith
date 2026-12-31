@@ -137,10 +137,11 @@ MISTAKES = [
     ("a dropped check keeps its place", S, 'work.owing.checks = [found for found in work.owing.checks if found[1] != made]', 'pass'),
 
     # Losing data
-    ("a field goes without a word", S, "if rows and not e.sure and f.made not in work.owing.added:", "if False:"),
-    ("a new field can't go again without data", S, "if rows and not e.sure and f.made not in work.owing.added:", "if rows and not e.sure:"),
-    ("a field with nothing in it can go without a word", S, "if rows and not e.sure and f.made not in work.owing.added:",
-     "if any(row[f.name] is not None for row in rows.values()) and not e.sure and f.made not in work.owing.added:"),
+    ("a field goes without a word", S, "if held and not e.sure and f.made not in work.owing.added:", "if False:"),
+    ("a new field can't go again without data", S, "if held and not e.sure and f.made not in work.owing.added:", "if held and not e.sure:"),
+    ("a field with nothing in it can't go without a word", S, "held = sum(row[f.name] is not None for row in rows.values())", "held = len(rows)"),
+    ("a starting value is nothing to lose", S, "held = sum(row[f.name] is not None for row in rows.values())", "held = sum(row[f.name] is not None for row in rows.values()) if f.default is None else 0"),
+    ("empty text is nothing to lose", S, "held = sum(row[f.name] is not None for row in rows.values())", 'held = sum(row[f.name] not in (None, "") for row in rows.values())'),
     ("a table goes without a word", S, "if rows and not tree.sure:", "if False:"),
     ("dropping a table forgets what else was deleted", S, "work.gone = {ref for ref in work.gone if ref.table != name}", "work.gone = set()"),
 

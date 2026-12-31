@@ -108,7 +108,7 @@ class Making(unittest.TestCase):
         self.assertGreater(found, 2)
 
     def test_some_lists_leave_nothing_for_a_while(self):
-        maker, found = Maker(4), Counter()
+        maker, found = Maker(12), Counter()     # `add value` only works a few times in a run, and not at all with some seeds.
         for _ in range(150):
             maker.case()
             for _ in range(4):
@@ -300,6 +300,21 @@ class Comparing(unittest.TestCase):
                     found = self.told(made, code, where, **more)
                     self.assertEqual(isinstance(found, Outcome), fine, found)
                     self.assertEqual(getattr(found, "placeless", ""), code if where is None else "")
+
+    def test_only_a_field_with_something_in_it_can_be_lost(self):
+        """A program could count a missing value, or forget the starting value that an older row has."""
+        schema, rows = "create table Item (n int, blank int optional, size int optional)", {"Item": [{"id": generate.row_id(1), "n": 1, "blank": None, "size": 5}]}
+        made = case("alter table Item drop column blank, drop column size", schema=schema, rows=rows)
+        self.assertIsInstance(self.told(made, "loses_data", "drop column size"), Outcome)
+        self.assertIn("drop column blank", self.told(made, "loses_data", "drop column blank"))
+        checks = Checks(codes=HEMOLITH)
+        for texts, reply in [(("alter table Item drop column blank",), {"error": {"code": "loses_data", "message": "", "line": 1, "column": 18}}),
+                             (("alter table Item add column c int optional default 7", "alter table Item drop column c"), {"changed": 0})]:
+            made = case(*texts, schema=schema, rows=rows)
+            asked = checks.play(made)
+            with self.subTest(texts[-1]):
+                self.assertEqual(asked[-1].code, "loses_data" if "changed" in reply else None)
+                self.assertRaises(Different, checks.compare_reply, made.requests[-1], asked[-1], reply)
 
     def test_a_list_that_ends_badly_can_blame_any_of_its_changes(self):
         """The rule and the ends only clash together. The first list is fine, so it can't be to blame, though the reference points at its rule."""
@@ -781,18 +796,27 @@ class WithPostgres(unittest.TestCase):
         self.assertEqual((sent[2:], side.waiting), ([], None))
 
     def test_postgres_is_asked_for_rows_before_they_go(self):
-        """It drops a field with values in it, and nobody has to say so."""
-        shape = Shape.of(t.parse(SCHEMA))
-        for text, count, lost in [("alter table Item drop column size", "2", True), ("alter table Item drop column size", "0", False),
-                                  ("alter table Item drop column size with data", "2", False)]:
-            side, _ = self.side({"select count(*)": [[count]]})
-            change = t.parse(text)
-            steps = [shape, shape.after(change[0])]
-            with self.subTest(text, count=count):
-                if lost:
-                    self.assertRaises(Refusal, side.losing, steps, change)
-                else:
-                    side.losing(steps, change)
+        """It drops a field with values in it, and nobody has to say so. It's asked before the list starts, so by the names from then."""
+        shape = Shape.of(t.parse(SCHEMA + "; create table Bag (at references Item | Trip optional, n int)"))
+        size, item, trip, at = 'count("size") from "item"', 'count(*) from "item"', 'count(*) from "trip"', 'count("at_table") from "bag"'
+        for text, asked in [("alter table Item drop column size", {size}), ("alter table Item drop column size with data", set()), ("drop table Trip", {trip}), ("drop table Trip with data", set()),
+                            ("alter table Item rename to Thing, rename column size to big, drop column big", {size}), ("alter table Bag drop column at", {at}),
+                            ("alter table Item drop column size, add column size int default 1, drop column size with data", {size}),
+                            ("alter table Item drop column size with data, add column size int default 1, drop column size", set()),
+                            ("alter table Item add column c int default 1, rename column c to d, drop column d", set()), ("alter table Bag drop column at; drop table Bag with data", set()),
+                            ("alter table Item drop column size; drop table Item; drop table Trip with data", {item}), ("create table New (n int); alter table New drop column n; drop table New", set())]:
+            changes = [x for tree in t.parse(text) for x in atoms((tree,))]
+            steps = [shape]
+            for change in changes:
+                steps.append(steps[-1].after(change))
+            for count in "0", "2":
+                side, sent = self.side({"select count": [[count]]})
+                with self.subTest(text, count=count):
+                    if asked and count == "2":
+                        self.assertRaises(Refusal, side.losing, steps, changes)
+                    else:
+                        side.losing(steps, changes)
+                    self.assertEqual({x.removeprefix("select ") for x in sent}, asked)
 
     def test_the_words_of_a_refusal_are_not_asked(self):
         side, sent = self.side()

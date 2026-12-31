@@ -347,10 +347,11 @@ class Changer:
 
         def act(work):
             rows = work.state.rows[table.name]
-            if rows and not e.sure and f.made not in work.owing.added:
+            held = sum(row[f.name] is not None for row in rows.values())
+            if held and not e.sure and f.made not in work.owing.added:
                 work.owing.lost.setdefault(table.made, (work.owing.change, Refused(
-                    "loses_data", f"{table.name} has {len(rows)} rows, and this loses their {name!r}. Say drop column {name} with data if "
-                    "that's what you want.", work.owing.places[-1])))
+                    "loses_data", f"{table.name} has {held} rows with something in {name!r}, and this loses it. Say drop column {name} with "
+                    "data if that's what you want.", work.owing.places[-1])))
             for row in rows.values():
                 del row[f.name]
         return self.done(e.what, act)

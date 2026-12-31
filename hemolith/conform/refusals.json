@@ -3,7 +3,7 @@
     "17-structure.txt": {
       "A new field can't take a name that's in use": ["field_taken", "inverse_taken", "field_taken", "inverse_taken", "reserved_word", "reserved_word"],
       "A new field follows the same rules as in create table": ["unknown_type", "unknown_table", "bad_field_option", "bad_default", "not_comparable", "unknown_table"],
-      "Dropping a field loses data, so it has to be said": ["loses_data", "loses_data", "unknown_field", "unknown_field"],
+      "Dropping a field loses data, so it has to be said": ["loses_data", "unknown_field", "unknown_field"],
       "A table keeps at least one field": ["no_fields", "no_fields", "no_fields"],
       "A new name has to be free, and has to be a name": ["table_taken", "reserved_word", "bad_name", "unknown_table"],
       "A new name that's the old one changes nothing": ["check_failed", "unknown_field", "unknown_table"],
@@ -23,7 +23,7 @@
       "A reference can point at fewer tables if no row needs the others": ["does_not_fit", "unknown_table"],
       "A reference can point somewhere else if it's always missing": ["does_not_fit"],
       "What can be followed by another change of type": ["does_not_fit"],
-      "A default has to fit its field": ["bad_default", "bad_default", "unknown_choice", "default_not_allowed", "default_not_allowed", "now_needs_timestamp", "unknown_field"],
+      "A default has to fit its field": ["bad_default", "bad_default", "unknown_choice", "bad_rule", "default_not_allowed", "now_needs_timestamp", "unknown_field"],
       "A field can only be required if every row has it": ["does_not_fit", "needs_value"],
       "A missing value from the same request counts": ["does_not_fit", "needs_value"],
       "A default doesn't fill in what's missing": ["does_not_fit"],

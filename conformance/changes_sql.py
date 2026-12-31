@@ -509,24 +509,27 @@ class Side:
         return old is None or replace(old, ways={}) != replace(table, ways={})
 
     def losing(self, steps, changes):
-        """Postgres drops a field or a table without asking, so this asks it for rows first. A new field has nothing to lose, and
-        dropping a table covers whatever the list took from it before."""
-        started, added, lost = {table.made: table.name for table in steps[0].tables.values()}, set(), set()
+        """Postgres drops a field or a table without asking, so this asks it first for rows, or for values in the field. A new field has
+        nothing to lose, and dropping a table covers whatever the list took from it before."""
+        started = {table.made: table for table in steps[0].tables.values()}
+        names = {(made, f): f for made, table in started.items() for f in table.fields}     # what each field was called to begin with
+        lost = set()        # (table, field), or None for the whole table
         for shape, change in zip(steps, changes):
             table = shape.tables.get(getattr(change, "table", None))
             e = change.edits[0] if isinstance(change, s.Alter) else None
-            if e and e.what == "add column":
-                added.add((table.made, e.value.name))
-            elif e and e.what == "rename column" and (table.made, e.name) in added:
-                added = added - {(table.made, e.name)} | {(table.made, e.to)}
-            elif isinstance(change, s.DropTable):
-                (lost.discard if change.sure else lost.add)(table.made)
-            elif e and e.what == "drop column":
-                if not e.sure and (table.made, e.name) not in added:
-                    lost.add(table.made)
-                added.discard((table.made, e.name))
-        if any(self.column(f"select count(*) from {quoted(started[made])}") != ["0"] for made in lost & started.keys()):
-            raise Refusal("loses_data")
+            if isinstance(change, s.DropTable):
+                lost = {x for x in lost if x[0] != table.made} | (set() if change.sure else {(table.made, None)})
+            elif e and e.what in ("rename column", "drop column"):
+                name = names.pop((table.made, e.name), None)
+                if name and e.what == "rename column":
+                    names[table.made, e.to] = name
+                elif name and not e.sure:
+                    lost.add((table.made, name))
+        for made, name in lost:
+            table = started.get(made)
+            what = table and (quoted(columns_of(name, table.fields[name])[0][0]) if name else "*")
+            if table and self.column(f"select count({what}) from {quoted(table.name)}") != ["0"]:
+                raise Refusal("loses_data")
 
     def carry_out(self, before, after, change, i, notes):
         """One change to the columns and the values in them. Gives False if there was nothing to do. Rules wait until the end."""

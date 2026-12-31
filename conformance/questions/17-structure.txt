@@ -255,7 +255,8 @@ alter table Nowhere add column a int
 # Dropping a field
 
 === Dropping a field loses data, so it has to be said
-why: Two rows would lose their size. Even one where it's missing counts, because the rule goes by rows and not by what's in them. With data goes ahead.
+why: a has a size to lose, so that has to be said. Neither row has a note, and a missing value is nothing to lose, so the note can just go. With data goes ahead.
+reading: nothing-to-lose
 --- schema
 create table Item (n int, size int optional, note text optional)
 --- rows
@@ -267,12 +268,14 @@ alter table Item drop column size
 --- refuse loses_data
 --- ask
 alter table Item drop column note
---- refuse loses_data
+--- changed 0
+--- after
+~ table Item (n int, size int optional)
 --- ask
 alter table Item drop column size with data
 --- changed 0
 --- after
-~ table Item (n int, note text optional)
+~ table Item (n int)
 --- ask
 select size from Item
 --- refuse unknown_field
@@ -281,25 +284,114 @@ alter table Item drop column size with data
 --- refuse unknown_field
 
 === With no rows there's nothing to lose
-why: The table is empty at first. A row that the request itself added is one that would lose something, and a row it deleted isn't.
+why: The table is empty at first. A row that the request itself added can have something to lose, even if it's only empty text. A row it deleted has nothing, and neither has one with no place.
+reading: nothing-to-lose
 --- schema
-create table Item (n int, size int optional, note text optional)
+create table Item (n int, size int optional, note text optional, place text optional)
 --- ask
 alter table Item drop column size
 --- changed 0
 --- after
-~ table Item (n int, note text optional)
+~ table Item (n int, note text optional, place text optional)
 --- ask
-insert into Item set n = 1;
+insert into Item set n = 1, note = '';
 alter table Item drop column note
 --- refuse loses_data
 --- ask
-insert into Item set n = 1;
+insert into Item set n = 1, note = 'a';
 delete from Item where true;
 alter table Item drop column note
 --- changed 2
 --- after
+~ table Item (n int, place text optional)
+--- ask
+insert into Item set n = 1;
+alter table Item drop column place
+--- changed 1
+--- after
 ~ table Item (n int)
++ Item {"n": 1}
+
+=== The first field with something in it is the one that's lost
+why: Nothing is in blank, so the refusal is about a later field. x has a size and y has a weight. The weight goes first in the request, though its row comes second. In the next one, the blank is Item's and the size is Box's. With data on the other two is enough, because the blank has nothing to lose. A table goes by its rows, whatever is in them, so dropping Bag loses data.
+reading: nothing-to-lose, first-problem
+--- schema
+create table Item (n int, blank int optional, weight int optional, size int optional);
+create table Box (size int);
+create table Bag (blank int optional)
+--- rows
+table Item n blank weight size
+x [1, null, null, 3]
+y [2, null, 2, null]
+table Box size
+b [1]
+table Bag blank
+c [null]
+--- ask
+alter table Item drop column blank, drop column weight, drop column size
+--- refuse loses_data
+mentions weight
+--- ask
+alter table Item drop column blank;
+alter table Box add column m int optional, drop column size
+--- refuse loses_data
+mentions Box
+--- ask
+alter table Item drop column blank;
+drop table Bag
+--- refuse loses_data
+mentions Bag
+--- ask
+alter table Item drop column blank, drop column weight with data, drop column size with data;
+alter table Bag add column n int optional, drop column blank
+--- changed 0
+--- after
+~ table Item (n int)
+~ table Bag (n int optional)
+~ c {"n": null}
+
+=== A row that's older than a field has its starting value to lose
+why: x was there before both fields. It got 5 as its size and nothing as its note, so the size is what would be lost. That's still so if the field has no starting value any more, because x keeps its 5. Once x has no size, nothing is lost. A field that a list adds and drops was never there, so its 7 is nothing to lose. A read in between ends the list, and then x has the 7.
+reading: nothing-to-lose, new-field-rows, structure-list
+--- schema
+create table Item (n int)
+--- rows
+table Item n
+x [1]
+--- ask
+alter table Item add column size int optional default 5, add column note text optional
+--- changed 0
+--- after
+~ table Item (n int, size int optional, note text optional)
+~ x {"size": 5, "note": null}
+--- ask
+alter table Item drop column note, drop column size
+--- refuse loses_data
+mentions size
+--- ask
+alter table Item alter column size drop default
+--- changed 0
+--- after
+--- ask
+alter table Item drop column note, drop column size
+--- refuse loses_data
+mentions size
+--- ask
+update Item set size = null where n = 1;
+alter table Item drop column note, drop column size
+--- changed 1
+--- after
+~ table Item (n int)
+--- ask
+alter table Item add column extra int default 7, drop column extra
+--- changed 0
+--- after
+--- ask
+alter table Item add column extra int default 7;
+select extra from Item;
+alter table Item drop column extra
+--- refuse loses_data
+mentions extra
 
 === A field that something uses can't be dropped first
 why: Each of the five things uses one of these fields. With data doesn't help, because it's about rows. Nothing uses free.

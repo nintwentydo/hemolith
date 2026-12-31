@@ -178,6 +178,22 @@ class StructureReadings:
         self.shows([[None]], ROW, "alter table Item add column e int optional; select e from Item")
         self.shows([[1, 2]], ROW, ROW, "alter table Item add column e timestamp default now(); select count(distinct e) as a, count(e) as b from Item")
 
+    def test_nothing_to_lose(self):
+        """b, r and j are missing in the row, and nothing else is."""
+        self.item(None, "drop column b, drop column r, drop column j")
+        for change, lost in ("drop column b, drop column d, drop column c", "d"), ("drop column c, drop column b, drop column d", "c"), ("drop column b with data, drop column t", "t"):
+            self.assertIn(f"something in '{lost}'", self.item("loses_data", change)["error"]["message"])
+        self.item(None, "drop column b, drop column c with data")
+        self.tries("loses_data", ROW.replace("'x'", "''"), "alter table Item drop column t")
+        # A row that's older than the field.
+        for start, code in ("e int default 7", "loses_data"), ("e int optional default 7", "loses_data"), ("e int optional", None):
+            self.tries(code, ROW, f"alter table Item add column {start}", "alter table Item drop column e")
+        self.tries("loses_data", ROW, "alter table Item add column e int default 7, alter column e drop default", "alter table Item drop column e")
+        self.tries(None, ROW, "alter table Item add column e int optional default 7", "update Item set e = null where true; alter table Item drop column e")
+        self.tries(None, ROW, "alter table Item add column e int default 7; alter table Item drop column e")
+        self.tries("loses_data", ROW, "alter table Item add column e int default 7; select n from Item; alter table Item drop column e")
+        self.tries("loses_data", ROW, "alter table Item drop column b; drop table Item")
+
     def test_drop_rules_first(self):
         for rule in ("unique (c)", "check (c > 0)", "named by c"):
             self.tries("field_in_use", f"alter table Item add {rule}, drop column c")
@@ -356,8 +372,8 @@ class StructureReadings:
             asks = ROW, ROW, f"alter table Item {change}"
             self.assertEqual(self.misfits(self.refusal(*asks), *asks)["table"], "Thing")
         # What's lost or empty has no rows to list, so the message has the names from the change to blame.
-        for change, code, said in (("drop column c, rename to Thing", "loses_data", "Item has 1 rows, and this loses their 'c'"),
-                                   ("rename to Thing, drop column c", "loses_data", "Thing has 1 rows, and this loses their 'c'"),
+        for change, code, said in (("drop column c, rename to Thing", "loses_data", "Item has 1 rows with something in 'c'"),
+                                   ("rename to Thing, drop column c", "loses_data", "Thing has 1 rows with something in 'c'"),
                                    ("add column e int, rename column e to g, rename to Thing", "not_empty", "Item has 1 rows, and 'e' would"),
                                    ("add column e int optional, rename column e to g, alter column g drop optional, rename column g to h", "not_empty", "Item has 1 rows, and 'g' would")):
             self.assertIn(said, self.tries(code, ROW, f"alter table Item {change}; create table Item (c int)" if "Thing" in change else f"alter table Item {change}")["error"]["message"])
