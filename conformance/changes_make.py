@@ -1,4 +1,5 @@
 """Makes random tables and rows, and random requests that change their structure."""
+import json
 from collections import Counter
 from dataclasses import replace
 
@@ -64,13 +65,14 @@ class Maker(generate.Maker):
         """`simple` leaves out what Postgres can't do the same way."""
         super().__init__(seed, nul=not simple)
         self.simple, self.done, self.spoilt, self.next = simple, Counter(), Counter(), []
-        self.last = None        # the table and field that changed last. One change on top of another finds the most.
+        self.last, self.stay = None, False      # the table and field that changed last, and whether the next change is about them too
 
     def case(self):
         tables, rows = self.data()
-        tables, self.rows = self.with_types(tables), self.with_huge(tables, rows)
+        tables, self.rows = self.with_types(tables), self.with_many(tables, self.with_huge(tables, rows))
         self.shape, self.params, self.free = Shape.of(tables), {}, self.rng.sample(range(100, 1000), 200)
         self.model = self.shape.tables
+        self.known = self.rows_by_table()
         self.db, case = Database(most_work=30_000), Case(tables, self.rows, (), {})
         self.db.open(case.schema, self.rows)
         requests, made, self.last = [], [], None
@@ -104,11 +106,26 @@ class Maker(generate.Maker):
         if kind == "decimal":       # The first two don't fit an int, and the last one only just does.
             number = self.pick(["9223372036854775808", "-9223372036854775809", number]) + ("." + "0" * int(places) if int(places) else "")
         new = rows | {table: [row | {f: number} if n == i else row for n, row in enumerate(rows[table])]}
+        return self.if_they_fit(tables, new, rows)
+
+    def with_many(self, tables, rows):
+        """Sometimes gives a table more rows than a refusal lists. Links aren't copied, because their routes add up quickly."""
+        found = [name for name, table in self.model.items() if rows[name] and not any(k[0] == "row" for k in table.fields.values())]
+        if not found or self.chance(0.85):
+            return rows
+        table, more = self.pick(found), []
+        for _ in range(self.pick([10, 11, 12])):
+            more.append(self.pick(rows[table]) | {"id": row_id(self.next_id)})
+            self.next_id += 1
+        return self.if_they_fit(tables, rows | {table: [*rows[table], *more]}, rows)
+
+    @staticmethod
+    def if_they_fit(tables, new, old):
         try:
             Database().open(Case(tables, new, (), {}).schema, new)
             return new
         except Refused:
-            return rows
+            return old
 
     def ask(self, request):
         """What the reference says to a request, and the rows it leaves. Nothing is kept."""
@@ -138,19 +155,19 @@ class Maker(generate.Maker):
             if not kind and found and (code or self.chance(0.8 if found in STATIC else 0.5)):
                 continue
             request, kinds, state = tried, (*kinds, kind) if kind else kinds, after
-            culprit, code = (None if found is None else culprit if code else kind), found
+            culprit, code = (None if found is None else culprit if found == code else kind), found
             if found is not None and found not in ROWS:
                 break
             if kind:
                 self.shape = self.shape.after(new)
                 self.model = self.shape.tables
-                self.last = self.touched(new) or self.last
-            self.rows = rows or self.rows
-            way_out = found and kind and self.chance(0.4) and self.undo(new) or None
-            if found and not way_out:
+            self.last = self.touched(new) or self.last
+            self.rows = self.rows_after(rows)
+            way_out = found and kind and kind == culprit and self.chance(0.4) and self.undo(new) or None
+            if found and not way_out and self.chance(0.5):      # Otherwise it can have two things wrong with its rows.
                 break
         if code is None and self.model and self.chance(0.4):
-            new = self.chance(0.3) and self.sorted_by_last() or self.select()
+            new = self.sorted_by_last() or self.select()
             found, rows, after = self.ask((*request, new))
             if found is None:
                 request, state = (*request, new), after
@@ -159,22 +176,45 @@ class Maker(generate.Maker):
         else:
             self.shape, self.rows = start
             self.model = self.shape.tables
+            self.known = self.rows_by_table()
         return (request, kinds, culprit, code) if request else self.requested()
+
+    def rows_by_table(self):
+        return {table.made: (dict(table.fields), self.rows[name]) for name, table in self.model.items()}
+
+    def rows_after(self, rows):
+        """The rows a request leaves. A refused one leaves none to look at, so these are the last ones, for each table with the
+        same fields."""
+        if rows is not None:
+            self.rows = rows
+            self.known = self.rows_by_table()
+            return rows
+        before = {name: self.known.get(table.made, ({}, ())) for name, table in self.model.items()}
+        return {name: found if fields == self.model[name].fields else [] for name, (fields, found) in before.items()}
 
     @staticmethod
     def touched(atom):
-        """The table and field a change leaves behind, by the names they have after it."""
+        """The table and field a statement leaves behind, by the names they have after it. No field means any of them."""
+        if isinstance(atom, (t.Insert, t.Update)):
+            return atom.table, None
         if not isinstance(atom, s.Alter):
             return None
         e = atom.edits[0]
         if e.what == "rename to":
             return e.to, None
-        return atom.table, e.to if e.what == "rename column" else e.value.name if e.what == "add column" else e.name
+        if e.what in ("rename column", "add column"):
+            return atom.table, e.to or e.value.name
+        if e.what in ("add ends", "drop ends"):
+            return atom.table, e.value.a
+        found = [x.name for x in nodes(e.value) if isinstance(x, t.Name)] if e.what in ("add check", "drop check") else [e.name, *e.names]
+        return atom.table, next(filter(None, found), None) if e.what != "drop column" else None
 
     def sorted_by_last(self):
-        """The field that changed last, in order. For an enum, nothing else shows where its choices go."""
+        """Sometimes, the field that changed last, in order. For an enum that's most of the time, because nothing else shows
+        where its choices go."""
         table, word = self.last or (None, None)
-        if table not in self.model or self.model[table].fields.get(word, ("row",))[0] not in generate.ORDERED:
+        kind = self.model[table].fields.get(word, ("",))[0] if table in self.model else ""
+        if kind not in generate.ORDERED or not self.chance(0.8 if kind == "enum" else 0.2):
             return None
         return t.Select(0, 0, False, (t.Column(name(word), word, 0),), t.Source(0, 0, "table", table, 0), None, 0, None, (), None,
                         ((name(word), self.chance(0.3)),), None, None)
@@ -186,26 +226,39 @@ class Maker(generate.Maker):
         return (self.select() if self.chance(0.15) else self.change()), None
 
     def change_of_structure(self):
-        """The kinds that have turned up least come up most, so none is left out."""
-        kinds = list(KINDS)
+        """The kinds that have turned up least come up most, so none is left out. Some mistakes only show when two changes meet
+        in one field, so the next one often stays with the last."""
+        kinds, self.stay = list(KINDS), self.last is not None and self.last[0] in self.model and self.chance(0.3)
         while kinds:
             kind = self.rng.choices(kinds, [1 / (4 + self.done[k]) for k in kinds])[0]
             kinds.remove(kind)
             new = getattr(self, "make_" + kind.replace(" ", "_"))()
-            if new is not None:
+            if new is not None and (not self.stay or self.about_last(new)):
+                self.stay = False
                 kind = kind_of(new, self.shape)     # It might take another change first.
                 self.done[kind] += 1
-                if not self.next and not self.simple and self.chance(0.04 + 0.3 / (1 + self.spoilt[kind])):
+                if not self.next and not self.simple and self.chance(0.01 + 0.3 / (1 + self.spoilt[kind]) ** 2):
                     self.spoilt[kind] += 1
                     new = self.wrong_name(new)
                 return new, kind
+        self.stay = False
         return None, None
+
+    def about_last(self, atom):
+        if isinstance(atom, s.AlterType):
+            return atom.type in self.last_types()
+        return not isinstance(atom, t.Create) and getattr(atom, "table", None) == self.last[0]
+
+    def last_types(self):
+        """The enum types with a name that the last field uses, or any field of its table."""
+        table, word = self.last
+        return [x for w, x in self.model[table].enums.items() if word in (None, w)]
 
     def undo(self, atom):
         """What takes back a change the rows don't suit. A list is judged where it ends, so it works again."""
-        if not isinstance(atom, s.Alter):
+        if not isinstance(atom, s.Alter) or atom.table not in self.model:
             return None
-        e, table = atom.edits[0], self.shape.tables[atom.table]
+        e, table = atom.edits[0], self.model[atom.table]
         match e.what:
             case "add unique":
                 return self.edit(table, "drop unique", names=e.names)
@@ -243,7 +296,27 @@ class Maker(generate.Maker):
         if not isinstance(new, t.Insert):
             return new
         id = row_id(self.free.pop()) if self.free and self.chance(0.95) else new.sets[0][2].value
-        return replace(new, sets=(("id", 0, lit("text", id)), *new.sets[1:]))
+        rows = self.rows.get(new.table)
+        sets = self.like(self.model[new.table], self.pick(rows), new.sets[1:]) if rows and self.chance(0.45) else new.sets[1:]
+        return replace(new, sets=(("id", 0, lit("text", id)), *sets))
+
+    def like(self, table, row, others):
+        """The values of a row that's there, so a unique rule has something to find. Two links are sometimes the other way round,
+        one value sometimes comes from `others`, and a field with a default is often left to it."""
+        row, ends = dict(row), [w for w, k in table.fields.items() if k[0] == "row" and len(k[1]) == 1]
+        if len(ends) > 1 and table.fields[ends[0]] == table.fields[ends[1]] and self.chance(0.5):
+            row[ends[0]], row[ends[1]] = row[ends[1]], row[ends[0]]
+        other = {self.pick([w for w, *_ in others])} if others and self.chance(0.4) else ()
+
+        def value(word, kind):
+            v = row[word]
+            if v is None:
+                return lit("null", None)
+            if kind[0] == "row" and len(kind[1]) == 1:
+                v = {"table": kind[1][0], "id": v}
+            return self.param(json.dumps(v) if kind[0] == "json" else v)
+        return (*(x for x in others if x[0] in other), *((w, 0, value(w, k)) for w, k in table.fields.items()
+                  if w not in other and not (w in table.defaults and self.chance(0.6))))
 
     # Parts of a change
 
@@ -253,17 +326,16 @@ class Maker(generate.Maker):
     def table(self, fits=lambda table: True):
         """A table that something can be done to. One with rows comes up more."""
         found = [x for x in self.model.values() if fits(x)]
-        again = [x for x in found if self.last and x.name == self.last[0]]
-        if again and self.chance(0.3):
-            return again[0]
+        if self.stay:
+            return next((x for x in found if x.name == self.last[0]), None)
         return self.pick([x for x in found if self.rows.get(x.name)] or found) if found and self.chance(0.8) else self.pick(found) if found else None
 
     def field(self, *kinds, fits=lambda table, name: True):
         """A field, as its table and its name. None if there's none that fits."""
         found = [(x, w) for x in self.model.values() for w, k in x.fields.items() if (not kinds or k[0] in kinds) and fits(x, w)]
-        again = [(x, w) for x, w in found if (x.name, w) == self.last]
-        if again and self.chance(0.3):
-            return again[0]
+        if self.stay:
+            again = [(x, w) for x, w in found if x.name == self.last[0] and self.last[1] in (None, w)]
+            return self.pick(again) if again else (None, None)
         full = [(x, w) for x, w in found if self.rows.get(x.name)]
         return self.pick(full if full and self.chance(0.8) else found) if found else (None, None)
 
@@ -335,7 +407,8 @@ class Maker(generate.Maker):
             targets = self.rng.sample([*self.model, word], self.pick([1, 1, 2]) if self.model else 1)
             fields.append(self.new_field("owner", "references", tuple((x, 0) for x in dict.fromkeys(targets)), optional=word in targets or self.chance(0.5),
                                          inverse=self.new_way() if self.chance(0.5) else None))
-        return t.Create(0, 0, word, 0, tuple(fields), (), (), ())
+        named = ((self.pick(fields).name, 0),) if self.chance(0.2) else ()
+        return t.Create(0, 0, word, 0, tuple(fields), (), (), (), named)
 
     def make_drop_table(self):
         table = self.table(lambda x: not self.referenced(x)) if self.chance(0.7) else self.table()
@@ -432,6 +505,9 @@ class Maker(generate.Maker):
     def make_any_other_type(self):
         def other(table, word):
             old = table.fields[word][0]
+            near = {"decimal": "float", "float": "int", "int": "text", "enum": "text", "row": "text", "text": "int"}.get(old)
+            if near and self.chance(0.6):       # The ones that are easiest to let through.
+                return near, ()
             return self.pick([k for k in ("int", "text", "float", "date", "json", "boolean") if k != old and (old, k) not in CONVERTS]), ()
         return self.to_type(self.pick(["int", "text", "float", "date", "json", "boolean", "decimal", "enum", "row"]), other)
 
@@ -487,9 +563,10 @@ class Maker(generate.Maker):
         return self.own_choice("drop value", choice=self.pick)
 
     def type_choice(self, what, **more):
-        if not self.shape.types:
+        types = self.last_types() if self.stay else self.shape.types
+        if not types:
             return None
-        word = self.pick(self.shape.types)
+        word = self.pick(types)
         return s.AlterType(0, 0, word, 0, s.Edit(0, 0, what, **{k: pick(self.shape.types[word]) for k, pick in more.items()}))
 
     def make_alter_type_add_value(self):
@@ -517,13 +594,15 @@ class Maker(generate.Maker):
         if not table:
             return None
         able = [w for w, k in table.fields.items() if k[0] != "json"] or list(table.fields)
-        both = table.ends and table.ends[2] and self.chance(0.5)
+        both = table.ends and table.ends[2] and self.chance(0.7)
         names = table.ends[:2] if both else self.rng.sample(able, min(len(able), self.pick([1, 1, 2])))
+        if self.stay and self.last[1] in able and not both:
+            names = [self.last[1], *(w for w in names[1:] if w != self.last[1])]
         return self.edit(table, "add unique", name=self.new_rule(table), names=tuple(names))
 
     def make_add_check(self):
         table = self.table()
-        rule = table and self.rule(table)
+        rule = table and self.rule(table, self.last[1] if self.stay and self.chance(0.7) else None)
         return rule and self.edit(table, "add check", name=self.new_rule(table), value=rule)
 
     def make_drop_unique(self):
@@ -585,7 +664,7 @@ class Maker(generate.Maker):
         return self.drop_ends(True)
 
     def make_add_named_by(self):
-        return self.about("add named by", fits=lambda x, w: (not x.named_by or self.chance(0.1)) and (x.fields[w][0] != "json" or self.chance(0.1)))
+        return self.about("add named by", fits=lambda x, w: (not x.named_by or self.chance(0.1)))
 
     def make_drop_named_by(self):
         return self.about("drop named by", fits=lambda x, w: w == x.named_by)

@@ -37,8 +37,9 @@ ENOUGH = 1000       # with this many cases, every kind should have turned up bot
 # Checking one case
 
 class Checks(generate.Checks):
-    def __init__(self, against=None, keep=False, timeout=20, codes=None):
+    def __init__(self, against=None, keep=False, timeout=20, codes=None, allow_unsupported=False):
         super().__init__(against, keep, timeout, codes)
+        self.allow_unsupported = allow_unsupported
         self.side = Side(self) if self.engine else None
 
     def check(self, case):
@@ -162,6 +163,8 @@ class Checks(generate.Checks):
         code = str(error.get("code")) if "error" in got else None
         if code == "not_built":
             return Outcome("the program hasn't built it")
+        if code == "unsupported" != asked.code and self.allow_unsupported:
+            return Outcome("the program says it's unsupported, and --allow-unsupported lets it")
         meanings = self.codes.meanings(code) if code else ()
         if set(meanings) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it with --codes.")
@@ -319,6 +322,7 @@ def main(args=None):
     parser.add_argument("--case", type=int, metavar="NUMBER", help="only check this one of them")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
     parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--allow-unsupported", action="store_true", help="for now, count what the program calls unsupported as not built, unless the reference does too")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")
@@ -329,7 +333,7 @@ def main(args=None):
         return 1
     try:
         codes = Codes.read(options.codes) if options.codes else Codes()
-        checks = Checks(options.against, options.keep, options.timeout, codes)
+        checks = Checks(options.against, options.keep, options.timeout, codes, options.allow_unsupported)
     except (BadQuestion, SqlError, OSError) as error:
         print(f"Can't start. {error}")
         return 1

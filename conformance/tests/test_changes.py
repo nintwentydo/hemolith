@@ -77,7 +77,8 @@ class Making(unittest.TestCase):
         for _ in range(25):
             made = maker.case()
             for request in made.requests:
-                self.assertEqual([bare(x) for x in t.parse(said(request))], [bare(x) for x in request], said(request))
+                # The parser makes one long `or` out of an `or` in an `or`, and so does `joined`.
+                self.assertEqual(bare(generate.joined(tuple(t.parse(said(request))))), bare(generate.joined(tuple(request))), said(request))
 
     def test_every_structure_change_in_the_questions_reads_back_the_same(self):
         questions, _ = Reader(HERE.parent).read_all()
@@ -173,6 +174,15 @@ class Comparing(unittest.TestCase):
         checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": {"code": "not_built", "message": ""}}, close=lambda: None)
         made = case("alter table Item add unique (size)", "select n from Item")
         self.assertEqual([o.skipped for o in checks.compare_program(made, checks.play(made))], ["the program hasn't built it", "an earlier request was skipped"])
+
+    def test_unsupported_only_counts_as_not_built_if_you_say_so(self):
+        got = {"error": {"code": "unsupported", "message": ""}}
+        for ours in (None, "unknown_table"):
+            self.assertIn("--allow-unsupported", Checks(allow_unsupported=True).compare_reply(Asked(ours), got, False).skipped)
+        self.assertRaises(Different, Checks().compare_reply, Asked(None), got, False)
+        self.assertEqual(Checks(allow_unsupported=True).compare_reply(Asked("unsupported"), got, False), Outcome())
+        code, out = run("--count", "1", "--allow-unsupported")
+        self.assertEqual(code, 0, out)
 
     def test_mutants_gives_these_mistakes_to_this_generator(self):
         """With no questions at all, only the generator can notice."""

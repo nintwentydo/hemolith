@@ -35,7 +35,7 @@ python3 conformance/generate.py --against "path/to/program" --count 2000
 python3 conformance/changes.py --against "path/to/program"
 ```
 
-The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
+The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. `changes.py` always counts them, and prints how many. For now it also has `--allow-unsupported`, which does the same with `unsupported` unless the reference says it too. Hemolith needs that until a query can read through a reference to several tables, and then the option should go. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
 
 If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` or `changes.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so they only count those. The questions check that each code is right.
 
