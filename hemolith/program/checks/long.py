@@ -4,13 +4,14 @@
     python3 hemolith/program/checks/long.py [--program HEMOLITH] [--seconds 60] [--kills 6] [--clients 12] [--ids 0.1] [--seed N]
 
 Clients add customers with orders and lines, change them, move lines about, and delete customers with everything that hangs from them.
-Others follow links, read slowly, or leave in the middle of a request. A manager makes and removes users, roles and databases. The log
-goes to a pipe, as it does in a container.
+Others follow links, read slowly, or leave in the middle of a request. One looks for the nearest vectors, and one changes the structure of
+the tables all the time, those of the clients too. A manager makes and removes users, roles and databases. The log goes to a pipe, as it
+does in a container.
 
 First the server stays up, and everyone stops for a moment again and again. Each time, nothing is going on and there's about as much
 data as before, so there should be about as many open files, threads, memory and disk space as before. If something seems to grow, it goes
 on for longer to be sure. Then the server is killed or stopped again and again, always while somebody waits for a write, and what it uses
-is compared after every start too.
+is compared after every start too. Every fourth time, everything is exported and loaded into a new folder, and the server goes on with that.
 
 What has to be true throughout:
 
@@ -18,6 +19,8 @@ What has to be true throughout:
     it's sent again with its ID, and happens once.
   - A purchase's total is always the sum of its lines, in every answer, whoever changes them meanwhile.
   - A deleted customer's purchases and lines are gone. `changed` only counts the customer.
+  - A search finds exactly the nearest rows, and a change to the structure is there with all of its rows or not at all.
+  - What was exported and loaded is all there. A write from before that is refused, because nobody could tell whether it's in the export.
   - The users, roles and databases are the ones whose changes were answered. Only the last change can be either way after a kill.
   - Nobody loses a connection or is refused, except while the server is being stopped.
   - The server says nothing odd, and it doesn't end by itself.
@@ -31,6 +34,7 @@ import math
 import os
 import random
 import re
+import shutil
 import signal
 import socket
 import statistics
@@ -50,10 +54,15 @@ create table Line (number int unique, purchase references Purchase inverse lines
 create table Place (number int unique);
 create table Road (number int unique, origin references Place inverse ways_out on delete cascade, destination references Place inverse ways_in on delete cascade, from origin to destination);
 create index on Customer (region);
-create table Text (number int unique, words text)
+create table Text (number int unique, words text);
+create table Photo (number int unique, looks vector(8, euclidean) optional);
+create table Shift (number int unique, amount int, name text);
+create table Stage (at int)
 """
-LONG = 400_000  # bytes
+LONG = 800_000  # bytes
+STEP = 16.8  # MB. How much a file grows at a time.
 PLACES = 40
+SHIFTS = 400
 TOTALS = "select number, total, sum(quantity from lines) as there from Purchase"
 REGIONS = "select purchase.customer.region, sum(quantity) as n from Line group by purchase.customer.region"
 PATIENCE = 60  # Seconds. The server gives up on a request after 30, and may need a moment to say so.
@@ -232,6 +241,7 @@ class Seller(Person):
         self.i, self.next, self.rows = i, 0, Rows()
         self.pending = None  # the body of a write that got no answer yet, how many rows it changes, and all rows after it
         self.is_first = True  # nobody has tried that write yet
+        self.exports = 0  # how many exports there had been when that write was made
 
     def number(self):
         self.next += 1
@@ -241,7 +251,7 @@ class Seller(Person):
         body = {"database": "shop", "query": query, "parameters": parameters}
         if has_id:
             body["write_id"] = uuid7()
-        self.pending, self.is_first = (json.dumps(body), changed, after), True
+        self.pending, self.is_first, self.exports = (json.dumps(body), changed, after), True, self.all.exports
         if has_id and self.random.random() < 0.1:
             self.is_first = False
             leave(self.all.server, self.client.login, self.pending[0], self.random.choice((0, 0.001, 0.01)))
@@ -268,9 +278,18 @@ class Seller(Person):
     def back(self):
         """After a start. If a write got no answer, it's there whole or not at all, and sending it again makes sure that it's there."""
         if self.pending:
-            body, _, after = self.pending
-            was_saved = self.compare(after) is after
-            if was_saved and "write_id" not in body:
+            body, changed, after = self.pending
+            was_saved, has_id = self.compare(after) is after, "write_id" in body
+            if has_id and self.exports != self.all.exports:
+                # It's from before an export, and the loaded database can't tell whether it has that write. So it may not do it.
+                if (code := json.loads(self.client.send(body)[1]).get("error", {}).get("code")) != "write_id_too_old":
+                    if code == "stopping":
+                        raise ConnectionError(code)
+                    problem(f"{self.name}: a write from before the export got {code or 'done'}, and not write_id_too_old")
+                body = json.dumps({**json.loads(body), "write_id": uuid7()})
+                self.pending, self.exports, has_id = (body, changed, after), self.all.exports, not was_saved
+                self.counts["refused after an export"] += 1
+            if was_saved and not has_id:
                 self.rows, self.pending = after, None
             else:
                 self.settle()
@@ -354,8 +373,8 @@ def leave(server, login, body, after):
 
 
 class Rewriter(Person):
-    """Writes one long text over and over, about four times a second. That's megabytes in the log, however slow the machine is, so a log
-    that nobody tidies up shows. After a kill, the text is the old one or the new one, and never some of each."""
+    """Writes one long text over and over, up to four times a second. That's what fills the log, so a log that nobody tidies up shows. After
+    a kill, the text is the old one or the new one, and never some of each."""
 
     def __init__(self, everyone, seed):
         super().__init__(everyone, "rewriter", seed)
@@ -413,6 +432,115 @@ class Reader(Person):
             if got != [[8]]:
                 problem(f"{self.name}: from place {start} there are {got} ways of three steps, not 8")
         self.counts["read"] += 1
+
+
+class Finder(Person):
+    """Has photos that nobody else changes, each with a vector, and asks which are nearest to somewhere."""
+
+    MOST = 150
+
+    def __init__(self, everyone, seed):
+        super().__init__(everyone, "finder", seed)
+        self.next, self.could = 0, [{}]  # which photos can be there: number -> vector, or None
+
+    def back(self):
+        there = {n: looks and [float(x) for x in looks] for n, looks in self.client.ask("select number, looks from Photo")["rows"]}
+        if there not in self.could:
+            problem(f"{self.name}: it should have {' or '.join(str(len(one)) for one in self.could)} photos, and there are {len(there)}, or they look different")
+        self.could = [there]
+
+    compare = back
+
+    def somewhere(self):
+        # Whole numbers, so that every distance is exact and two are the same only if they really are.
+        return [self.random.randint(-3, 3) for _ in range(8)]
+
+    def work(self):
+        r, now = self.random, self.could[-1]
+        if r.random() < 0.6:
+            here = self.somewhere()
+            square = lambda number: sum((a - b) ** 2 for a, b in zip(now[number], here))
+            want = sorted((square(n), n) for n, looks in now.items() if looks)[:5]
+            got = self.client.ask("select number, distance(looks, $here) as far from Photo where looks is not null order by distance(looks, $here), number limit 5", {"here": str(here)})["rows"]
+            if [n for n, _ in got] != [n for _, n in want] or any(abs(float(far) - math.sqrt(d)) > 1e-5 for (_, far), (d, _) in zip(got, want)):
+                problem(f"{self.name}: the nearest to {here} are {[[n, math.sqrt(d)] for d, n in want]}, and it says {got}")
+            self.counts["nearest"] += 1
+            return
+        after = dict(now)
+        if len(now) >= self.MOST:
+            gone = r.sample(sorted(now), 50)
+            query = "; ".join(f"delete from Photo where number = {n}" for n in gone)
+            for n in gone:
+                del after[n]
+        elif now and r.random() < 0.5:
+            n = r.choice(sorted(now))
+            after[n] = None if r.random() < 0.2 else self.somewhere()
+            query = f"update Photo set looks = {written(after[n])} where number = {n}"
+        else:
+            new = range(self.next, self.next + r.randint(1, 10))
+            self.next = new.stop
+            after.update((n, self.somewhere()) for n in new)
+            query = "; ".join(f"insert into Photo set number = {n}, looks = {written(after[n])}" for n in new)
+        self.could = [now, after]
+        try:
+            self.client.ask(query)
+        except Refused as e:
+            if e.maybe_done is False:
+                self.could = [now]
+            raise
+        self.could = [after]
+
+
+def written(looks):
+    return f"'{looks}'" if looks else "null"
+
+
+class Builder(Person):
+    """Changes the structure, over and over: of a table that it knows every row of, and of one that the sellers use."""
+
+    # What each stage changes, and then which fields a row has and what's in them. The last one leads to the first again.
+    STAGES = [
+        ("alter table Shift drop unique (number, name), drop check (amount >= 0), drop column grade with data", "amount, name", lambda n: [n % 50, f"name {n % 90}"]),
+        ("alter table Shift alter column amount type decimal(2)", "amount, name", lambda n: [f"{n % 50}.00", f"name {n % 90}"]),
+        ("alter table Shift add column grade enum('low', 'high') default 'low', add check (amount >= 0)", "amount, name, grade", lambda n: [f"{n % 50}.00", f"name {n % 90}", "low"]),
+        ("create index on Shift (name); create index on Shift (grade, amount); create index on Line (quantity)", "amount, name, grade", lambda n: [f"{n % 50}.00", f"name {n % 90}", "low"]),
+        ("alter table Shift add unique (number, name), alter column amount type int", "amount, name, grade", lambda n: [n % 50, f"name {n % 90}", "low"]),
+        ("drop index on Shift (name); drop index on Shift (grade, amount); drop index on Line (quantity)", "amount, name, grade", lambda n: [n % 50, f"name {n % 90}", "low"]),
+    ]
+
+    def __init__(self, everyone, seed):
+        super().__init__(everyone, "builder", seed)
+        self.could = [0]  # which stages it can be at
+
+    def back(self):
+        at = self.client.value("select at from Stage")
+        if at not in self.could:
+            problem(f"{self.name}: the structure should be at stage {self.could}, and it's at {at}")
+        self.could = [at]
+        _, fields, row = self.STAGES[at]
+        if (there := self.client.ask(f"select number, {fields} from Shift order by number")["rows"]) != [[n, *row(n)] for n in range(SHIFTS)]:
+            problem(f"{self.name}: at stage {at}, these rows aren't what they should be: {[got for n, got in enumerate(there) if got != [n, *row(n)]][:3]}, of {len(there)}")
+        # An index may answer this one, and it's the same with none.
+        if (there := self.client.value("select count(*) as n from Shift where name = 'name 7'")) != len(range(7, SHIFTS, 90)):
+            problem(f"{self.name}: at stage {at}, {there} rows are called 'name 7', and it's {len(range(7, SHIFTS, 90))}")
+
+    compare = back
+
+    def work(self):
+        now = self.could[-1]
+        then = (now + 1) % len(self.STAGES)
+        self.could = [now, then]
+        try:
+            # In the same request as the change, so this says after a kill whether the change was made.
+            self.client.ask(f"{self.STAGES[then][0]}; update Stage set at = {then} where true")
+        except Refused as e:
+            if e.maybe_done is False:
+                self.could = [now]
+            raise
+        self.could = [then]
+        self.compare()
+        self.counts["structure changes"] += 1
+        time.sleep(0.2)
 
 
 class Slow(Person):
@@ -589,14 +717,18 @@ def growing(looks):
     return found
 
 
+def most_log(given):
+    """How many MB the log files can take. `shop` has two, each of which can get to twice the limit before a write waits. A file grows 16
+    MiB at a time. The small database's log stays under 20 MB."""
+    return 2 * STEP * math.ceil(2 * given.log_mb / 16) + 20
+
+
 def too_big(looks, given):
     """What takes more of the disk than it ever should, however steady it is. A file grows 16 MiB at a time, so one that grows slowly
-    stands still for minutes in between, and `growing` can't see it. `shop` has two log files, each of which can get to twice the limit
-    before a write waits, and the small database's log stays under 20 MB. The rows are about as many all the time and fit in one step. What
-    a slow reader still needs of the long texts takes a few more. The IDs of writes are kept for a day, so they get a little room for each
+    stands still for minutes in between, and `growing` can't see it. The rows are about as many all the time and fit in one step. What a
+    slow reader still needs of the long texts takes a few more. The IDs of writes are kept for a day, so they get a little room for each
     second."""
-    step = 16.8
-    most = {"log files MB": 2 * step * math.ceil(2 * given.log_mb / 16) + 20, "data files MB": 4 * step + 0.01 * given.seconds}
+    most = {"log files MB": most_log(given), "data files MB": 4 * STEP + 0.01 * given.seconds}
     return [f"{what}: {max(look[what] for look in looks):.0f}, and {limit:.0f} is plenty" for what, limit in most.items() if looks and max(look[what] for look in looks) > limit]
 
 
@@ -669,10 +801,11 @@ class Piped(Real):
 class Everyone:
     def __init__(self, server, given, seed):
         self.server, self.ids, self.pause, self.is_killing, self.machine = server, given.ids, Pause(), False, Machine(server)
+        self.exports = 0
         self.life = 0  # It's odd from just before the server is told to end until it has started again.
         self.machine.start()
         self.sellers = [Seller(self, i + 1, seed) for i in range(given.clients)]
-        self.people = [*self.sellers, *(Reader(self, f"reader {i}", seed) for i in range(3)), *(Slow(self, f"slow {i}", seed) for i in range(4)), Rewriter(self, seed), Manager(self, seed)]
+        self.people = [*self.sellers, *(Reader(self, f"reader {i}", seed) for i in range(3)), *(Slow(self, f"slow {i}", seed) for i in range(4)), Finder(self, seed), Builder(self, seed), Rewriter(self, seed), Manager(self, seed)]
         self.threads = [threading.Thread(target=p.run, daemon=True) for p in self.people]
 
     def commits(self):
@@ -690,7 +823,24 @@ class Everyone:
         self.pause.go_on()
         return now, found
 
-    def end_server(self, how):
+    def go_on_from_an_export(self):
+        """Exports everything, loads it into a new folder, and puts that in the place of the old one."""
+        s = self.server
+        new, users = s.folder / "loaded", s.folder / "users.json"
+        steps, exports = [], []
+        for name in s.command("databases", s.data).stdout.split():
+            exports.append(s.folder / f"exported {name}")
+            steps += [("export", s.data, name, exports[-1]), ("full-check", exports[-1]), ("load", new, name, exports[-1])]
+        for step in [*steps, ("export-users", s.data, users), ("load-users", new, users)]:
+            if (ran := s.command(*step, works=False)).returncode:
+                raise SystemExit(f"PROBLEM  {step[0]} ended with {ran.returncode}: {ran.stdout[-300:]}{ran.stderr[-300:]}")
+        for old in (s.data, *exports):
+            shutil.rmtree(old)
+        users.unlink()
+        new.rename(s.data)
+        self.exports += 1
+
+    def end_server(self, how, is_exported=False):
         """Ends it while somebody waits for a write, and starts it again."""
         until = time.monotonic() + 10
         while not any(s.pending for s in self.sellers) and time.monotonic() < until:
@@ -702,6 +852,8 @@ class Everyone:
         if code != (0 if how == signal.SIGTERM else -how):
             problem(f"{how.name} ended it with {code}: {self.server.log()[-300:]}")
         self.say_odd_lines()
+        if is_exported:
+            self.go_on_from_an_export()
         self.server.start()
         self.life += 1
 
@@ -750,15 +902,20 @@ def run(server, given, seed):
     c.ask("; ".join(f"insert into Place set number = {i}" for i in range(PLACES)))
     c.ask("; ".join(f"insert into Road set number = {i * 2 + k}, origin = one(Place where number = {i}), destination = one(Place where number = {(i + 1 + k) % PLACES})" for i in range(PLACES) for k in (0, 1)))
     c.ask("insert into Text set number = 1, words = $words", {"words": Rewriter.text(0)})
+    c.ask("insert into Stage set at = 0; " + "; ".join(f"insert into Shift set number = {n}, amount = {n % 50}, name = 'name {n % 90}'" for n in range(SHIFTS)))
     c.close()
     everyone = Everyone(server, given, seed)
     for t in everyone.threads:
         t.start()
 
-    def watch(rounds, before):
-        """Looks this many times, and up to twice as often if something seems to grow. `before` is what comes before each look."""
+    def long_texts():
+        return sum(p.counts["long texts"] for p in everyone.people) * LONG / 1e6
+
+    def watch(rounds, before, texts=0):
+        """Looks this many times, and up to twice as often if something seems to grow. `before` is what comes before each look. On a busy
+        machine it goes on, up to three times as long, until there have been `texts` MB of long texts."""
         looks, last = [], None
-        while len(looks) < rounds or growing(looks) and len(looks) < 2 * rounds:
+        while len(looks) < rounds or growing(looks) and len(looks) < 2 * rounds or long_texts() < texts and len(looks) < 3 * rounds:
             before()
             # A server that never gets quiet again takes half a minute at each look, and two of those say enough.
             if not server.alive() or len(problems) >= 20 or sum("after everyone stopped" in p for p in problems) >= 2:
@@ -774,10 +931,14 @@ def run(server, given, seed):
 
     def end_and_work():
         # The first one is always a kill, so that even a short run has one.
-        everyone.end_server(signal.SIGTERM if everyone.life and rng.random() < 0.25 else signal.SIGKILL)
+        endings = everyone.life // 2 + 1
+        everyone.end_server(signal.SIGTERM if everyone.life and rng.random() < 0.25 else signal.SIGKILL, is_exported=endings % 4 == 0)
         time.sleep(0.3 + 1.5 * rng.random())
 
-    looks = watch(given.rounds, lambda: time.sleep(given.seconds / given.rounds))
+    enough = 1.2 * most_log(given)
+    looks = watch(given.rounds, lambda: time.sleep(given.seconds / given.rounds), enough)
+    if server.alive() and len(problems) < 20 and long_texts() < enough:
+        problem(f"only {long_texts():.0f} MB of long texts went into the log, so a log that nobody tidies up wouldn't show")
     everyone.is_killing = True
     if given.kills and server.alive() and len(problems) < 20:
         print("  Now the endings.", flush=True)
@@ -791,7 +952,7 @@ def run(server, given, seed):
         return problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
     # Twice, because the last things that were saved have to be there after another start too.
     for is_again in (False, True):
-        for p in (*everyone.sellers, *everyone.people[-2:]):
+        for p in (*everyone.sellers, *everyone.people[-4:]):
             p.life, p.client = everyone.life, server.client(timeout=PATIENCE)
             try:
                 p.back()
@@ -807,9 +968,11 @@ def run(server, given, seed):
             server.start()
     counts = sum((p.counts for p in everyone.people), collections.Counter())
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(counts.items())))
-    wanted = ["added", "deleted", "changed", "moved", "read", "slow while others write", "half a body", "users", "databases", "long texts"]
+    wanted = ["added", "deleted", "changed", "moved", "read", "slow while others write", "half a body", "users", "databases", "long texts", "nearest", "structure changes"]
     wanted += ["left, and sent it again"] if given.ids else []
     wanted += ["cut off", "settled after a kill"] if given.kills >= 3 else []
+    if given.kills >= 4 and not everyone.exports:
+        problem("it never went on from an export, so this shows less than it says")
     for what in wanted:
         if not counts[what]:
             problem(f"'{what}' never happened, so this shows less than it says")
