@@ -202,6 +202,7 @@ priv fn push_failure(mut out: std.bytes.Bytes, e: hemolith.client.Error, by_row:
     std.json.push_str(mut out, e.code)
     out.push_str(",\"message\":")
     std.json.push_str(mut out, e.message)
+    if e.happened { out.push_str(",\"happened\":true") }
     if e.ending is .Unknown && e.write_id is .Some(id) { out.push_str(",\"write_id\":\"${id.text()}\"") }
     if by_row { out.push_str(",\"rows_before\":${e.rows_before}") }
 }
