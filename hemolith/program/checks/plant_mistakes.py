@@ -35,6 +35,7 @@ def cuts(words):
 
 # Blood's own tests, for what can't be brought about from outside.
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
+TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
 # What goes wrong, the file, the code as it is, the broken version, and the check that has to notice. Several pieces of code go in tuples,
@@ -184,7 +185,9 @@ MISTAKES = [
      ("    let done = try hemolith.server.get_ready(settings)\n    let ready = match move done {\n        .Ok(ready) => ready,\n        .Err(why) => {\n            std.sync.Shared.release_with(move shared) { move e => e.close() }\n            fail Failed { text: why.message.clone() }\n        },\n    }\n",
       "hemolith.server.serve_ready(settings, ready)", "    ready.close()\n"), ("", "hemolith.server.serve(settings)", ""), KILL),
     ("a long line about folders that stay is cut off", E + "keep.blood",
-     "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", databases("what_stays")),
+     "if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }", "if false { break }", TELLING),
+    ("what happened is forgotten if it didn't fit", E + "keep.blood",
+     "MOST_NOTES_BYTES { break }\n            all[i].told = .Some(now)", "MOST_NOTES_BYTES { all[i].told = .Some(now); continue }\n            all[i].told = .Some(now)", TELLING),
     ("nobody hears how many more databases can't be opened", E + "keep.blood",
      "{ others += 1; continue }", "{ continue }", databases("what_stays")),
     ("why a folder stays is forgotten if someone else has the turn", E + "keep.blood",

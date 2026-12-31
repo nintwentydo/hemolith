@@ -1,0 +1,42 @@
+/// What the server's log hears when a lot happens at once.
+namespace hemolith.engine
+
+priv fn notes(count: u64, text: str) -> Vec<Note> { [Note { text: "$text $i.", told: .None } for i in 0u64..count] }
+
+/// Looks ten times a second, as the server does, for as long as there's something to tell. Gives every note that was told, in order.
+priv fn listen(mut all: Vec<Note>) -> Vec<str> {
+    let heard: Vec<str> = []
+    let now: u64 = 5 * MS
+    while all.len() > 0 && now < 600_000 * MS {
+        let (found, bytes) = notes_now(mut all, now)
+        let line = std.text.join(found, " ")
+        assert line.len() <= bytes
+        // Only a note that's longer than this by itself may go over.
+        assert bytes <= MOST_NOTES_BYTES || found.len() == 1
+        for f in found { if !heard.contains(f) { heard.push(f.clone()) } }
+        now += 100 * MS
+    }
+    heard
+}
+
+test "telling: each of many notes is told, a few at a time and in order" {
+    let all = notes(MOST_NOTES, "The folder of a removed database stays, because the server didn't make what's still in it. It's number")
+    let texts = [n.text.clone() for n in all]
+    assert listen(mut all) == texts
+}
+
+test "telling: a note that's too long for the others is told by itself" {
+    let all = notes(2, "short")
+    all.push(Note { text: "long ".repeat(140), told: .None })
+    all.push(Note { text: "last", told: .None })
+    let texts = [n.text.clone() for n in all]
+    assert listen(mut all) == texts
+}
+
+test "telling: a note stays long enough for the server to see it" {
+    let all = notes(1, "one")
+    assert notes_now(mut all, 0).0.len() == 1
+    assert notes_now(mut all, 1_400 * MS).0.len() == 1
+    assert notes_now(mut all, 1_600 * MS).0.is_empty()
+    assert all.is_empty()
+}

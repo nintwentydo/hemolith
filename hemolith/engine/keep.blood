@@ -90,24 +90,28 @@ fn Engine.note(e: Engine, text: str) {
     e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
 }
 
+/// The notes to tell now, and how long they are together. It forgets those that have been told for long enough.
+fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
+    all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
+    let found: Vec<str> = []
+    let bytes: u64 = 0
+    // The ones that have been told come first, and they did fit.
+    for i in 0..all.len() {
+        let more = all[i].text.len() + 1
+        if all[i].told.is_none() {
+            if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }
+            all[i].told = .Some(now)
+        }
+        bytes += more
+        found.push(all[i].text.clone())
+    }
+    (found, bytes)
+}
+
 /// What's wrong now, and what went wrong a moment ago. `.None` when all is well. What happened and doesn't fit any more comes the next time.
 pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let found: Vec<str> = []
-    let bytes: u64 = 0
-    e.notes.with { mut all =>
-        all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
-        // The ones that have been told come first, and they did fit.
-        for i in 0..all.len() {
-            let more = all[i].text.len() + 1
-            if all[i].told.is_none() {
-                if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }
-                all[i].told = .Some(now)
-            }
-            bytes += more
-            found.push(all[i].text.clone())
-        }
-    }
+    let (found, bytes) = e.notes.with { mut all => notes_now(mut all, now) }
     let own: Option<str> = e.own_trouble.with { mut why => why.clone() }
     if own is .Some(why) { bytes += why.len() + 1; found.push(why.clone()) }
     let others: u64 = 0
