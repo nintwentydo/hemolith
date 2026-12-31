@@ -258,7 +258,9 @@ def faster(program, _):
         after_stop = work_to_open(server)
         need_rows(server, databases, 2 * rows, "after a clean stop")
         need(server.stop() == 0, "it didn't stop cleanly at the end")
-    need(after_stop < after_kill / 2, f"a start after a clean stop took {after_stop:.2f} s of processor time, and after a kill {after_kill:.2f} s")
+    # What's left is reading both log files to their end, which every start does. If the stop didn't clear them, the second start would take
+    # longer than the first, because there are twice as many rows by then.
+    need(after_stop < after_kill * 0.7, f"a start after a clean stop took {after_stop:.2f} s of processor time, and after a kill {after_kill:.2f} s")
     return f"with {rows} new rows in each of {len(databases)} databases, the next start took {after_stop:.2f} s of processor time after a clean stop, and {after_kill:.2f} s after a kill"
 
 
