@@ -305,11 +305,11 @@ If that disk fails just as you remove a database, the answer has `"maybe_done": 
 
 **If you put back a copy of the folder,** put back all of it: `users` and `databases` together, both from the same time. The list of databases is in `users`, so an older `users` doesn't know the databases that were made after it. Then:
 
-- The server names every folder in `databases` that isn't on its list, each time it starts. It never uses one, deletes one or gives its number to a new database.
+- Each time the server starts, it names the folders in `databases` that aren't on its list. After 20 of them, it only says how many more there are. If a slow disk keeps it from looking, it says that instead. It never uses one, deletes one or gives its number to a new database.
 - A database whose folder or `data` file is from another one isn't opened. The log says which. **But nothing notices if only `log0` and `log1` are from another one,** and that ruins the database. So empty a folder before you copy another one there, and always copy all of it.
 - To get a database back that isn't on the list, stop the server and put back the `users` that goes with it. If its files are mixed up, put back a whole copy of the folder, `users` and `databases` together.
 
-**Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. That's also what happens if:
+**Removing a database only deletes files that the server made.** Whatever else is in its folder stays, and so does the folder. The log says what's left and where, and you can delete it yourself. If too much happens at once, it says how many things it left out. That's also what happens if:
 
 - you moved something to another disk and left a link, and it was the database, part of it, all of `databases` or `users`, or a file in `users`. A copy of the server can have the same link, and still need the files.
 - the `data` file in there isn't this database's, such as one that you copied there from another. Then nothing in the folder goes, because the log files beside it could belong with it.

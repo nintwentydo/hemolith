@@ -6,6 +6,8 @@
 
 import argparse
 import collections
+import contextlib
+import http.client
 import itertools
 import json
 import os
@@ -980,6 +982,51 @@ def left_alone(program):
         check((code := refusal(server.client().ask, look, database="shop")) is None, f"after a new start it gets {code}")
 
 
+def never_finished(program):
+    """The server is killed while it makes databases. Nobody will ever open those, so the next start doesn't need files for them. With a
+    lot of them it couldn't start, and only a start would have cleared them up. `create-database` clears them up too."""
+    connections = 5
+    with Real(program, ("a",), slow=(100, "databases/"), connections=connections, running=connections) as server:
+        def wanted():
+            """How many files a start asks for. It says so if it can't have them."""
+            ran = subprocess.run(["prlimit", "--nofile=100", program, "serve", server.data, "port=0", f"connections={connections}", f"running={connections}"], capture_output=True, text=True, timeout=60)
+            found = re.search(r"connections need (\d+) open files", ran.stderr)
+            check(ran.returncode == 1 and found is not None, f"a start with room for 100 files ended with {ran.returncode}: {ran.stderr[-600:]}")
+            return found and int(found[1])
+
+        def folders():
+            return {p.name for p in (server.data / "databases").iterdir()}
+
+        def make(name):
+            with contextlib.suppress(ConnectionError, http.client.HTTPException):  # The server is killed before it can answer.
+                refusal(server.client(timeout=60).manage, "create_database", database=name)
+
+        before, tries, left, listed = wanted(), 0, set(), ["a"]
+        # On a very busy machine, they can be finished before this gets to kill it.
+        while len(left) - len(listed) < 2:
+            tries += 1
+            if tries > 5:
+                raise SystemExit(f"This shows nothing: the server was killed {tries - 1} times while it made databases, and there are {len(left)} folders for {listed}")
+            server.start()
+            there = len(folders())
+            for i in range(3):
+                threading.Thread(target=make, args=(f"b{tries}.{i}",), daemon=True).start()
+            until = time.monotonic() + 30
+            while len(folders()) < there + 2 and time.monotonic() < until:
+                time.sleep(0.01)
+            server.stop(9)
+            left, listed = folders(), server.command("databases", server.data).stdout.split()
+        check(wanted() == before + 4 * (len(listed) - 1), f"with {len(left) - len(listed)} databases that were never finished, a start wants {wanted()} files instead of {before}")
+        # Someone has a file of their own in there. So the folders stay, and that's said even if the new database can't be made.
+        for name in left - {"1"}:
+            (server.data / "databases" / name / "notes.txt").write_text("mine")
+        ran = server.command("create-database", server.data, "a", works=False)
+        check(ran.returncode == 1 and "'a' wasn't made" in ran.stderr, f"making a database with a name that's taken ended with {ran.returncode}: {ran.stderr}")
+        cleared = {name for name in folders() if [p.name for p in (server.data / "databases" / name).iterdir()] == ["notes.txt"]}
+        check(len(cleared) == len(left) - len(listed), f"{len(left) - len(listed)} databases were never finished, and `create-database` cleared up {sorted(cleared)}")
+        check(all(f"databases/{name} stays, because" in ran.stderr for name in cleared), f"nobody said why {sorted(cleared)} stay: {ran.stderr}")
+
+
 def removal_in_doubt(program):
     """The disk fails while a removal is being saved, so nobody knows whether the database still exists. Until that's certain, nobody may
     be told that a row was saved in it: if it did go, the row goes too. The others go on."""
@@ -1391,7 +1438,7 @@ def any_disk(program):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-CHECKS = [any_disk, stays_shut, busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
+CHECKS = [any_disk, stays_shut, busy_disk, never_finished, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():

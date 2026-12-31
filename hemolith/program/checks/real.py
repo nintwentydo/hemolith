@@ -253,11 +253,25 @@ class Real:
         self.badly_closed += bool(named)
         return None
 
-    def pull_plug(self, rng):
-        """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""
+    def wait_for_log(self, folder, write_id, is_over):
+        """Waits until the write with this ID is in the log of the database in this folder. False if `is_over` comes first. Its flush comes next, and
+        with PLUG_SLOW that lasts long enough to end the server in the middle."""
+        want, at = bytes.fromhex(write_id.replace("-", "")), 0
+        while not is_over():
+            with open(self.folder / "journal", "rb") as f:
+                for at, kind, path, offset, *_ in plug_c.records(f, at):
+                    if kind in (plug_c.WRITE, plug_c.ZEROS) and f"/{folder}/log" in path:
+                        with open(path, "rb") as log:
+                            if want in os.pread(log.fileno(), 1 << 20, offset):
+                                return True
+            time.sleep(0.005)
+        return False
+
+    def pull_plug(self, rng, how=None):
+        """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone, or `all` or `none` of it."""
         self.stop(signal.SIGKILL)
         if self.plug:
-            self.sectors_lost += plug_c.pull(self.folder / "journal", rng)
+            self.sectors_lost += plug_c.pull(self.folder / "journal", rng, how)
 
     def fail_flush(self, path, lose=False, always=None, after=0):
         """Makes the next flush of a file with this in its path fail, once. With `always`, that many in 100 fail, until `mend`. The first

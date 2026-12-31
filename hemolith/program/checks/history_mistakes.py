@@ -24,6 +24,7 @@ from pathlib import Path
 
 from plant_mistakes import copy_workspace
 from real import WORKSPACE, build
+from ending import run_with_limit  # After real.py, which says where that is.
 
 HERE = Path(__file__).resolve().parent
 S, T, R, E = "hemolith/store/", "hemolith/tables/", "hemolith/run/", "hemolith/engine/"
@@ -159,7 +160,7 @@ def is_noticed(mistake, code, said):
 def run(base, name, program, words):
     folder = base / f"{name}-runs"
     folder.mkdir()
-    ran = subprocess.run([sys.executable, HERE / "histories.py", "--program", program, "--seconds", "20", "--seed", "7", *words], capture_output=True, text=True, timeout=500,
+    ran = run_with_limit([sys.executable, HERE / "histories.py", "--program", program, "--seconds", "20", "--seed", "7", *words], 500,
                          env={**os.environ, "CHECK_FOLDER": str(folder)})
     return ran.returncode, ran.stdout + ran.stderr[-600:]
 

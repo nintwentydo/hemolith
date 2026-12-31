@@ -1,0 +1,135 @@
+/// When a request has taken too long to arrive.
+namespace hemolith.server
+
+/// A client that always has the next piece ready, so the server never has to wait for one. Whenever the server looks, `there` bytes have arrived.
+/// After 60 pieces the client leaves, so that a server without a limit doesn't read for ever.
+priv layer AlwaysMore(piece: str, there: u64, sent: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Net needs { std.sys.Net } {
+    fn recv_upto(fd: std.os.Fd, mut into: std.bytes.Bytes, max_bytes: u64) -> u64 fails { std.sys.IoError } {
+        let before = sent.with() { n => n.fetch_add(1, .Relaxed) }
+        if before >= 60 { return 0 }
+        let n = std.num.min(piece.len(), max_bytes)
+        into.push_bytes(part(std.bytes.of_str(piece).view_of(), 0, n))
+        n
+    }
+    fn readable(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { there }
+    ..
+}
+
+/// A clock on which each of those pieces takes a second, and nothing else takes any time.
+priv layer SecondForEach(sent: std.sync.Shared<std.sync.Atomic<u64>>): std.sys.Clock needs { std.sys.Clock } {
+    fn now() -> u64 { sent.with() { n => n.load(.Relaxed) } * SECOND }
+    ..
+}
+
+/// What part of a request is arriving.
+@derive(Copy, Eq, Show)
+priv enum Part { Head, Body(u64), Chunks }
+
+/// Reads that part. Its time is up after 5 seconds.
+priv fn read_part(part: Part, fd: std.os.Fd, mut c: Conn, mut room: Room, shared: Shared) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
+    let until = 5 * SECOND
+    match part {
+        .Head => {
+            c.rx.push_str("GET /health HTTP/1.1\r\n")
+            let _ = read_head(fd, mut c, until, shared)?
+        },
+        .Body(length) => { let _ = read_body(fd, mut c, length, mut room, until, shared) { _ => .Ok(()) }? },
+        .Chunks => { let _ = read_chunks(fd, mut c, .Query, mut room, until, shared) { _ => .Ok(()) }? },
+    }
+}
+
+/// How reading that part ended: the code it was refused with, `left` or `whole`. And how many pieces were read.
+priv fn arrive(part: Part, piece: str, at: u32, there: u64 = 0) -> (str, u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { StartError, std.sys.IoError } {
+    let how = ""
+    let fd = std.sys.Net.listen(check_settings(Settings {})?.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+    let sent = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move sent)
+    let shared = shared_for(Settings {}, at)
+    provide { AlwaysMore(piece, there, sent), SecondForEach(sent) } {
+        with_conn(move fd, shared) { fd, mut c =>
+            let room = Room {}
+            let ended = try read_part(part, fd, mut c, mut room, shared)
+            leave(move room, shared)
+            how = match move ended { .Ok(_) => "whole", .Err(.Left) => "left", .Err(.Refused(r)) => r.error.code.clone() }
+        }
+    }
+    end_shared(move shared)
+    (how, sent.with() { n => n.load(.Relaxed) })
+}
+
+test "a client that always has more runs out of time all the same, and doesn't hold up a server that stops" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        // An extension of a chunk isn't part of the body, so there's no limit on how many bytes of those can come.
+        for (part, piece, late) in [(Part.Head, "X-A: b\r\n", "head_too_slow"), (.Body(1000), "x", "request_too_slow"), (.Chunks, "1;more=of-this\r\nx\r\n", "request_too_slow")] {
+            for there in [0u64, 1, 7] { std.test.assert_eq("$part, $there there", arrive(part, piece, SERVING, there * piece.len())?, (late.clone(), 5 + there)) }
+            for at in [FINISHING, STOPPING] { std.test.assert_eq("$part in phase $at", arrive(part, piece, at, 7)?, ("stopping", 0)) }
+        }
+    }
+}
+
+test "what had arrived when the time was up still counts, and nothing after that" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live } {
+        for (pieces, there, want) in [(5u64, 0u64, "whole"), (6, 0, "request_too_slow"), (6, 1, "whole"), (8, 3, "whole"), (9, 3, "request_too_slow")] {
+            std.test.assert_eq("$pieces, $there there", arrive(.Body(pieces), "x", SERVING, there)?, (want.clone(), std.num.min(pieces, 5 + there)))
+        }
+        // Three bytes come at a time, and only one or two of the sixth piece had arrived.
+        std.test.assert_eq("one byte short", arrive(.Body(17), "xyz", SERVING, 1)?, ("request_too_slow", 6))
+        std.test.assert_eq("just enough", arrive(.Body(17), "xyz", SERVING, 2)?, ("whole", 6))
+        // More than one read can take.
+        let piece = "x".repeat(READ_BYTES)
+        for (pieces, want) in [(7u64, "whole"), (8, "request_too_slow")] {
+            std.test.assert_eq("$pieces big pieces", arrive(.Body(pieces * READ_BYTES), piece, SERVING, 2 * READ_BYTES)?, (want.clone(), 7))
+        }
+    }
+}
+
+/// For requests that need no login.
+priv layer NoLogins: Database {
+    fn has_admin() -> bool { true }
+    fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } { fail .BadLogin }
+    fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { .None }
+    fn run(work: Work, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } { fail server_stopping() }
+    fn upkeep() fails { UpkeepError } { }
+    fn is_whole() -> bool { true }
+    fn if_it_cant_close() -> Option<str> { .None }
+}
+
+/// What a client hears that says this, or that always has another `piece`. And how many of those the server read.
+priv fn hear(settings: Settings, at: u32, said: str, piece: str = "") -> (str, u64)
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { StartError, std.sys.IoError } {
+    let address = check_settings(settings)?
+    let listener = std.sys.Net.listen(address.with_port(0), std.sys.ListenOptions { backlog: 1 })?
+    defer std.sys.Net.close_quiet(move listener)
+    let client = std.sys.Net.connect(address.with_port(std.sys.Net.local_port(listener)?), .None)?
+    defer std.sys.Net.close_quiet(move client)
+    std.sys.Net.send(client, said)?
+    let fd = std.sys.Net.accept_nonblocking(listener)?
+    let sent = std.sync.Shared.new(std.sync.Atomic.new(0u64))
+    defer std.sync.Shared.release(move sent)
+    let shared = shared_for(settings, at)
+    if piece.is_empty() { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } }
+    else { provide { AlwaysMore(piece, 0, sent), SecondForEach(sent) } { with_conn(move fd, shared) { fd, mut c => let _ = one_request(fd, mut c, shared) } } }
+    end_shared(move shared)
+    let got = std.bytes.Bytes.new()
+    let _ = std.sys.Net.recv_upto(client, mut got, 1000)?
+    (std.text.from_utf8_lossy(got.view_of()).clone(), sent.with() { n => n.load(.Relaxed) })
+}
+
+// Closing the connection without a word would leave the client to guess whether a write happened.
+test "a request that's there when the server begins to stop still gets an answer" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, NoLogins, Saves } {
+        let (heard, _) = hear(Settings {}, FINISHING, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n")?
+        assert heard.starts_with("HTTP/1.1 200 ")
+    }
+}
+
+test "a head can't take longer than the whole request may" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.sys.Poll.Live, std.sys.Random.Fixed, NoLogins, Saves } {
+        for (head, all, limit) in [(10_000u64, 3_000u64, 3u64), (3_000, 10_000, 3)] {
+            let (heard, pieces) = hear(Settings { head_time_ms: head, request_time_ms: all }, SERVING, "", "a")?
+            assert heard.contains("head_too_slow") && heard.contains("within ${limit * 1000} ms")
+            // The time counts from the first piece. After the refusal, what still comes is dropped for a moment.
+            std.test.assert_eq("a head of $head ms, and $all in all", pieces, 1 + limit + LINGER_MS / 1000)
+        }
+    }
+}

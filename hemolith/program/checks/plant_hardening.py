@@ -22,6 +22,7 @@ from pathlib import Path
 
 from plant_mistakes import copy_workspace
 from real import WORKSPACE, build
+from ending import end_all  # After real.py, which says where that is.
 
 LONG = ("long.py", "--seconds", "40", "--rounds", "12", "--kills", "0", "--clients", "8", "--seed", "1")
 
@@ -190,7 +191,8 @@ def plant(source, base, number, mistake, given, running):
         except subprocess.TimeoutExpired:
             return f"{script} hadn't ended after ten minutes", ""
         finally:
-            check.kill()
+            if check.poll() is None:
+                end_all(check.pid)
             check.wait()
         if want is None:
             return "" if check.returncode == 0 else f"{script} complains, and nothing is wrong: {(out + err)[-1500:]}", out.splitlines()[-1] if out else ""
