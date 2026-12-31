@@ -1,0 +1,119 @@
+/// Nobody waits for the disk any longer than they have to: not for everything in memory, and not for a whole tidy-up.
+namespace hemolith.store
+
+/// Writes every page that's only in memory to the data file, the way that a write makes room.
+fn Session.write_out(s: Session) needs { std.sys.Fs } fails { Error } { while s.squeeze()? {} }
+
+/// Saves until this many pages are only in memory.
+priv fn fill_memory(db: Store, s: Session, pages: u64) needs { std.sys.Fs } fails { Error } {
+    let i: u64 = 0
+    while db.stats().unwritten < pages { save(s, 1, "k$i", "x".repeat(3000))?; i += 1 }
+}
+
+test "pace: a write that finds memory full writes out one burst, and not everything" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        fill_memory(db, s, 200)?
+        let before = db.stats()
+        assert s.squeeze()?
+        let after = db.stats()
+        let _ = dbg("$before, then $after")
+        assert before.unwritten >= 200 && before.squeezes == 0
+        let burst = small().burst / hemolith.pages.PAGE
+        assert after.squeezes == 1 && after.written - before.written == burst
+        // Pages that nobody needs any more are dropped as well.
+        assert after.unwritten <= before.unwritten - burst && after.unwritten >= before.unwritten - burst - before.free
+    }
+}
+
+/// This many long values in one write.
+priv fn save_large(s: Session, count: u64) needs { std.sys.Fs } fails { Error } {
+    let w = s.begin()?
+    let made = try { for i in 0u64..count { w.put(s, 1, std.bytes.of_str("k$i").view_of(), std.bytes.of_str("x".repeat(3000)).view_of())? } }
+    if made is .Err(e) { w.give_up(s, ()).wait(s)?; fail e }
+    w.finish(s, 0, change(1, "many", "x").view_of(), .Ordinary)?
+}
+
+test "pace: a write that's bigger than memory writes itself out, a burst at a time" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        // Memory has room for about 50 new pages.
+        let options = Options { log_limit: 1 << 30, write_bytes: 8_388_608, ..tight() }
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let before = db.stats()
+        save_large(s, 400)?
+        let after = db.stats()
+        let _ = dbg("$before, then $after")
+        assert after.written - before.written > 2 * db.core.most_unwritten && after.squeezes > 5
+        // What's left is what still fits.
+        assert after.unwritten <= db.core.most_unwritten
+        for i in 0u64..400 { assert value_of(s, 1, "k$i")? == .Some("x".repeat(3000)) }
+        is_healthy(s)?
+        // And with a tidy-up straight after it.
+        s.tidy()?
+        for i in 0u64..400 { assert value_of(s, 1, "k$i")? == .Some("x".repeat(3000)) }
+        is_healthy(s)?
+    }
+}
+
+/// Whether a write that's bigger than memory hears that the store stopped.
+priv fn hears_of_stop(db: Store) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    match (try save_large(s, 200)) { .Err(.Stopped) => true, _ => false }
+}
+
+test "pace: a write that waits for room in memory hears about it when the store stops" {
+    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        create("/db", small())?
+        let db = open<Error>("/db", Options { log_limit: 1 << 30, burst: 8_388_608, write_bytes: 8_388_608, ..tight() }, again)?
+        defer db.close()
+        let keeper = db.open_session()?
+        defer keeper.close()
+        keeper.upkeep()?
+        for i in 0u64..4 { save(keeper, 1, "first$i", "x".repeat(3000))? }
+        // The tidy-up's first flush gets stuck, and then it fails.
+        Drive.set_faults(Faults { hold: 1, flush: 1 })
+        let (tidied, heard) = (true, false)
+        scope {
+            let one = fork { tidies(db) }
+            Drive.wait_for_hold()
+            let two = fork { hears_of_stop(db) }
+            // Until it has found memory full a few times. The one with the file is stuck, so there won't be any room.
+            for _ in 0u64..500 { if db.stats().squeezes < 5 { a_moment() } }
+            assert db.stats().squeezes >= 5
+            Drive.let_go()
+            tidied = std.tasks.Task.join_ok(move one)
+            heard = std.tasks.Task.join_ok(move two)
+        }
+        assert !tidied && heard
+        // And nobody keeps the turn.
+        assert db.core.turn.try_acquire(1)
+        db.core.turn.release(1)
+    }
+}
+
+test "pace: memory that's filling up gets a tidy-up long before the log is due for one" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let options = Options { log_limit: 1 << 30, ..tight() }
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        let begun = db.stats().tidied
+        let round: u64 = 0
+        while db.stats().tidied == begun && round < 200 { save(s, 1, "k$round", long_value(round))?; s.upkeep()?; round += 1 }
+        let _ = dbg("after $round saves: ${db.stats()}")
+        // Nobody had to make room with the turn, because the tidy-up came first.
+        assert round > 1 && round < 200 && db.stats().squeezes == 0
+    }
+}

@@ -72,6 +72,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     }
     let Found { space, root, older, mark, unsure, known, room } = move found
     let state = State { number: root.number, logged: mark.number, names: root.names }
+    let frames = cache.stats().frames
     let core = Core {
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
@@ -79,8 +80,9 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
             saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure,
             // `save_first` says which log file it is.
-            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, tidied: 0, written: 0,
+            known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, squeezes: 0, tidied: 0, written: 0,
         }),
+        most_unwritten: frames - std.num.max(frames / 4, 1), never: std.sync.Semaphore.new(0),
         shown: std.sync.Mutex.new(Shown { state, stopped: false, looks: 0, readers: [], gone: [] }),
     }
     let log = {
