@@ -203,8 +203,11 @@ test "a row that came with its table fits a reference that can name the table" {
             // It has no order.
             ("select n from One where id < $$p", "type_mismatch"),
             ("select n from One where $$p >= id", "type_mismatch"),
-            ("select count(*) as n from Every where any < $$p", "type_mismatch"),
             ("select n from One where $$p < $$nothing", "type_mismatch"),
+            // Beside a reference, it's a whole row, the same as the reference is.
+            ("select count(*) as n from Every where any < $$p", "whole_row"),
+            ("select count(*) as n from Every where $$p <= one", "whole_row"),
+            ("select count(*) as n from Every where any.id < $$p", "type_mismatch"),
             // Only something that has a table of its own can meet it.
             ("select n from One where $$p = $$plain", "type_mismatch"),
             ("select n from One where $$p = $$text", "type_mismatch"),
@@ -225,14 +228,121 @@ test "a row that came with its table fits a reference that can name the table" {
             assert saved(field, "$$p", params)? == "type_mismatch"
             for use in COMPARED { assert asked(store, use, field, "$$p", params) == "type_mismatch" }
         }
-        for use in ALONE { assert asked(store, use, "", "$$p", params) == "type_mismatch" }
-        let made = both_say_afresh(every_type(), "insert into One set id = $$fresh, n = 5; select n from One where id = $$fresh", params)?
-        assert made == "changed 1 n | 5"
+        // A new row's ID is only an ID. Its table is the one it's going into.
+        assert code_or_answer(both_say_afresh(every_type(), "insert into One set id = $$fresh, n = 5", params)?) == "type_mismatch"
         assert code_or_answer(both_say_afresh(every_type(), "insert into One set id = $$two, n = 5", params)?) == "type_mismatch"
         // A table that the request makes has a name from then on, and one that it drops has none.
         let later = with_param(named("New", 30))
-        assert both_say_afresh(every_type(), "create table New (n int); insert into New set id = $$p, n = 3; select n from New where id = $$p", later)? == "changed 1 n | 3"
+        assert both_say_afresh(every_type(), "create table New (n int); insert into New set id = '${uid(30).text()}', n = 3; select n from New where id = $$p", later)? == "changed 1 n | 3"
         assert code_or_answer(both_say_afresh(every_type(), "select n from One where id = $$p; create table New (n int)", later)?) == "unknown_table"
+    }
+}
+
+test "a row that came with its table can be shown, counted and grouped with nothing beside it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("${every_type()}; insert into One set n = 2")?
+        defer MemoryStore.release(move store)
+        let row = "One:${uid(99).text()}"
+        // There's no such row, and nothing here needs one.
+        let params = with_param(named("One", 99))
+        for (use, wanted) in [
+            ("# as x from One", "changed 0 x | $row | $row"), ("distinct # as x from One", "changed 0 x | $row"),
+            ("count(#) as n, count(distinct #) as d from One", "changed 0 n, d | 2, 1"), ("count(*) as n from One where # is null", "changed 0 n | 0"),
+            ("count(*) as n from One where # is not null", "changed 0 n | 2"), ("list(# from One) as l from Two", "changed 0 l | [$row, $row]"),
+            ("list(distinct # from One) as l from Two", "changed 0 l | [$row]"), ("# as x, # as y from Two", "changed 0 x, y | $row, $row"),
+            // Nothing can put it in order, add to it, or take it for true or false.
+            ("# + 1 as x from One", "type_mismatch"), ("-# as x from One", "type_mismatch"), ("min(#) as x from One", "type_mismatch"), ("sum(#) as x from One", "type_mismatch"),
+            ("list(n from One order by #) as x from Two", "type_mismatch"), ("n from One where #", "type_mismatch"), ("n from One where not #", "type_mismatch"),
+            ("n from One limit #", "bad_count"),
+        ] {
+            let said = asked(store, use, "", "$$p", params)
+            if said != wanted { dbg("$use: $said") }
+            assert said == wanted
+        }
+        // The table has to be there, even if nothing's beside it.
+        let nowhere = with_param(named("Nowhere", 99))
+        // If the ID is wrong as well, it's still the table that's refused.
+        let refused: Vec<Params> = [nowhere, with_param(.RowOrJson { table: "Nowhere", id: "bad", json: r#"{"table": "Nowhere", "id": "bad"}"# }), with_param(.Row { table: .Some("Nowhere"), id: std.Uuid.nil() })]
+        for use in ["# as x from One", "count(#) as n from One", "n from One where # is null", "n from One where # is not null", "n from One where # + 1 = 2"] {
+            for i in 0..refused.len() { assert asked(store, use, "", "$$p", refused[i]) == "unknown_table" }
+            assert asked(store, use, "", "$$p", with_param(.RowOrJson { table: "One", id: "bad", json: r#"{"table": "One", "id": "bad"}"# })) == "bad_value"
+        }
+    }
+}
+
+test "an ID with its table gives the right name, whatever order the tables are written in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Ant (n int); create table Bee (n int); create table Cat (n int); create table Dog (n int);
+            create table Tag (n int, one references Dog | Ant | Cat optional, two references Cat | Bee optional);
+            insert into Ant set id = '${uid(1).text()}', n = 1; insert into Bee set id = '${uid(2).text()}', n = 1; insert into Cat set id = '${uid(3).text()}', n = 1; insert into Dog set id = '${uid(4).text()}', n = 1;
+            insert into Tag set n = 1, one = one(Ant), two = one(Bee); insert into Tag set n = 2, one = one(Dog), two = one(Cat); insert into Tag set n = 3, one = one(Cat)")?
+        defer MemoryStore.release(move store)
+        let (ant, bee, cat, dog) = ("Ant:${uid(1).text()}", "Bee:${uid(2).text()}", "Cat:${uid(3).text()}", "Dog:${uid(4).text()}")
+        assert say(store, "select one.id as x, two.id as y from Tag order by n", Params.new(), anything) == "changed 0 x, y | $ant, $bee | $dog, $cat | $cat, null"
+        assert say(store, "select two.id as y, one.id as x from Tag order by n", Params.new(), anything) == "changed 0 y, x | $bee, $ant | $cat, $dog | null, $cat"
+        assert say(store, "select list(one.id, two.id from Tag order by n) as l from Ant", Params.new(), anything) == "changed 0 l | [$ant/$bee, $dog/$cat, $cat/null]"
+    }
+}
+
+test "sorting by whether a column is a row gives the right order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // A post and a photo with the same ID, so only the table tells them apart.
+        let same = uid(7).text()
+        let store = store_with("create table Post (n int); create table Photo (n int); create table Item (n int, owner references Post | Photo optional);
+            insert into Post set id = '$same', n = 1; insert into Photo set id = '$same', n = 1; insert into Item set n = 1, owner = one(Post); insert into Item set n = 2, owner = one(Photo); insert into Item set n = 3")?
+        defer MemoryStore.release(move store)
+        let params = with_param(.Row { table: .Some("Post"), id: uid(7) })
+        for (text, wanted) in [
+            // False comes before true, and missing comes last.
+            ("select n, owner.id as x from Item order by x = $$p, n", ["2", "1", "3"]), ("select n, owner.id as x from Item order by x != $$p, n", ["1", "2", "3"]),
+            ("select n, $$p as x from Item order by x = owner.id, n", ["2", "1", "3"]), ("select n, owner.id as x from Item order by owner = $$p, n", ["2", "1", "3"]),
+            ("select n, owner.id as x from Item order by x = owner.id and n > 1, n", ["1", "2", "3"]), ("select n, owner.id as x from Item order by x is null desc, n", ["3", "1", "2"]),
+        ] {
+            for (page, from, to) in [("", 0u64, 3u64), (" limit 1", 0, 1), (" limit 1 offset 1", 1, 2)] {
+                let said = both_say(store, "$text$page", params)
+                let rows = said.split(" | ")
+                let order: Vec<str> = [rows[i].split(",")[0].clone() for i in 1..rows.len()]
+                if order != wanted[from..to].to_vec() { dbg("$text$page: $said") }
+                assert order == wanted[from..to].to_vec()
+            }
+        }
+    }
+}
+
+test "an object that could be a row or JSON is JSON in a JSON field, and a row everywhere else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(every_type())?
+        defer MemoryStore.release(move store)
+        let there = uid(7).text()
+        for (table, id, wrong) in [("One", there.clone(), ""), ("Nowhere", there.clone(), "unknown_table"), ("One", "first", "bad_value"), ("one", there.clone(), "unknown_table"), ("One", "019b0000-0000-4000-8000-000000000001", "bad_value")] {
+            let good = wrong == ""
+            let params = with_param(.RowOrJson { table: table.clone(), id: id.clone(), json: "{\"table\": \"$table\", \"id\": \"$id\"}" })
+            params.set("row", if good { named("One", 7) } else { .Missing })
+            params.set("json", .Json("{\"table\": \"$table\", \"id\": \"$id\"}"))
+            assert saved("j", "$$p", params)? == saved("j", "$$json", params)?
+            for field in ["one", "any", "t", "i"] {
+                let got = saved(field, "$$p", params)?
+                assert if good { got == saved(field, "$$row", params)? } else { got == wrong }
+                for use in COMPARED {
+                    let said = asked(store, use, field, "$$p", params)
+                    assert if good { said == asked(store, use, field, "$$row", params) } else { said == wrong }
+                }
+            }
+            for use in ALONE {
+                let said = asked(store, use, "", "$$p", params)
+                assert if good { said == asked(store, use, "", "$$row", params) } else { said == wrong }
+            }
+            // Both in one request, either way round, and each of them twice.
+            let both = saved("j", "$$p, one = $$p", params)?
+            assert both == saved("one", "$$p, j = $$p", params)?
+            assert if good { both == saved("j", "$$json, one = $$row", params)? } else { both == wrong }
+            let said = both_say_afresh(every_type(), "update Every set j = $$p where $$p is not null; update Every set j = $$p where true; select count(*) as n from Every where one = $$p and j is not null", params)?
+            assert code_or_answer(said) == if good { "changed 2 n | 1" } else { wrong }
+        }
+        // JSON that can't be saved is refused there, and only there.
+        let odd = with_param(.RowOrJson { table: "One", id: there, json: "[" })
+        assert saved("j", "$$p", odd)? == "bad_value"
+        assert asked(store, "count(*) as n from Every where F = #", "one", "$$p", odd) == "changed 0 n | 1"
     }
 }
 

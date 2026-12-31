@@ -25,7 +25,7 @@ import conformance.run  # noqa: E402
 HERE = Path(__file__).resolve().parent
 
 # Codes that only a request over HTTP can get, beside the ones in hemolith/conform/codes.json.
-OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value"}
+OVER_HTTP = {"overflow": "bad_value", "bad_utf8": "bad_value", "bad_text": "bad_value"}
 
 # Questions that can't get the same answer over HTTP, and why. They still have to fail in just the way they're expected to. The rest of
 # such a question isn't asked, and `params.py` asks the same things in the way that HTTP has for them.
@@ -34,6 +34,7 @@ DIFFERENT = {
                                                          "which has no minus zero. An app that wants the minus sends {\"json\": -0.0}, and gets it back."),
     "Set a reference from a parameter with a table and an ID": ("The parameter 'odd' isn't a valid id", "It sends an object that only looks like a table and an ID to a JSON "
                                                                "field. Over HTTP that form is always a row, and an app that means JSON says so with {\"json\": …}."),
+    "A parameter with a table and an ID is only JSON in a JSON field": ("there's no table called that", "It's the same here, with a table that isn't there."),
 }
 
 

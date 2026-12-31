@@ -31,12 +31,12 @@ After each, this is what has to be true:
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
   - The server only ever ended because this ended it.
+  - Someone's links to another disk stay when their database is removed, and the log says so.
 
-Five things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+Four things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
   - While one database's disk hangs, the server can't start at all.
-  - Removing a database leaves a log that's on another disk.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
   - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
 
@@ -1577,26 +1577,31 @@ def measure(kit, split):
         return started, steps, roots
 
 
-# What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
-
-def known_links(kit):
-    """Whether removing a database whose log is on another disk leaves that log there, and says nothing about it."""
-    with ready(kit, "log | data", "known", 2, random.Random(1)) as c:
+def linked(kit):
+    """Removing a database whose log someone moved to another disk. The server only deletes what it made, so the links stay, with the files that
+    they lead to. It has to say so, and nobody else may ever get that folder."""
+    with ready(kit, "log | data", "linked", 2, random.Random(1)) as c:
         c.start()
-        client = c.server.client()
+        client, folder = c.server.client(), c.root / "data/databases/1"
         need(c.writers[0].add(client, 10, c.judge, True) == "yes", "it didn't take a write")
         client.manage("remove_database", database="shop")
-        client.close()
         until = time.monotonic() + 20
-        while (c.root / "data/databases/1").exists() and time.monotonic() < until:
+        while "The folder databases/1 stays, because " not in c.server.log():
+            need(time.monotonic() < until, f"the log doesn't say that the folder stays: {c.server.log()[-600:]}")
             time.sleep(0.05)
-        need(not (c.root / "data/databases/1").exists(), f"the database's folder is still there: {c.server.odd_lines()}")
-        time.sleep(1.5)
-        left = sum(f.stat().st_size for f in (c.root / "far/1").glob("log*"))
-        says_so = any(re.search(r"\blogs?\b|log[01]|far", line) for line in c.server.odd_lines())
-        went = f"removing a database leaves {left / 1e6:.0f} MB of its log on the other disk, and says nothing" if left and not says_so else None
-        return went, "removing a database with its log on another disk leaves nothing there, or says so"
+        client.manage("create_database", database="shop")
+        client.ask("create table T (n int); insert into T set n = 1", database="shop")
+        client.close()
+        for when in ("after the removal", "after a new start"):
+            there = {f.name: f.is_symlink() and f.exists() for f in folder.iterdir()}
+            need(there == {"log0": True, "log1": True}, f"{when}, this is left of the folder, and it should be two links that lead somewhere: {there}")
+            need(c.server.client().ask("select n from T", database="shop")["rows"] == [[1]], f"{when}, the new database with that name doesn't have its row")
+            need((code := c.server.stop()) == 0, f"{when}, it didn't stop cleanly, but with {code}")
+            c.server.start()
+        return "Removing a database with its log on another disk left the links there, and the log said so."
 
+
+# What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
 
 def known_kills(kit, number, data, log, what):
     """Whether being killed again and again at one moment of opening makes a database refuse and blame the disk, though nothing failed. It's
@@ -1697,7 +1702,7 @@ def main():
     if given.every is not None and given.every < 1 or given.at_once < 1:
         options.error("--every and --at-once are 1 or more")
     kinds = {kind: count for kind, (_, count) in CASES.items() if not only or kind in only}
-    checks = (known_links, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and splits[0] == "log | data" else ()
+    checks = (linked, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and splits[0] == "log | data" else ()
     if not kinds and not checks:
         options.error("the known faults are only looked at in log | data")
     stopped = []
@@ -1723,7 +1728,7 @@ def main():
                         if not numbers:
                             sys.exit(f"{kind}, {split}: there's no case to do, out of {steps} steps")
                         jobs += [(f"{kind}, {split}, number {n}", (kind, split), pool.submit(one, kit, split, kind, n, step, given.seed)) for n, step in numbers]
-                jobs += [("one of the known faults", None, pool.submit(known, check, kit)) for check in checks]
+                jobs += [(check.__name__.replace("_", " "), None, pool.submit(known, check, kit)) for check in checks]
 
                 # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows
                 # nothing.
@@ -1756,6 +1761,8 @@ def main():
                         found[key] += c.found
                         late += c.late
                         cautious += c.cautious
+                    elif isinstance(c, str):
+                        print(c, flush=True)
                     else:
                         wrong, right = c
                         print(f"KNOWN    {wrong}" if wrong else f"This is right now, so take it off the list of known faults: {right}", flush=True)

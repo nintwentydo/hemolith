@@ -14,7 +14,8 @@ namespace hemolith.schema
 /// the rows. [[save]] keeps those.
 ///
 /// It can only fail if there's a bug here, because every constant in a schema has been checked.
-/// Then it says so, because a file with a gap in it would look like a good one.
+/// Then it says so, because a file with a gap in it would look like a good one. It says so as well if a
+/// table is still to be made, because no command says that.
 pub fn print(s: Schema) -> str fails { Error } {
     let out: str = ""
     for i in 0..s.enums.len() {
@@ -26,7 +27,10 @@ pub fn print(s: Schema) -> str fails { Error } {
             out.push(";\n")
         }
     }
-    for i in 0..s.tables.len() { put_table(mut out, s, s.tables[i])? }
+    for i in 0..s.tables.len() {
+        if s.tables[i].version == 0 { fail impossible("a table that isn't made yet") }
+        put_table(mut out, s, s.tables[i])?
+    }
     for i in 0..s.tables.len() {
         for j in 0..s.tables[i].indexes.len() {
             out.push("create index ")

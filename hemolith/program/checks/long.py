@@ -793,8 +793,11 @@ def run(server, given, seed):
     for is_again in (False, True):
         for p in (*everyone.sellers, *everyone.people[-2:]):
             p.life, p.client = everyone.life, server.client(timeout=PATIENCE)
-            p.back()
-            p.compare()
+            try:
+                p.back()
+                p.compare()
+            except Refused as e:  # Nothing is wrong with the disk, and nobody else is there.
+                problem(f"{p.name}: after the end, a question about their own rows was refused with {e}")
             p.hang_up()
         whole(server, everyone.sellers)
         if not server.alive() or (code := server.stop()) != 0:

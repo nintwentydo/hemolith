@@ -96,7 +96,7 @@ MISTAKES = [
      starting("stuck"), "while they were being opened"),
     ("nobody listens for SIGTERM until the server listens for requests",
      [("hemolith/program/program.blood", "is_told = ready.is_told_to_stop(1_000_000)", "is_told = false && ready.is_told_to_stop(1_000_000)")],
-     starting("early"), "doesn't say 'Told to stop before it listened.'"),
+     starting("early"), "early: it took "),  # five seconds longer than it should
     ("a stop clears the log of only one database",
      [("hemolith/engine/keep.blood", "        let _ = open.with { o => try clear_log(o) }\n", "        let _ = open.with { o => if o.number == 1 { try clear_log(o) } else { .Ok(()) } }\n")],
      starting("cleared"), "a clean stop didn't clear the logs of"),
