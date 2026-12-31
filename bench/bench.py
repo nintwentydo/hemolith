@@ -951,7 +951,7 @@ class Bench:
             for pid in pids:
                 watch += ["-p", pid]
             tracer = subprocess.Popen(watch, stderr=subprocess.PIPE, text=True)
-            wait_for_trace(pids)
+            wait_for_trace(pids, tracer)
             p.stdin.write("GO\n")
             p.stdin.flush()
             expect(p, "END", guard.why)
@@ -1901,10 +1901,10 @@ def callers(pid, stack):
     return [f"{w - start + offset:x}" for w in words for start, end, offset in code if start <= w < end][:40]
 
 
-def wait_for_trace(pids):
-    """Wait until every thread of these processes is being traced."""
-    end = time.time() + 30
-    while time.time() < end:
+def wait_for_trace(pids, tracer, seconds=300):
+    """Wait until every thread of these processes is being traced. Docker can take minutes to start strace on a busy disk."""
+    end = time.time() + seconds
+    while time.time() < end and tracer.poll() is None:
         waiting = 0
         for pid in pids:
             for task in glob.glob(f"/proc/{pid}/task/*/status"):
@@ -1914,7 +1914,7 @@ def wait_for_trace(pids):
         if not waiting:
             return
         time.sleep(0.1)
-    raise SystemExit("couldn't attach strace to every thread")
+    raise SystemExit("couldn't attach strace to every thread" + ("" if tracer.poll() is None else f", because it ended with exit code {tracer.returncode}"))
 
 
 @contextlib.contextmanager

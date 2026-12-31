@@ -718,6 +718,29 @@ class Failures(unittest.TestCase):
                 b.stop(db)
             self.assertEqual(removed, [b.container(db)])
 
+    def test_waits_for_strace_but_not_for_one_that_ended(self):
+        status = os.path.join(self.dir, "status")
+        ended, going = argparse.Namespace(poll=lambda: 1, returncode=1), argparse.Namespace(poll=lambda: None)
+
+        def write(tracer):
+            with open(status + ".new", "w") as f:
+                f.write(f"Name:\tx\nTracerPid:\t{tracer}\n")
+            os.replace(status + ".new", status)
+
+        write(0)
+        with unittest.mock.patch.object(bench.glob, "glob", lambda *_: [status]):
+            began = time.time()
+            with self.assertRaisesRegex(SystemExit, "every thread, because it ended with exit code 1"):
+                bench.wait_for_trace([1], ended, 3)
+            self.assertLess(time.time() - began, 2)
+            with self.assertRaisesRegex(SystemExit, "every thread$"):
+                bench.wait_for_trace([1], going, 0.2)
+            later = threading.Timer(0.5, write, [77])
+            later.start()
+            began = time.time()
+            bench.wait_for_trace([1], going)
+            self.assertGreater(time.time() - began, 0.3)
+
     def test_containers_that_were_left_behind_make_way(self):
         b = self.bench(port_shift=0, work_cores="0", server_cores="1", quiet_cores="0")
         db, went = b.spec["databases"][0] | {"image": "i", "prepare": [{"args": ["x"]}]}, []
