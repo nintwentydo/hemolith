@@ -602,11 +602,13 @@ test "a table that's only expected can be saved and loaded, but not used" {
     assert save(apply(back, [made.clone()], 0)?.schema)? == save(apply(waiting, [made], 0)?.schema)?
     // One that has anything in it was never made by a list of changes.
     let full = apply(Schema.new(), [table("Stop", [field("n", .Int)])], 0)?.schema
-    for part in 0..3u64 {
+    for part in 0..4u64 {
+        // It has a field and a slot, only one of those, or a rule and neither.
         let odd = full.clone()
         odd.tables[0].version = 0
-        if part > 0 { odd.tables[0].fields = [] }
-        if part > 1 { odd.tables[0].next_slot = 0; odd.tables[0].checks = [check("1 = 1")] }
+        if part == 1 || part == 3 { odd.tables[0].fields = [] }
+        if part == 2 || part == 3 { odd.tables[0].next_slot = 0 }
+        if part == 3 { odd.tables[0].checks = [check("1 = 1")] }
         let bad = save(odd)?
         assert (try load(bad)) is .Err(.Refused(_))
     }

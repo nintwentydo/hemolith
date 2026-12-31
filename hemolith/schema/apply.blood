@@ -308,10 +308,14 @@ priv fn check_free_choice(s: Schema, at: u64, text: str) fails { Error } {
 // Tables and fields.
 
 priv fn create_table(mut d: Draft, table: NewTable) fails { Error } {
+    // It only goes through the names once. A request can make thousands of tables in a structure with thousands more.
     let at = table_named_at(d.schema, table.name)
-    if at == d.schema.tables.len() || d.schema.tables[at].version != 0 {
-        check_free(d.schema, table.name)?
+    if at == d.schema.tables.len() {
+        check_name(table.name)?
+        if d.schema.enum_named(table.name).is_some() { fail about(.TableTaken, "", table.name) }
         at = empty_table(mut d, table.name)?
+    } else if d.schema.tables[at].version != 0 {
+        fail about(.TableTaken, "", table.name)
     }
     d.schema.tables[at].version = 1
     d.schema.tables[at].checks = table.checks.clone()
