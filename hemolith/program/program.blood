@@ -30,13 +30,14 @@ priv const MOST_NAMES: u64 = 20
 pub fn main() needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process } {
     let ended = provide { std.tasks.PoolTasks } { try start() }
     if ended is .Err(why) {
-        std.sys.Stdio.eprintln(why.text)
+        // For the server, this can go to a log that nobody reads.
+        provide { std.tasks.PoolTasks } { hemolith.server.say_last(why.text) }
         std.sys.Process.exit(1)
     }
 }
 
 priv fn start()
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (.Some(verb), .Some(folder)) = (std.sys.Env.arg(0), std.sys.Env.arg(1)) else { fail Failed { text: USAGE } }
     if verb == "serve" { return serve(folder)? }
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
@@ -78,7 +79,7 @@ priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.St
     if e.trouble() is .Some(text) { std.sys.Stdio.eprintln(text) }
 }
 
-priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = hemolith.engine.open(folder, options) catch {
         hemolith.engine.Error.NotSetUp => fail Failed { text: "There's no server in $folder yet. Make its first admin with: hemolith setup $folder NAME" },
         why => {
@@ -92,25 +93,25 @@ priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.e
 }
 
 /// Someone who put back an older copy of the list would think that the databases made since then are gone.
-priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Stdio } {
+priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     match (try e.unknown_folders()) {
         .Ok(names) => if !names.is_empty() {
             let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
             let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-            std.sys.Stdio.eprintln("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
+            hemolith.server.say_last("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
         },
-        .Err(why) => std.sys.Stdio.eprintln("Can't look in $folder/databases for folders that don't belong to any database: $why."),
+        .Err(why) => hemolith.server.say_last("Can't look in $folder/databases for folders that don't belong to any database: $why."),
     }
 }
 
-priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     hemolith.engine.set_up(folder) catch { why => fail Failed { text: "Can't set up $folder: $why." } }
     let e = open_folder(folder, hemolith.engine.Options {})?
     defer e.close()
     provide { hemolith.engine.SetupUsers(e) } { hemolith.server.set_up_admin(name) catch { why => fail Failed { text: why.message } } }
 }
 
-priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio } fails { Failed } {
+priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = open_folder(folder, hemolith.engine.Options {})?
     defer e.close()
     for d in e.databases() {
@@ -119,8 +120,32 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
     }
 }
 
+/// How long the databases get to finish their upkeep and close, once no request is running, and how much more for each of them. That's one
+/// or two flushes for each, so it only takes this long when a disk doesn't answer.
+priv const CLOSE_NS: u64 = 20_000_000_000
+priv const CLOSE_EACH_NS: u64 = 1_000_000_000
+
+/// Ends the program if closing isn't done by then. The server does the same for requests.
+priv fn see_it_close(closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    if closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { return }
+    hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved.")
+    std.sys.Process.exit(1)
+}
+
+/// Closes everything, but doesn't wait for ever.
+priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64)
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    let closed = std.sync.Semaphore.new(0)
+    scope {
+        let watcher = fork { see_it_close(closed, until) }
+        std.sync.Shared.release_with(move shared) { move e => e.close() }
+        closed.release(1)
+        std.tasks.Task.join_ok(move watcher)
+    }
+}
+
 priv fn serve(folder: str)
-    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let (settings, options) = read_settings(folder)?
     let e = open_folder(folder, options)?
     settings.other_files = e.more_files()
@@ -130,21 +155,28 @@ priv fn serve(folder: str)
     let signals = match move ready {
         .Ok(signals) => signals,
         .Err(why) => {
-            std.sync.Shared.release_with(move shared) { move e => e.close() }
+            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
         },
     }
     let served: Option<str> = .None
+    let kept = std.sync.Semaphore.new(0)
+    let until: u64 = 0
     scope {
         let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
         let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
-        shared.with { e => e.stop() }
+        until = std.sys.Clock.now() + CLOSE_NS + shared.with({ e => e.stop(); e.databases().len() }) * CLOSE_EACH_NS
+        // Not any earlier. If Blood can't start a thread for this, it runs right here, and then it would wait for ever.
+        let watcher = fork { see_it_close(kept, until) }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
-        if shared.with({ e => e.last_notes() }) is .Some(text) { std.sys.Stdio.eprintln(text) }
+        kept.release(1)
+        std.tasks.Task.join_ok(move watcher)
+        if shared.with({ e => e.last_notes() }) is .Some(text) { hemolith.server.say_last(text) }
     }
+    close_all(move shared, until)
+    // Only now. Without this, a second signal would end the program while a database closes.
     std.sys.Signals.close(move signals) ?? ()
-    std.sync.Shared.release_with(move shared) { move e => e.close() }
     if served is .Some(text) { fail Failed { text: text.clone() } }
 }
