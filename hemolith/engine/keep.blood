@@ -157,8 +157,11 @@ fn Engine.look_after_own(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
 priv const TELL_NS: u64 = 1_500 * MS
 /// How long opening a database can take before that's part of what's wrong.
 priv const SLOW_NS: u64 = 4_000 * MS
-/// The most that can wait to be told. They're about disks that fail, so more of the same says nothing new.
-priv const MOST_NOTES: u64 = 20
+/// The most that can wait to be told.
+priv const MOST_NOTES: u64 = 200
+/// The server's log shows the first 1,000 bytes of what's wrong. So there's never more than this of what happened, and of everything.
+priv const MOST_NOTES_BYTES: u64 = 500
+priv const MOST_TOLD_BYTES: u64 = 850
 
 /// Something that happened, and when it was first told.
 struct Note { text: str, told: Option<u64> }
@@ -167,25 +170,50 @@ fn Engine.note(e: Engine, text: str) {
     e.notes.with { mut all => if all.len() < MOST_NOTES { all.push(Note { text: text.clone(), told: .None }) } }
 }
 
-/// What's wrong now, and what went wrong a moment ago. `.None` when all is well.
+/// The notes to tell now, and how long they are together. It forgets those that have been told for long enough.
+fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
+    all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
+    let found: Vec<str> = []
+    let bytes: u64 = 0
+    // The ones that have been told come first, and they did fit.
+    for i in 0..all.len() {
+        let more = all[i].text.len() + 1
+        if all[i].told.is_none() {
+            if bytes > 0 && bytes + more > MOST_NOTES_BYTES { break }
+            all[i].told = .Some(now)
+        }
+        bytes += more
+        found.push(all[i].text.clone())
+    }
+    (found, bytes)
+}
+
+/// What's wrong now, and what went wrong a moment ago. `.None` when all is well. What happened and doesn't fit any more comes the next time.
 pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
-    let found: Vec<str> = e.notes.with { mut all =>
-        all.retain { n => n.told.is_none() || now.saturating_sub(n.told ?? now) < TELL_NS }
-        for i in 0..all.len() { if all[i].told.is_none() { all[i].told = .Some(now) } }
-        [n.text.clone() for n in all]
-    }
+    let (found, bytes) = e.notes.with { mut all => notes_now(mut all, now) }
     let own: Option<str> = e.own_trouble.with { mut why => why.clone() }
-    if own is .Some(why) { found.push(why.clone()) }
+    if own is .Some(why) { bytes += why.len() + 1; found.push(why.clone()) }
+    let others: u64 = 0
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed { continue }
-            if all[i].health is .Waiting(why) | .Broken(why) { found.push("Database ${all[i].number} can't be opened: $why.") }
+            if all[i].health is .Waiting(why) | .Broken(why) {
+                let text = "Database ${all[i].number} can't be opened: $why."
+                if bytes > 0 && bytes + text.len() + 1 > MOST_TOLD_BYTES { others += 1; continue }
+                bytes += text.len() + 1
+                found.push(text)
+            }
             if all[i].health == .Opening && all[i].is_claimed && now.saturating_sub(all[i].claimed_at) >= SLOW_NS {
-                found.push("Database ${all[i].number} is still being opened. Its disk is slow, or doesn't answer.")
+                let slow = "Database ${all[i].number} is still being opened. Its disk is slow, or doesn't answer."
+                if bytes > 0 && bytes + slow.len() + 1 > MOST_TOLD_BYTES { others += 1 } else {
+                    bytes += slow.len() + 1
+                    found.push(slow)
+                }
             }
         }
     }
+    if others > 0 { found.push("Databases besides those that can't be opened: $others.") }
     if found.is_empty() { .None } else { .Some(std.text.join(found, " ")) }
 }
 
@@ -352,10 +380,12 @@ fn can_store_pass(why: hemolith.store.Error) -> bool {
 /// cut, so that comes last. If anything fails, the next start tries again. A folder that turns out to be someone's stays.
 fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock } {
     let done = try {
-        let left: Option<str> = match e.listed(number) { .Some(d) => delete_folder(e.database_folder(number), d)?, .None => .None }
+        // An earlier try can have deleted them already. The folder can't tell any more why it stays.
+        let left = e.why_it_stays(number)
+        if left.is_none() { if e.listed(number) is .Some(d) { left = delete_folder(e.database_folder(number), d)? } }
         flush_names("${e.folder}/databases")?
         // Whoever has the turn can be waiting for a slow disk. If every keeper waited too, nobody would look after the databases.
-        if !e.turn.try_acquire(1) { return e.try_later(number) }
+        if !e.turn.try_acquire(1) { return e.try_later(number, left) }
         defer e.turn.release(1)
         if left is .Some(why) { e.note("The folder databases/$number stays, because $why. No database on the list uses it now.") }
         // After a failed save, nobody knows which list is on the disk. Leaving this one on it does no harm.
@@ -374,13 +404,22 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
     for p in move gone { drop_place(move p) }
 }
 
+/// What [[Engine.try_later]] was told about a removed place.
+priv fn Engine.why_it_stays(e: Engine, number: u32) -> Option<str> {
+    e.places.all.with { mut all =>
+        for i in 0..all.len_linear() { if all[i].number == number { return all[i].why_it_stays.clone() } }
+        .None
+    }
+}
+
 /// Gives up the claim on a removed place, so that a keeper comes back to it.
-priv fn Engine.try_later(e: Engine, number: u32) needs { std.sys.Clock } {
+priv fn Engine.try_later(e: Engine, number: u32, why_it_stays: Option<str>) needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
     e.places.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].number != number { continue }
             all[i].is_claimed = false
+            all[i].why_it_stays = why_it_stays.clone()
             all[i].next_look = now + UPKEEP_NS
         }
     }

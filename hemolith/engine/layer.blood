@@ -150,7 +150,11 @@ pub layer SetupUsers(e: view Engine): hemolith.server.SavedUsers needs { std.sys
         e.load_users() catch { why => fail hemolith.server.SetupError { message: "The saved users can't be read: $why." } }
     }
     fn save(state: [u8]) fails { hemolith.server.SetupError } {
-        e.save_users(state) catch { why => fail hemolith.server.SetupError { message: "The admin couldn't be saved: $why." } }
+        e.save_users(state) catch {
+            // Whoever ran this never saw the password. With the same name, it could be taken now.
+            Error.MaybeSaved => fail hemolith.server.SetupError { message: "The disk failed while the admin was being saved, so nobody knows whether they were. Check the disk, then run setup again with another name." },
+            why => fail hemolith.server.SetupError { message: "The admin couldn't be saved: $why." },
+        }
     }
 }
 

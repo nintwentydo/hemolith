@@ -4,11 +4,12 @@ conformance/generate.py. Each seed has a server of its own.
 
     python3 hemolith/program/checks/random_cases.py [--program HEMOLITH] [--straight CONFORM] [--seed 1] [--seeds 4] [--count 250]
 
-When an answer differs from the reference, the same request goes to `hemolith.conform`, which is the same engine without a server or
-files. If that says exactly the same, it isn't the server's doing, and it's only counted. The questions' own checks are for those.
+Every difference from the reference fails this, apart from NULL_NAME and DROPPED_ROUTE. The last line says how many there were of each. A request that
+differs also goes to `hemolith.conform`, which is the same engine without a server or files, to say whose doing it is.
 """
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -24,10 +25,36 @@ from real import WORKSPACE, build
 
 sys.path.insert(0, str(WORKSPACE))
 from conformance import generate  # noqa: E402
+from conformance.reference import database, evaluate  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
 from conformance.targets import Program  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
+
+# The differences that are meant to be there. In the first, both refuse, and the server's code says more. The second is `cost-overflow` in
+# conformance/readings.md: a program that never looks at a route that `where` drops can answer.
+NULL_NAME = "null where a name should be"
+DROPPED_ROUTE = "a route that `where` drops costs too much"
+KNOWN_BECAUSE = "it's a known difference: "
+
+
+class DropsFirst(evaluate.Evaluator):
+    """The reference, except that a route may cost too much as long as `where` drops it."""
+
+    def routes(self, source):
+        exact, evaluate.exact = evaluate.exact, lambda value, type, at=None: value
+        try:
+            return super().routes(source)
+        finally:
+            evaluate.exact = exact
+
+    def read(self, plan):
+        if isinstance(plan.source, evaluate.Routes) and plan.source.cost:
+            self.look_up_ones(*filter(None, [plan.where]))
+            for route in self.routes(plan.source):
+                if not plan.where or self.value(plan.where, evaluate.Frame({0: route})) is True:
+                    evaluate.exact(sum(self.stored(link)[plan.source.cost] for link in route.values["edges"]), evaluate.INT, plan.source.at)
+        return super().read(plan)
 
 
 class Server(Program):
@@ -69,15 +96,35 @@ class OverHttp(generate.Checks):
         asked.dump, self.program.said, self.program.left = in_order(asked.dump, self.program.two_way), None, None
         try:
             return super().compare_program(case, asked)
-        except generate.Different:
+        except generate.Different as why:
             self.program.loaded = None
-            if self.is_the_same_without(case):
-                return "skipped because the engine says the same without a server"
-            raise
+            if self.program.left is not None:
+                code = (self.program.said.get("error") or {}).get("code")
+                if (asked.code == "syntax" and code in ("reserved_word", "null_comparison") and re.search(r"\bnull\b", case.text)
+                        and generate.saved(self.program.left, case.floats) == generate.saved(asked.dump, case.floats)):
+                    return f"skipped because {KNOWN_BECAUSE}{NULL_NAME}"
+                if asked.code == "number_overflow" and code is None and self.is_right_without_dropped_routes(case):
+                    return f"skipped because {KNOWN_BECAUSE}{DROPPED_ROUTE}"
+            same = self.is_the_same_without(case)
+            raise generate.Different(f"{why} Without a server, the engine {'says the same' if same else 'says something else'}.") from None
         finally:
             if not all(isinstance(s, t.Select) for s in case.request):
                 self.program.loaded = None
 
+    def is_right_without_dropped_routes(self, case):
+        """Whether the server gives exactly what the reference does once it leaves out the routes that `where` drops."""
+        database.Evaluator = DropsFirst
+        try:
+            asked = self.ask(case)
+        finally:
+            database.Evaluator = evaluate.Evaluator
+        asked.dump = in_order(asked.dump, self.program.two_way)
+        try:
+            return asked.code is None and super().compare_program(case, asked) == "agreed"
+        except generate.Different:
+            return False
+        finally:
+            self.program.loaded = None
 
     def is_the_same_without(self, case):
         """Whether the server's last answer, and what it left in the tables, are what the engine gives by itself."""
@@ -124,7 +171,7 @@ def main():
     if given.here:
         return ask_here(given.program, given.straight, given.seed, given.count)
     program, straight = str(Path(given.program or build()).resolve()), str(Path(given.straight or build(entry="hemolith.conform.main")).resolve())
-    asked, wrong = 0, 0
+    asked, wrong, differ = 0, 0, collections.Counter()
     with tempfile.TemporaryDirectory(prefix="hemolith-random-", dir=os.environ.get("CHECK_FOLDER")) as folder, ThreadPoolExecutor(given.seeds) as pool:
         def ask(seed):
             return seed, subprocess.run([sys.executable, __file__, "--here", "--program", program, "--straight", straight, "--seed", str(seed), "--count", str(given.count)],
@@ -134,11 +181,17 @@ def main():
             print(f"--- seed {seed}\n{ran.stdout}{ran.stderr}", flush=True)
             count = re.search(r"^(\d+) requests, ", ran.stdout, re.M)
             asked += int(count[1]) if count else 0
-            wrong += ran.returncode != 0
+            skipped = re.findall(r"^  (\d+) skipped because (.*)", ran.stdout, re.M)
+            for n, why in skipped:
+                differ[why.removeprefix(KNOWN_BECAUSE)] += int(n)
+            # Nothing else may be left out quietly.
+            wrong += ran.returncode != 0 or any(not why.startswith(KNOWN_BECAUSE) for _, why in skipped)
             if ran.returncode:
                 first = re.search(r"^# (.*)", ran.stdout, re.M)
                 print(f"PROBLEM  seed {seed}: {first[1] if first else 'it broke'}", flush=True)
-    print(f"{asked} requests from {given.seeds} seeds" + (f", and {wrong} seeds found something" if wrong else ", and no difference"))
+    print(f"{asked} requests from {given.seeds} seeds. {differ.total()} known differences from the reference: "
+          f"{', '.join(f'{n} times {name}' for name, n in differ.items()) or 'none'}. "
+          + (f"{wrong} seeds found others" if wrong else "No others"))
     return 1 if wrong or not asked else 0
 
 
