@@ -285,7 +285,7 @@ test "folders: a file that the server may not read stays, and the rest still goe
                 e.finish_removals()
                 assert (e.trouble() ?? "").contains(if name == "log0" { "what's still in it may not be the server's: log0. The rest is gone" } else { "can't be sure that the file called data.new in it is from this database" })
             }
-            assert files_in("/server/databases/1")? == if name == "log0" { ["log0".clone()] } else { before }
+            assert files_in("/server/databases/1")? == if name == "log0" { ["log0"] } else { before }
         }
     }
 }
