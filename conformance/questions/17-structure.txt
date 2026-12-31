@@ -1896,6 +1896,26 @@ alter table Item alter column day set default now()
 alter table Item alter column nope set default 1
 --- refuse unknown_field
 
+=== JSON can't start as a bare null
+why: It would look the same as a missing value. Inside something else, a null is fine.
+--- schema
+create table Item (n int, j json optional)
+--- ask
+alter table Item alter column j set default 'null'
+--- refuse bad_rule
+--- ask
+alter table Item alter column j set default json 'null'
+--- refuse bad_rule
+--- ask
+alter table Item add column k json default json ' null '
+--- refuse bad_rule
+--- ask
+alter table Item alter column j set default json '{"a": null}';
+insert into Item set n = 1
+--- changed 1
+--- after
++ Item {"n": 1, "j": {"a": null}}
+
 === A field can only be required if every row has it
 why: y has no c. The refusal changes nothing, so y is still missing afterwards. Filling it in first, in the same request, makes it work, and then a row without one is refused.
 --- schema

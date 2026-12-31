@@ -34,20 +34,25 @@ test "a starting value is a plain value of the field's type" {
             "create table T (n int default 1 + 1)",
             "create table T (n int default -(1))",
             "create table T (n int default $$a)",
-            "create table T (n int optional default null)",
             "create table T (n int, m int default n)",
             "alter table Person alter column size set default 1 + 1",
-            "alter table Person alter column size set default null",
             "alter table Person alter column day set default 'soon'",
             "create table T (j json default '{')",
-            // Written either way, this would look the same as a missing value.
-            "create table T (j json default 'null')",
-            "create table T (j json default ' null ')",
-            "alter table Person add column more json default 'null'",
-            "alter table Person alter column extra set default 'null'",
             // The same as setting an int to one.
             "create table T (n int default 1.0)",
             "alter table Person alter column size set default 2.0",
+        ])?
+        all_refused("default_not_allowed", [
+            "create table T (n int optional default null)",
+            "alter table Person add column n int optional default null",
+            "alter table Person alter column size set default null",
+            // Written either way, this would look the same as a missing value.
+            "create table T (j json default 'null')",
+            "create table T (j json default ' null ')",
+            "create table T (j json default json 'null')",
+            "alter table Person alter column extra set default json ' null '",
+            "alter table Person add column more json default 'null'",
+            "alter table Person alter column extra set default 'null'",
         ])?
         for text in ["create table T (n int default -1)", "create table T (n float default 9007199254740993, m float default -9223372036854775807, k float default 1.5)", "create table T (d date default '2026-01-01', t timestamp default now())", "alter table Person alter column day set default '2026-01-01'",
             "alter table Person rename column day to d, alter column d set default '2026-01-01'", "alter table Person rename to P; alter table P alter column day set default '2026-01-01'",
@@ -149,14 +154,14 @@ test "the first command that's wrong is the one that's refused, whoever finds it
             // Here the first command is fine, or it's one that a later command could still put right.
             ("bad_rule", "alter table Chat drop column size; create table T (n int default [1.0])"),
             ("bad_rule", "drop table Person; alter table Chat drop named by [size]"),
-            ("bad_rule", "alter table Friend alter column a set optional, add column n int default [null]"),
+            ("default_not_allowed", "alter table Friend alter column a set optional, add column n int default [null]"),
             // In one command, a table or a field that isn't there comes before a bad starting value.
             ("unknown_table", "alter table Chats add column [n] int default null"),
             ("unknown_table", "alter table Chats alter column [size] set default null"),
             ("unknown_field", "alter table Chat alter column [sise] set default null"),
             ("unknown_table", "drop table Chat with data; alter table Chat add column [n] int default 1.0"),
             ("unknown_table", "alter table Chats add column [n] int default null; alter table Chat drop named by size"),
-            ("bad_rule", "alter table Chat add column size int default [null]"),
+            ("default_not_allowed", "alter table Chat add column size int default [null]"),
         ] {
             let start = std.text.find(marked, "[") ?? 0
             let end = (std.text.find(marked, "]") ?? 0) - 1

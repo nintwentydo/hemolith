@@ -497,15 +497,19 @@ priv fn plain_kind(k: hemolith.schema.NewType) -> Option<hemolith.value.FieldTyp
     }
 }
 
+/// `schema` has this code too, for a default that no value could make right.
+priv const NO_DEFAULT: Error.Kind = .Structure("default_not_allowed")
+
 /// Reads what comes after `default`. Text in quotes takes the type of the field, as it does anywhere.
 priv fn new_default(mut c: Checker, q: Asked, field: str, id: hemolith.query.ExprId, kind: Option<hemolith.value.FieldType>) -> hemolith.schema.NewDefault needs { std.sys.Clock } fails { Stop } {
     let at = q.request.span(id)
+    let is_bare = match q.request.expr(id) { .Literal(.Json(text)) => is_bare_null(text), .Literal(.Text(text)) => kind is .Some(.Json) && is_bare_null(text), _ => false }
+    if is_bare { fail refuse(mut c, NO_DEFAULT, at, "JSON can't be a bare null, so '$field' can't start as one. Leave default out, and mark the field optional if it can be missing.") }
     match q.request.expr(id) {
         .Now => return .Now,
-        .Literal(.Null) => fail refuse(mut c, .BadRule, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
+        .Literal(.Null) => fail refuse(mut c, NO_DEFAULT, at, "The starting value of '$field' has to be a plain value. Leave default out, and mark the field optional if it can be missing."),
         .Literal(.Text(text)) => {
             if kind is .Some(k) {
-                if k is .Json && is_bare_null(text) { fail refuse(mut c, .BadRule, at, "JSON can't be a bare null, so '$field' can't start as one. Leave default out, and mark the field optional if it can be missing.") }
                 if k is .Date | .Time | .Timestamp | .Bytes | .Json {
                     let owned = text.clone()
                     let read = try hemolith.value.read_text(owned, k)
