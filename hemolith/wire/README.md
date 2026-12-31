@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and never a body. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 
@@ -41,6 +41,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - **Wait for the answer before you send the next request.** If you send 64 KB or more after a request to `/manage`, the server also takes it that you've left.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and the server refuses requests from web pages.
 - Don't compress the body.
+- **An answer to `HEAD` has no body, and that goes for refusals too.** There's one exception: a refusal from before the first letter of the request has arrived, because the server can't know then that it's a `HEAD`. A server with no room for another connection waits a tenth of a second for that letter, and then sends `too_many_connections` whether or not you've asked for anything. The connection closes after a refusal like that.
 
 ### Naming a request
 

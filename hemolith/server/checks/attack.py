@@ -937,6 +937,30 @@ def too_many_connections(server, ann):
     got, end = read_all(s)
     expect(b" 503 " in got and got.endswith(b"\r\n\r\n"), f"HEAD got {got!r}, {end}")
     s.close()
+    # The server waits a tenth of a second for the first letter, and some clients send a line ending or two before it.
+    rest = b" /health HTTP/1.1\r\nHost: localhost\r\n\r\n"
+    for pieces in ([b"\r\n", b"HEAD" + rest], [b"\r\n", b"\r", b"\nHEAD" + rest], [b"HE", b"AD" + rest]):
+        for _ in range(50):
+            started = time.monotonic()
+            s = connect(server.port)
+            send(s, pieces[0])
+            for piece in pieces[1:]:
+                time.sleep(0.01)
+                send(s, piece)
+            in_time = time.monotonic() - started < 0.08
+            got, end = read_all(s)
+            s.close()
+            if in_time:
+                break
+        expect(in_time, "this machine never sent a few bytes in 80 ms")
+        expect(b" 503 " in got and got.endswith(b"\r\n\r\n"), f"HEAD in {len(pieces)} pieces got {got!r}, {end}")
+    # Without a letter, nobody can know. The README says so.
+    for nothing in (b"", b"\r\n"):
+        s = connect(server.port)
+        send(s, nothing)
+        got, end = read_all(s)
+        s.close()
+        expect(b" 503 " in got and b"too_many_connections" in got and end == "closed", f"sending {nothing!r} got {got!r}, {end}")
     # One that leaves makes room for one more.
     held.pop().close()
     time.sleep(0.2)
