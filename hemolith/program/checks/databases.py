@@ -510,6 +510,15 @@ def odd_names(program):
         check(len(lines) == len(names) and "new\\u{a}line" in lines, f"the {len(names)} databases take {len(lines)} lines: {lines}")
         ran = subprocess.run([server.program, "setup", os.fsencode(server.folder) + b"/not utf-8 \xff", "ann"], capture_output=True)
         check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"a folder whose name isn't UTF-8 got {ran.returncode}: {ran.stderr}")
+        # A byte that isn't UTF-8 reaches the program as U+FFFD, and that's a letter like any other in a name.
+        server.command("remove-database", server.data, names[0])
+        server.start()
+        server.client().manage("create_database", database="old\ufffd")
+        server.stop()
+        for verb in ("remove-database", "create-database", "setup"):
+            ran = subprocess.run([server.program, verb, server.data, b"old\xff"], capture_output=True)
+            check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"{verb} with a name that isn't UTF-8 got {ran.returncode}: {ran.stderr}")
+        check("old\ufffd" in server.command("databases", server.data).stdout.split("\n"), "a name that isn't UTF-8 removed another database")
 
 
 def what_stays(program):

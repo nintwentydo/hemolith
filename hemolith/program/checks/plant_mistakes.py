@@ -201,6 +201,8 @@ MISTAKES = [
     ("a name with a line break is listed as two", P + "program.blood", "let name = on_one_line(d.0)", "let name = d.0.clone()", databases("odd_names")),
     ("a folder whose name isn't UTF-8 is taken for another one", P + "program.blood",
      "    if folder.contains(\"\\u{fffd}\") { fail Failed { text: \"The folder's name has to be UTF-8.\" } }\n", "", databases("odd_names")),
+    ("a database's name that isn't UTF-8 is taken for another one", P + "program.blood",
+     "    if name.contains(\"\\u{fffd}\") { fail Failed { text: \"The name has to be UTF-8, without the character U+FFFD.\" } }\n", "", databases("odd_names")),
     ("setup in doubt says to use the same name again", E + "layer.blood",
      "then run setup again with another name.", "then run setup again.", databases("removal_in_doubt")),
     ("sixteen long rows wait in memory together", E + "words.blood", " || waiting_bytes >= MOST_WAITING_BYTES", "", ("blood", "test", "hemolith/engine/words_tests.blood")),

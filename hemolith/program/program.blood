@@ -44,6 +44,8 @@ priv fn start()
     if verb == "databases" && std.sys.Env.arg(2).is_none() { return list_databases(folder)? }
     let .Some(name) = std.sys.Env.arg(2) else { fail Failed { text: USAGE } }
     if std.sys.Env.arg(3).is_some() { fail Failed { text: USAGE } }
+    // Blood puts this in place of a byte that isn't UTF-8. So the name could be another one than the person typed, and that one could exist.
+    if name.contains("\u{fffd}") { fail Failed { text: "The name has to be UTF-8, without the character U+FFFD." } }
     match verb {
         "setup" => set_up(folder, name)?,
         "create-database" => {
