@@ -776,6 +776,37 @@ def removal_in_doubt(program):
         check(unsure > 0, f"{action} was never in doubt, so this shows nothing")
 
 
+def while_making(program):
+    """While a database is being made, the save of another change fails, so the server reads its list again. The new one is on it, and
+    only half made. It mustn't be taken for what's left of one that nobody finished."""
+    with Real(program, ("one",), plug=True) as server:
+        server.env["PLUG_SLOW"] = f"200 {server.data}/databases/2"
+        server.start()
+        c, got = server.client(timeout=60), []
+        making = threading.Thread(target=lambda: got.append(refusal(server.client(timeout=60).manage, "create_database", database="two")))
+        making.start()
+        until = time.monotonic() + 30
+        while not (server.data / "databases/2/data.new").exists() and time.monotonic() < until:
+            time.sleep(0.005)
+        server.fail_flush("/users/log")
+        failed = refusal(c.manage, "remove_database", database="one")
+        server.mend()
+        while refusal(c.manage, "list_databases") and time.monotonic() < until:
+            time.sleep(0.02)
+        check(failed is not None and making.is_alive(), "nothing failed while the database was being made, so this shows nothing")
+        making.join()
+        check(got == [None], f"making a database got {got[0]}, because another change failed meanwhile")
+        for again in (False, True):
+            if again:
+                check(server.stop() == 0, "it didn't stop")
+                server.start()
+                c = server.client()
+            else:
+                check((code := refusal(c.ask, "create table T (n int); insert into T set n = 7", database="two")) is None, f"a write in the new database got {code}")
+            code = refusal(c.ask, "select n from T", database="two")
+            check(code is None and c.value("select n from T", database="two") == 7, f"{'after a restart' if again else 'at first'} the row in the new database is gone: {code}")
+
+
 def another_list(program):
     """While a database is being made, the disk fails and another disk appears in its place, with an older list on it. That list has never
     heard of the new database, so nobody may be told that it was made: the next start wouldn't know it either."""
@@ -836,7 +867,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
 
 
 def main():

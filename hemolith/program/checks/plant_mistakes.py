@@ -86,6 +86,7 @@ MISTAKES = [
      "if why.kind == .WouldBlock { return .Some(\"another program has that database open\") }; fail disk_error(why)", "let _ = why", ("old_list.py", "--only", "mixed up")),
     ("rows can be saved in a database that may be gone already", E + "place.blood", "    if p.is_in_doubt {", "    if false {", databases("removal_in_doubt")),
     ("a database that may have been made isn't there for sure", E + "engine.blood", "            e.places.all.with { mut all => all.push_linear(move place) }\n        }\n", "            drop_place(move place)\n        }\n", databases("removal_in_doubt")),
+    ("a database that's still being made is taken for a left-over", E + "engine.blood", "            if d.stage == .BeingMade && making.contains(d.number) { continue }\n", "", databases("while_making")),
     ("a keeper opens a database before it's certain that it exists", E + "engine.blood", "            place.next_look = std.u64.MAX\n", "", databases("removal_in_doubt")),
     ("a command sounds certain when nobody knows", P + "program.blood",
      "                hemolith.engine.Error.MaybeSaved => fail Failed { text: nobody_knows(folder, name, \"removed\") },\n", "", databases("removal_in_doubt")),
