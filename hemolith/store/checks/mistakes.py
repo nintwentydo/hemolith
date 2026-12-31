@@ -53,7 +53,7 @@ LOOK_AHEAD = '    if key.len <= hemolith.pages.MAX_KEY && value.len <= hemolith.
 # Keeping writes and tidy-ups in step.
 SQUEEZE_TURN = '    if !s.store.file_turn.try_acquire(1) { let _ = s.store.never.acquire_timeout(1, std.time.millis(1)); return true }\n    defer s.store.file_turn.release(1)\n'
 HELD_BACK_LOG = 'used > most + limit / 4 / 1024 * patience'
-HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten / 16 * 15 + s.store.most_unwritten / 32 * patience / 1024'
+HELD_BACK_MEMORY = 'd.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32'
 LOG_FLUSH = 'if !t.records.is_empty() { flush(fd)? }'
 
 # What it does wrong, the tests that have to notice and the seeds they get if it isn't the usual eight, then (file, code, code to put there instead) for each
@@ -110,7 +110,7 @@ MISTAKES = [
     # A failed flush.
     ("carries on after a failed log flush", 'errors: each', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { return }\n')]),
     ("shows readers what a failed flush lost", 'threads: a write or flush', '', [(WRITE, LOG_WAIT, '    if (try log.wait(logged)).is_err() { s.store.publish(logged); s.store.stop(); fail Error.Stopped }\n')]),
-    ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    leave_note', '    if done.is_none() { return }\n    leave_note')]),
+    ("a failed tidy-up doesn't stop the database", 'errors: each', '', [(TIDY, '    if done.is_none() { store.stop(); fail Error.Stopped }\n    // Not after', '    if done.is_none() { return }\n    // Not after')]),
     ("doesn't flush how long the data file is", 'power: any', '0:16', [(TIDY, DATA_FLUSH, DATA_FLUSH.replace('.Stable', '.Ordered'))]),
 
     ("opening only flushes the last root again", 'errors: a root', '', [(TIDY, SECURE, '    if slots.len() > 0 { store.flush()?; return }\n' + SECURE)]),
@@ -287,7 +287,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("whoever waits for room in memory doesn't look if the store has stopped", 'pace: a write that waits', '', [
         (TIDY, '    if s.store.is_stopped() { fail Error.Stopped }\n    s.store.with_desk { mut d => d.squeezes += 1 }', '    s.store.with_desk { mut d => d.squeezes += 1 }'),
         (TIDY, '    if !s.store.file_turn.try_acquire(1) { let _', '    if s.store.is_stopped() || !s.store.file_turn.try_acquire(1) { let _')]),
-    ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= s.store.most_unwritten / 4 * 3', 'false')]),
+    ("memory that's filling up doesn't make a tidy-up due", 'pace: memory', '', [(TIDY, 's.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)', 'false')]),
     ('waits for another tidy-up with the turn', 'pace: whoever wants', '', [
         (TIDY, '        s.store.turn.release(1)\n        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n        s.store.turn.acquire(1)\n', '        s.store.file_turn.acquire(1)\n        s.store.file_turn.release(1)\n')]),
     ("writes don't keep in step with a tidy-up, and only stop at the end", 'pace: while a tidy-up', '', [(TIDY, 'limit / 2 + limit / 1024 * done / 4 * 5', 'limit / 4 * 7')]),
