@@ -87,6 +87,7 @@ from talk import Crashed, Program  # noqa: E402
 
 SLACK = 2.0        # seconds past its time limit that an answer may come, because this machine can stand still for a moment
 # What a server can say about a write when a disk is in trouble. Anything else is for something that these clients never do.
+UP, PARTLY_UP = (200, b'{"status":"up"}'), (200, b'{"status":"partly_up"}')
 TROUBLE = {"not_saved", "maybe_saved", "database_stopped", "database_unavailable", "disk_full", "out_of_time", "too_busy", "damaged_page"}
 # What it says about a name that's there already, or isn't.
 NAMES = {"create_role": "name_taken", "create_database": "name_taken", "remove_role": "unknown_role", "remove_database": "unknown_database"}
@@ -834,18 +835,22 @@ class Case:
             self.is_healthy()
             time.sleep(0.01)
 
-    def is_healthy(self):
-        started = time.monotonic()
+    def health(self):
         plain = http.client.HTTPConnection("127.0.0.1", self.server.port, timeout=30)
         try:
             plain.request("GET", "/health")
             answer = plain.getresponse()
-            got = answer.read()
+            return answer.status, answer.read()
         finally:
             plain.close()
-        # While it ends, it can say so.
-        if (answer.status, got.strip()) != (200, b'{"status":"up"}') and not self.is_ending:
-            self.problem(f"/health said {answer.status} {got}")
+
+    def is_healthy(self):
+        started = time.monotonic()
+        said = self.health()
+        # It says that something can't be used, and only a disk that has failed or hangs can be the reason. While it ends, it can say so.
+        right = [UP, PARTLY_UP] if self.disks.struck((0, 1, 2)) else [UP]
+        if said not in right and not self.is_ending:
+            self.problem(f"/health said {said}, and it should be one of {right}")
         self.took(started, ())
 
     def works_beside(self):
@@ -936,6 +941,21 @@ class Case:
         self.disks.forget()
         self.is_ending = False
         self.server.start()
+        # It waits five seconds for its databases, and on a busy machine that can be too short. Then it listens without them.
+        c, until = self.server.client(), time.monotonic() + 60
+        while self.health() != UP and not self.disks.struck((0, 1, 2)) and self.is_opening(c):
+            need(time.monotonic() < until, f"no disk has failed, and after a minute it's still opening a database: {self.server.log()[-600:]}")
+            time.sleep(0.02)
+        c.close()
+
+    def is_opening(self, client):
+        for name in client.manage("list_databases")["databases"]:
+            try:
+                client.ask("select 1 as one", database=name)
+            except Refused as e:
+                if "is being opened" in e.error["message"]:
+                    return True
+        return False
 
     def break_after(self, steps, i, fault, **how):
         self.disks.break_it(i, fault, start=self.disks.all.step + steps, **how)
@@ -1025,6 +1045,8 @@ class Case:
             for action in ("create_database", "remove_database"):
                 need(self.names.change(c, self.judge, action, "after") == "yes", f"after all that, {self.names.story[-1]}")
         c.close()
+        said = self.health()
+        need(forgives or said == UP, f"/health said {said} on healthy disks")
         self.is_ending = True
         code = self.server.stop()
         said = self.server.log()

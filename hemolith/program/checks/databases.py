@@ -422,7 +422,7 @@ def removed_while_waiting(program):
         check(got == ["unknown_database"], f"a write to a database that's gone got {got}")
         again = refusal(admin.ask, "insert into T set n = 1", **write)
         check(again is None and admin.value("select count(*) as n from T", database="shop") == 1, f"the same write sent again to the new database got {again}")
-        print(f"  the write waited while three requests of {seconds} s had the turns. It got {got[0]}, and it worked when it was sent again")
+        print(f"  the write waited while three requests of {seconds} s had the turns. It got {got[0]}, and sent again it {f'got {again}' if again else 'worked'}")
 
 
 def stuck_log(program):
