@@ -264,6 +264,11 @@ def core_list(text):
     return [c for part in text.split(",") for lo, _, hi in [part.partition("-")] for c in range(int(lo), int(hi or lo) + 1)]
 
 
+def served_by(db):
+    """The database whose server and data this one uses. It's another one's if this is only a second way to ask it."""
+    return db.get("same_server_as") or db["name"]
+
+
 def off_by(got, want):
     return {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
 
@@ -332,6 +337,7 @@ class Bench:
         self.size = args.size
         self.tools = os.path.join(self.work, "bench")
         self.before = None if args.before is None else earlier(args.before)
+        self.is_loaded = set()  # the folders with a database that was loaded without a mistake
         self.may_time = {}  # the workloads that each database may be timed on, once its answers and its flushes were right
         self.run = {"started": now(), "finished": None, "size": args.size, "preset": args.preset, "limit": args.limit, "clients": args.clients, "options": args.opt,
                     "server_cores": args.server_cores, "client_cores": args.client_cores, "machine": machine(args.out), "databases": {}, "wanted": {}, "failed": [], "results": []}
@@ -419,13 +425,13 @@ class Bench:
         self.databases, self.run["writes"] = [known[name] for name in chosen], self.spec["writes"]
         for db in self.databases:
             asked = [w for w in self.args.workloads.split(",") if w] or self.spec["workloads"]
-            few = self.before and not self.args.workloads and db["name"] != OURS
+            few = self.before and not self.args.workloads and served_by(db) != OURS
             self.run["wanted"][db["name"]] = [w for w in asked if w not in (db.get("cannot") or {}) and (not few or w in A_FEW)]
             if not self.run["wanted"][db["name"]]:
                 raise SystemExit(f"NOT STARTED: {db['label']} can't do any of that, so there's nothing to time")
-            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "notes", "cannot", "embedded", "asked", "isolation")} | {
-                "image": db.get("image") or capture(image).strip(), "settings_files": folder_id(os.path.join(self.tools, "settings", db["name"]))}  # SQLite is in the tools image
-        if OURS in chosen:
+            self.run["databases"][db["name"]] = {k: db.get(k) for k in ("label", "notes", "cannot", "embedded", "asked", "isolation", "same_server_as")} | {
+                "image": db.get("image") or capture(image).strip(), "settings_files": folder_id(os.path.join(self.tools, "settings", served_by(db)))}  # SQLite is in the tools image
+        if any(db.get("program") for db in self.databases):
             self.run["program"] = self.build_server()
         say(f"built the client and {program_words(self.run)}")
 
@@ -457,9 +463,9 @@ class Bench:
         other = [words for k, words in SAME.items() if self.before[k] != self.run[k]]
         for name, mine in self.run["databases"].items():
             theirs = self.before["databases"].get(name) or {}
-            if name != OURS and (theirs.get("image"), theirs.get("settings_files")) != (mine["image"], mine["settings_files"]):
+            if OURS not in (name, mine.get("same_server_as")) and (theirs.get("image"), theirs.get("settings_files")) != (mine["image"], mine["settings_files"]):
                 other.append(f"{mine['label']} (its version or settings)")
-        if sorted(self.args.opt) != sorted(self.before["options"]) and list(self.run["databases"]) != [OURS]:
+        if sorted(self.args.opt) != sorted(self.before["options"]) and any(served_by(db) != OURS for db in self.databases):
             other.append("options, which may change the other databases too. Leave those out with --db hemolith")
         if other:
             raise SystemExit(f"NOT STARTED: the earlier run had different {', '.join(other)}, so nothing could be compared")
@@ -504,7 +510,7 @@ class Bench:
         if db.get("embedded"):
             yield None
             return
-        with only_us(f"{db['name']} {self.args.port_shift}"):
+        with only_us(f"{served_by(db)} {self.args.port_shift}"):
             ready = self.client(db, "wait", "-seconds", "1", data=data)
             if run(ready, check=False, stderr=subprocess.DEVNULL).returncode == 0:  # we'd be asking that one, and writing in it
                 raise Trouble("never started", "another server already answers on its port. Use another --port-shift")
@@ -566,13 +572,17 @@ class Bench:
             delete(target)
 
     def loaded(self, db):
-        return os.path.join(self.work, f"{self.size}-{db['name']}")
+        return os.path.join(self.work, f"{self.size}-{served_by(db)}")
 
     # ------------------------------------------------------------ the steps
 
     def load(self, db):
         """Load the data, and compare every table's rows and sums with the CSV files."""
         began, data, disk = time.time(), self.loaded(db), os.stat(self.work).st_dev
+        if data in self.is_loaded:  # by the other way of asking the same server
+            return
+        if os.path.exists(data):
+            raise Trouble("never started", f"it asks the same server as {served_by(db)}, and that one couldn't be loaded")
         os.makedirs(data)
         if db.get("plain_csv"):  # the files without their first line
             os.makedirs(os.path.join(self.csv, "plain"))
@@ -598,6 +608,7 @@ class Bench:
             with self.server(db, data, self.args.work_cores, **how):
                 found["start_seconds"] = round(time.time() - began, 1)
         self.run["databases"][db["name"]]["load"] = found | {"bytes": folder_size(data)}
+        self.is_loaded.add(data)
 
     def check(self, db, plant=None):
         """Ask every question in the pool, and let the oracle mark the answers. Then try orders that have to be refused."""
@@ -953,6 +964,7 @@ def page(run, before=None):
     if bad:
         out += ["**What went wrong or is missing:**", "", *(f"- {x}" for x in bad), ""]
     shown = [db for db in dict.fromkeys([OURS, *dbs, *(before["databases"] if before else ())]) if db in dbs or before and db in before["databases"]]
+    ours = [db for db in shown if OURS in (db, (dbs.get(db) or before["databases"][db]).get("same_server_as"))]
     header, rows, changes, unsure = [""], [], {db: [] for db in shown}, []
     for db in shown:
         label = (dbs.get(db) or before["databases"][db])["label"]
@@ -971,14 +983,14 @@ def page(run, before=None):
                 changes[db] += [(f"{db} {w} with {clients([n])} {by}", word)] if by != "–" else []
                 unsure += [f"{db} {w} with {clients([n])}"] if o and x and not o["void"] and not x["void"] and any(failures(o) + failures(x)) else []
     if before:
-        theirs, mine = ((r["databases"].get(OURS) or {}) for r in (before, run))
+        theirs, mine = (next((d for name, d in r["databases"].items() if OURS in (name, d.get("same_server_as"))), {}) for r in (before, run))
         if other := [words for k, words in (("image", "base image"), ("settings_files", "settings or queries")) if theirs.get(k) != mine.get(k)] + (["options"] if before["options"] != run["options"] else []):
             out += [f"**Careful: Hemolith's {' and '.join(other)} changed too,** so a change may come from there, and not from its program.", ""]
         if before["client"] != run["client"]:
             out += ["**Careful: the client has changed too,** so a change may be the client's. It asked every database now.", ""]
-        if moved := [text for db in shown if db != OURS for text, word in changes[db] if word]:
+        if moved := [text for db in shown if db not in ours for text, word in changes[db] if word]:
             out += [f"**Careful: the machine or the client isn't as it was.** The other databases haven't changed, and there was {', '.join(moved)}.", ""]
-        words = [word for _, word in changes.get(OURS, [])]
+        words = [word for db in ours for _, word in changes[db]]
         out += [f"Of {len(words)} speeds, {words.count('faster')} are faster and {words.count('SLOWER')} are slower by enough to say something. Under the table is how much that is.", ""]
         if unsure:
             out += [f"**Not compared, because requests failed before or now:** {', '.join(unsure)}.", ""]
@@ -1031,7 +1043,7 @@ def options():
     p.add_argument("--out", required=True, help="a new folder for the page, results.json and all that's needed on the way. It must be on a real disk")
     p.add_argument("--before", help="the results.json of an earlier run")
     p.add_argument("--wait", action="store_true", help="before the first timing, wait for a file called go in that folder. The machine only has to be quiet from then on")
-    p.add_argument("--db", default="hemolith,postgres", help="also neo4j and sqlite")
+    p.add_argument("--db", default="hemolith,postgres", help="also neo4j, sqlite, and hemolith-by-hand: the same server as hemolith, asked by a client written by hand")
     p.add_argument("--size", default="small", choices=list(MOST_SECONDS))
     p.add_argument("--preset", default="again", choices=list(PRESETS), help="again takes about 45 minutes with --before, and about 80 without. final measures for longer, and try is only a rehearsal")
     p.add_argument("--workloads", default="", help="only these, with commas between them")
