@@ -73,6 +73,7 @@ test "layer: a change to the structure that's undone, or that the disk had no ro
                 let m = s.start()?
                 defer m.close()
                 old = m.schema().to_owned()
+                let number = m.structure().number
                 let applied = hemolith.schema.apply(old, [new_table("U", [int_field("n")], [], .None), new_index("T", ["body"])], 777)?
                 provide { Tables.Stored(m) } {
                     begin_now()?
@@ -85,9 +86,11 @@ test "layer: a change to the structure that's undone, or that the disk had no ro
                         assert done is .Err(.Failed(e)) && e.code == "disk_full"
                     }
                     // Nobody else sees it before it's undone either.
+                    assert none_newer(db, number)
                     check_kept(db, old, 3)?
                     hemolith.run.Changes.undo()
                 }
+                assert none_newer(db, number)
                 check_moment(m)?
                 check_kept(db, old, 3)?
             }
@@ -208,28 +211,153 @@ test "layer: a request that began before a change keeps the old structure with t
     }
 }
 
-test "layer: only so many structures are kept, and fewer if they're big" {
-    // How many of one size it keeps if there's always another.
-    for (size, wanted) in [(0u64, 64u64), (10, 64), (1_562, 64), (1_563, 63), (10_000, 10), (50_000, 2), (50_001, 1), (100_001, 1), (std.u64.MAX, 1)] {
-        let spare: Vec<Plan> = []
-        for _ in 0..100 { if has_room(spare, size) { spare.push(Plan { size, ..Plan.nothing() }) } }
-        assert spare.len() == wanted
-    }
-    // One that's too big by itself leaves no room for others, and the last bit of room can be used.
-    assert !has_room([Plan { size: 100_001, ..Plan.nothing() }], 1)
-    let two = [Plan { size: 1, ..Plan.nothing() }, Plan { size: 99_990, ..Plan.nothing() }]
-    assert has_room(two, 9) && !has_room(two, 10)
+/// Whether nothing is kept that's newer than this number. It takes nothing out, because a session puts right what it's given.
+priv fn none_newer(db: Database, number: u64) -> bool { db.spare.with { spare => !spare.any({ p => p.number > number }) } }
+
+/// Opens this many sessions at once, and closes them all.
+priv fn open_many(db: Database, count: u64) needs { std.sys.Fs } fails { Error } {
+    if count == 0 { return }
+    let s = db.open_session()?
+    defer s.close()
+    let m = s.start()?
+    defer m.close()
+    open_many(db, count - 1)?
 }
 
-test "layer: a structure's size counts its tables, fields and indexes" {
+test "layer: only so many structures are kept, and fewer if they're big" {
+    // How many of one size it keeps if there's always another.
+    for (size, wanted) in [(0u64, 64u64), (10, 64), (250_000, 64), (250_001, 63), (1_600_000, 10), (8_000_000, 2), (8_000_001, 1), (16_000_001, 1), (std.u64.MAX, 1)] {
+        let spare: Vec<Plan> = []
+        for _ in 0..100 { let _ = keep_spare(mut spare, Plan { number: 7, size, ..Plan.nothing() }) }
+        assert spare.len() == wanted
+        // An older one is of no use, and a newer one takes the place of them all.
+        assert keep_spare(mut spare, Plan { number: 6, ..Plan.nothing() }).len() == 1 && spare.len() == wanted
+        assert keep_spare(mut spare, Plan { number: 8, size, ..Plan.nothing() }).len() == wanted
+        assert [p.number for p in spare] == [8]
+    }
+}
+
+test "layer: long defaults count as memory, and old structures go when a newer one comes" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict), int_field("n")], [["n"]], .None), new_index("P", ["n"])])?
+        let options = roomy()
+        options.store.sessions = 72
+        create("/db", options)?
+        let db = open("/db", options)?
         defer db.close()
+        {
+            let s = db.open_session()?
+            defer s.close()
+            let fields = [hemolith.schema.NewField { default: .Some(.Value(.Text("d".repeat(60_000)))), ..text_field("f$i") } for i in 0u64..20]
+            restructure_now(mut s, [new_table("Wide", fields, [], .None)])?
+        }
+        open_many(db, 64)?
+        // Each has 1.2 MB of text at least, and more than one is kept.
+        let kept = db.spare.with { spare => spare.len() }
+        assert kept > 1 && kept <= 13
+        {
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, [.DropTable("Wide")])?
+        }
+        assert names_now(db)?.0.is_empty()
+        assert db.spare.with { spare => spare.len() == 1 && spare[0].schema.tables().is_empty() }
+        open_many(db, 64)?
+        assert db.spare.with { spare => spare.len() == 64 && !spare.any({ p => !p.schema.tables().is_empty() }) }
+    }
+}
+
+test "layer: a structure's size is about what a copy of it takes" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let long = hemolith.schema.NewField { default: .Some(.Value(.Text("d".repeat(50_000)))), ..text_field("long") }
+        let shapes: Vec<(str, Vec<hemolith.schema.Change>)> = [
+            ("small", [new_table("T", [int_field("n")], [], .None)]),
+            ("long", [new_table("T", [long.clone()], [], .None)]),
+            // The field comes later, so the rows there are get its default, and so does each index.
+            ("long in indexes", [new_table("T", [int_field("n"), int_field("m")], [], .None), .AddField { table: "T", field: long.clone() },
+                new_index("T", ["long"]), new_index("T", ["long", "n"]), new_index("T", ["n", "long"]), new_index("T", ["m", "long"]), new_index("T", ["-long"]), new_index("T", ["-long", "n"])]),
+            ("wide", [new_table("T", [int_field("field_with_a_long_name_$i") for i in 0u64..300], [["field_with_a_long_name_1"]], .None)]),
+            ("many", [new_table("T$i", [int_field("n"), ref_field("t", ["T0"], .Restrict)], [["n"]], .None) for i in 0u64..100]),
+            ("several", [new_table("T$i", [ref_field("t", ["T$j" for j in 0u64..30], .Restrict)], [], .None) for i in 0u64..30]),
+        ]
+        for (name, changes) in shapes {
+            create("/$name", roomy())?
+            let db = open("/$name", roomy())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            restructure_now(mut s, changes)?
+            let m = s.start()?
+            defer m.close()
+            let before = std.perf.heap_bytes()
+            let copy = m.s.plan.clone()
+            let taken = std.perf.heap_bytes() - before
+            dbg("$name: ${copy.size} counted, $taken taken")
+            assert copy.size >= taken && copy.size <= taken * 6 + 10_000
+        }
+    }
+}
+
+/// Each version of the table has its number in its name and in its only row.
+priv fn read_versions(db: Database, confirmed: std.sync.Atomic<u64>) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+    let changes = 0u64
+    let last = 2u64
+    for _ in 0..1_000 {
+        let least = confirmed.load(.Acquire)
         let s = db.open_session()?
         defer s.close()
         let m = s.start()?
         defer m.close()
-        // Two tables, three fields, and an index each for the reference, the unique rule and the order.
-        assert m.s.plan.size == 8
+        let n = m.structure().number
+        // Never older than one that was confirmed before it began.
+        if n < least || n < last { return false }
+        if last < n { changes += 1 }
+        last = n
+        let known = hemolith.run.Structure.unknown()
+        provide { Tables.Stored(m) } {
+            hemolith.run.Rows.structure(mut known)?
+            if known.id != m.structure() || known.schema.table_named("Table$n").is_none() { return false }
+            if rows_text(known.schema, "Table$n")? != ["1 n=$n"] { return false }
+        }
+    }
+    changes > 1
+}
+
+test "layer: threads that open and close sessions always see the structure and the rows of one version" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed, std.tasks.PoolTasks } {
+        let db = database_of([new_table("Table2", [int_field("n")], [], .None)])?
+        defer db.close()
+        {
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                let _ = put_row(m.schema(), "Table2", 1, [("n", .Int(2))])?
+                save_it()?
+            }
+        }
+        let confirmed = std.sync.Atomic.new<u64>(2)
+        scope {
+            let readers = fork { std.tasks.par_map([1u64, 2, 3, 4]) { _ => read_versions(db, confirmed) ?? false } }
+            let done: Option<()> = try {
+                for n in 3u64..103 {
+                    let s = db.open_session()?
+                    defer s.close()
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        begin_now()?
+                        let next = restructure_here([.RenameTable { table: "Table${n - 1}", to: "Table$n" }])?
+                        change_it(next.schema, "Table$n", 1, [("n", .Int(n.to_i64()))])?
+                        save_it()?
+                        confirmed.store(n, .Release)
+                    }
+                }
+            }
+            assert std.tasks.Task.join_ok(move readers) == [true, true, true, true]
+            assert done.is_some()
+        }
+        assert names_now(db)?.0 == ["Table102"]
     }
 }

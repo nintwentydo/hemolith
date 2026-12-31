@@ -434,15 +434,20 @@ MISTAKES = [
      "    d.common[0].structures = plan.number + 1\n    let new = Plan.of(d.common[0].structures, next.clone())\n"
      "    let early = Plan.of(d.common[0].structures, next.clone())\n    m.s.db.spare.with { mut spare => spare.push(early) }\n"),
     ("any kept structure that's newer than the session's own is used without a look at the moment", "tables.blood",
-     "    let known = s.plan.number\n", "    if s.db.spare.with { mut spare => spare.pop() } is .Some(p) { if p.number > s.plan.number { s.plan = p; return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } } }\n        let known = s.plan.number\n"),
+     "    let known = s.plan.number\n", "    let taken = s.db.spare.with { mut spare => spare.pop() }\n        if taken is .Some(p) { if p.number > s.plan.number { s.plan = p; return Moment { s, snapshot: s.inner.read() catch { e => fail store_error(e) } } } }\n        let known = s.plan.number\n"),
     ("a request that's running goes by the newest structure that was kept", "layer.blood",
      "            if known.id != id { known = hemolith.run.Structure { id, schema: plan.schema.clone() } }\n",
      "            if known.id != id {\n                known = hemolith.run.Structure { id, schema: plan.schema.clone() }\n"
-     "                if here.s.db.spare.with { mut spare => spare.pop() } is .Some(p) { if p.number > plan.number { known.schema = p.schema } }\n            }\n"),
-    ("big structures are kept as often as small ones", "tables.blood", " && all <= MOST_SPARE_SIZE", ""),
-    ("there's no end to how many are kept", "tables.blood", "spare.len() < MOST_SPARE && ", ""),
-    ("one that's too big is never kept", "tables.blood", "    spare.is_empty() || ", "    "),
-    ("a structure's size leaves out its fields", "plan.blood", "        fields += t.fields.len()\n", ""),
+     "                let taken = here.s.db.spare.with { mut spare => spare.pop() }\n                if taken is .Some(p) { if p.number > plan.number { known.schema = p.schema } }\n            }\n"),
+    ("the structure of a change that was undone is kept", "layer.blood", "    d.plan = []\n    d.work.clear()\n    d.phase = .Idle\n}\n",
+     "    let undone = std.mem.take(mut d.plan)\n    m.s.db.spare.with { mut spare => for i in 0..undone.len() { spare.push(undone[i].clone()) } }\n    d.work.clear()\n    d.phase = .Idle\n}\n"),
+    ("big structures are kept as often as small ones", "tables.blood", " && size.saturating_mul(count + 1) <= MOST_SPARE_BYTES", " && size.saturating_mul(1) < std.u64.MAX"),
+    ("there's no end to how many are kept", "tables.blood", "count < MOST_SPARE && ", ""),
+    ("one that's too big is never kept", "tables.blood", "{ count == 0 || count < MOST_SPARE", "{ count < MOST_SPARE"),
+    ("older structures stay when a newer one is kept", "tables.blood", "        if plan.number > spare[0].number { gone = std.mem.take(mut spare) }\n", ""),
+    ("an older structure is kept beside newer ones", "tables.blood", "        if plan.number < spare[0].number { return [plan] }\n", ""),
+    ("a structure's size leaves out the long values in its indexes", "plan.blood", ".saturating_add(long)\n", "\n"),
+    ("a structure's size leaves out its text", "plan.blood", "saved.saturating_mul(2).saturating_add(std.mem.size_of<Plan>())", "saved.saturating_mul(0).saturating_add(std.mem.size_of<Plan>())"),
 ]
 
 
