@@ -55,7 +55,7 @@ class Expected:
     def follow(self, step, actual):
         """Applies --- after. New rows take their IDs from the dump, if one there matches them."""
         after.follow([line for sign, line, _, _ in step.after or () if sign == "table"], self.schema, self.tables, self.used,
-                     self.labels, step.ask)
+                     self.labels, step.ask, step.there)
         before = {name: set(rows) for name, rows in self.tables.items()}
         for sign, table, label, given in step.after or ():
             if sign in "-~":
@@ -187,7 +187,7 @@ def check_reply(step, reply, expected, codes):
         code = error["code"]
         if code == "not_built":
             raise NotBuilt
-        meanings = codes.meanings(code)
+        meanings = codes.meanings(code, step.ask)
         said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
@@ -207,8 +207,7 @@ def check_reply(step, reply, expected, codes):
         if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
             raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "
                         f"{json.dumps(error.get('misfits'))}.")
-        if code != step.code and len(meanings) > 1:
-            codes.needed[code, step.code] += 1
+        codes.count(code, step.code)
         return
     if step.code is not None:
         raise Wrong(f"It should be refused with {step.code}, and it replied {json.dumps(reply, ensure_ascii=False)[:500]}")
@@ -331,7 +330,7 @@ def arguments(args):
     parser.add_argument("--only", metavar="TEXT", help="only questions with this in the title")
     parser.add_argument("--reading", metavar="NAME", help="only questions that depend on this reading")
     parser.add_argument("--file", metavar="NAME", help="only questions in this file")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--allow-not-built", action="store_true", help="pass even if the program answers not_built")
     parser.add_argument("--timeout", type=float, default=20, metavar="SECONDS", help="how long to wait for a reply")
     parser.add_argument("--shuffle", type=int, metavar="SEED", help="load each table's rows in a random order")

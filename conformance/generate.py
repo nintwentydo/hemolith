@@ -1065,11 +1065,11 @@ class Checks:
                 return "skipped because the reference ran out of steps, so it can't tell if the program's answer is right"
         if code == "not_built":
             return "skipped because the program hasn't built it"
-        meanings = self.codes.meanings(code) if code else ()
-        if set(meanings) - self.known:
+        meanings = self.codes.meanings(code, case.text) if code else ()
+        if code and self.codes.every(code) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it "
                             "with --codes.", code)
-        needs_list = len(meanings) > 1
+        needs_list = self.codes.is_doubtful(code)
         if needs_list and "delete_blocked" in meanings and asked.code != "delete_blocked":   # Then what's in the way says if it means that one.
             meanings = ("delete_blocked",) if error.get("blockers") else tuple(m for m in meanings if m != "delete_blocked")
         same = asked.code in meanings if code else asked.code is None
@@ -1461,7 +1461,7 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="sqlite, postgres, or a command that runs a program. "
                         "Without it, only the checks on the reference itself run.")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
     parser.add_argument("--quiet", action="store_true", help="stop at the first difference, and only say what it is")

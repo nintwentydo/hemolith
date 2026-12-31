@@ -29,6 +29,8 @@ SAYS = {"unique_clash": ("duplicate key value violates unique constraint", "coul
         "bad_value": ('violates check constraint "choices of ', "invalid input syntax for type", "out of range", "numeric field overflow")}
 # What Postgres can't be asked about, because it keeps no names for them.
 ABSENT = {"set inverse", "drop inverse", "add named by", "drop named by"}
+# The kinds of change it never has anything for, as `KINDS` calls them. `add between` isn't one, because it does change a unique rule on the pair.
+NEVER_THERE = {*ABSENT, "set inverse of a pair", "drop inverse of a pair", "add from", "drop from", "create type", "drop type", "alter type rename to"}
 
 
 class Refusal(Exception):
@@ -60,6 +62,7 @@ class Side:
         self.checks, self.engine, self.number = checks, checks.engine, 0
         self.reads, self.waiting = Counter(), None
         self.absent, self.delete_rules = {}, []     # for one request: changes nobody could be asked about, and the ones that set a delete rule
+        self.copied = 0         # how many deletes of this request were copied
         self.late = False       # whether this request keeps its unique rules out of Postgres until it ends
 
     def send(self, sql):
@@ -101,7 +104,7 @@ class Side:
                 outcomes.append(Outcome(str(why)))
             except generate.Different as error:
                 self.leave()
-                raise generate.Different(f"Request {i}: {error}") from None
+                raise generate.Different(f"Request {i}: {error}", generate.kind_of(error)) from None
             except SqlError as error:
                 self.leave()
                 raise generate.Different(f"Request {i}: Postgres refuses something it should take, so changes_sql.py needs a look: {error}") from None
@@ -157,7 +160,7 @@ class Side:
             return Outcome("Hemolith refuses arithmetic that Postgres rounds, or gives another error for")
         if one.code == "does_not_fit" and one.misfits is None:
             return Outcome("a default doesn't fit, and Postgres would round it")
-        self.db, self.absent, self.delete_rules, place = opened(shape, rows), {}, [], 0
+        self.db, self.absent, self.delete_rules, self.copied, place = opened(shape, rows), {}, [], 0, 0
         self.send("begin")
         self.send("set constraints all deferred")
         if self.late:
@@ -177,7 +180,7 @@ class Side:
         except Refusal as found:
             self.leave()
             if one.code in found.codes and found.misfits == one.misfits:
-                return Outcome()
+                return Outcome(copied=self.copied)
             if one.code in SAYS and {*found.codes} <= {*SAYS} and not one.misfits and not found.misfits:
                 raise Skip("a row can be refused for two reasons, and Postgres gives the other one") from None
             raise generate.Different(f"Postgres says {found} {found.misfits or ''}, and the reference says {one.code or 'it works'} {one.misfits or ''}") from None
@@ -189,7 +192,7 @@ class Side:
             raise generate.Different(f"Postgres carries it out, and the reference refuses it with {one.code} {one.misfits or ''}")
         self.send("commit")
         self.compare_rows(shape, one.dump)
-        return Outcome(absent=self.absent)
+        return Outcome(absent=self.absent, copied=self.copied)
 
     @staticmethod
     def parts(request):
@@ -350,6 +353,7 @@ class Side:
             if after.code:
                 raise Skip("Postgres has no reference to several tables, so nothing blocks the delete")
             self.absent |= dict.fromkeys(self.delete_rules, COPIED)
+            self.copied += 1
             return self.patch(shape, before, after.dump)
         ids = [row[0] for row in found.answer.rows.first()]
         if ids:
@@ -413,7 +417,8 @@ class Side:
                     self.alter(table, f"alter column {name} set not null")
             if word == "enum":
                 self.alter(table, f"add constraint {quoted(f'choices of {f}')} check ({names[0]} in ({', '.join(map(self.engine.literal, details))}))")
-            if word == "row" and len(details) == 1:
+            # A table that a later statement makes isn't there yet. The reference can't say what comes between, so such a request is skipped.
+            if word == "row" and len(details) == 1 and details[0] in shape.tables:
                 rule = {"restrict": "no action"}.get(table.on_delete[f], table.on_delete[f])
                 self.alter(table, f"add foreign key ({names[0]}) references {quoted(details[0])} on delete {rule} deferrable initially deferred")
         for n, check in enumerate(table.checks):
@@ -632,7 +637,7 @@ class Side:
 
     def choices(self, table, new, f, e, i, notes):
         word, column = self.engine.literal, quoted(f)
-        if e.what != "add value" and e.to != e.choice:
+        if e.what == "drop value" or e.what == "rename value" and e.to != e.choice:
             self.ask_between(table, f, notes)
         value = f"case when {column} = {word(e.choice)} then {word(e.to)} else {column} end" if e.what == "rename value" else column
         fits = f"{column} <> {word(e.choice)}" if e.what == "drop value" else "true"

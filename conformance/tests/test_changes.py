@@ -20,7 +20,7 @@ from conformance import changes, generate, mutants, structure_mutants
 from conformance.changes import Checks, Different, Tally, as_question, cuts
 from conformance.changes_case import NEXT, Asked, Case, Made, Outcome, ask, opened, said
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker
-from conformance.changes_sql import ALIKE, COPIED, SAYS, SEVERAL_TABLES, WORDS, Notes, Refusal, Side, Waits, refusal
+from conformance.changes_sql import ALIKE, COPIED, NEVER_THERE, NOTHING_THERE, SAYS, SEVERAL_TABLES, WORDS, Notes, Refusal, Side, Waits, refusal
 from conformance.databases import Postgres, SqlError
 from conformance.reader import Codes, Reader
 from conformance.reference import text as t
@@ -227,6 +227,49 @@ class Comparing(unittest.TestCase):
                 else:
                     self.assertRaises(Different, Checks().compare_reply, asked, got, ends_in_change)
 
+    def test_a_program_that_refuses_a_good_list_is_not_right_about_a_later_row(self):
+        """The first statement works, and the insert clashes. A program that never got past the first one has another reason, and its reply
+        can say so in two ways: by its code, or by the saved rows it blames."""
+        made = case("alter table Item add column c int default 7; insert into Item set n = 1", schema="create table Item (n int unique)", rows={"Item": [{"id": generate.row_id(1), "n": 1}]})
+        found = {"table": "Item", "count": 1, "first": [generate.row_id(1)]}
+        for code, misfits, fine in [("unique_clash", None, True), ("check_failed", None, True), ("not_empty", None, False), ("loses_data", None, False), ("does_not_fit", None, False),
+                                    ("check_failed", found, False), ("unique_clash", found, False), ("divide_by_zero", found, False)]:
+            checks = Checks()
+            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": {"code": code, "message": "", **({"misfits": misfits} if misfits else {})}},
+                                             dump=lambda: made.rows, close=lambda: None)
+            asked = checks.play(made)
+            self.assertEqual((asked[0].code, asked[0].misfits), ("unique_clash", None))
+            with self.subTest(code, misfits=bool(misfits)):
+                if fine:
+                    checks.compare_program(made, asked)
+                else:
+                    self.assertRaises(Different, checks.compare_program, made, asked)
+
+    def test_a_code_with_several_meanings_needs_the_right_words(self):
+        checks = Checks(codes=Codes({"odd": {"unknown_choice": "", "bad_rule": "default '"}}))
+        for ours, text, fine in [("bad_rule", "alter table Item alter column s set default 'x'", True), ("bad_rule", "alter table Item alter column s drop value 'x'", False),
+                                 ("unknown_choice", "alter table Item alter column s drop value 'x'", True), ("does_not_fit", "alter table Item alter column s set default 'x'", False)]:
+            with self.subTest(ours, text=text):
+                if fine:
+                    checks.compare_reply(Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text)
+                elif ours == "bad_rule":        # Two mistakes in the words can still come in any order, and then both codes are listed.
+                    self.assertEqual(checks.compare_reply(Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text).other, (ours, "odd"))
+                else:
+                    self.assertRaises(Different, checks.compare_reply, Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text)
+        self.assertEqual(checks.codes.needed, {("odd", "bad_rule"): 1, ("odd", "unknown_choice"): 1})
+
+    def test_a_smaller_case_keeps_the_same_problem(self):
+        """Two problems that `compare_program` finds are apart, though the same line passes both of them on."""
+        made, kinds = case("update Item set n = 2 where true"), set()
+        for changed, rows in [(2, {}), (1, Checks().play(made)[0].dump)]:
+            checks = Checks()
+            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"changed": changed}, dump=lambda: rows, close=lambda: None)
+            try:
+                checks.compare_program(made, checks.play(made))
+            except Different as error:
+                kinds.add(generate.kind_of(error))
+        self.assertEqual(len(kinds), 2)
+
     def test_a_read_after_a_refused_list_hides_nothing(self):
         """The list is refused before the read, so a code that means many things and no rows isn't enough."""
         codes = Codes({"unknown_choice": ["unknown_choice", "does_not_fit"], "check": "check_failed"})
@@ -391,13 +434,64 @@ class WithPostgres(unittest.TestCase):
     def test_a_delete_rule_is_not_checked_by_a_copied_delete(self):
         """An empty table with a reference to several is enough for the delete to be copied. Then Postgres didn't follow p's rule."""
         second, first = generate.row_id(2), generate.row_id(1)
-        for more, rule, skipped in [("; create table E (q references T | U)", {0: COPIED}, ""), ("", {}, "")]:
+        for more, rule, copied in [("; create table E (q references T | U)", {0: COPIED}, 1), ("", {}, 0)]:
             made = case("alter table D alter column p set on delete cascade; delete from T where n = 1", schema=f"create table T (n int); create table U (n int); create table D (p references T){more}",
                         rows={"T": [{"id": first, "n": 1}], "U": [], "D": [{"id": second, "p": first}]})
             side, _ = self.side({"select": []})
             side.compare_rows = lambda *_: None
             with self.subTest(more):
-                self.assertEqual(side.compare(made, Checks().play(made)), [Outcome(skipped, rule)])
+                self.assertEqual(side.compare(made, Checks().play(made)), [Outcome("", rule, copied=copied)])
+
+    def test_a_copied_delete_never_counts_as_agreement(self):
+        """The rule can be from long before the request. The reference is wrong here on purpose, and nobody else says which rows go. So the
+        request can't count, whether it works in the end or something later in it is refused."""
+        shop, other, items = generate.row_id(1), generate.row_id(2), [generate.row_id(i) for i in (3, 4)]
+        schema = "create table Shop (n int); create table Bin (n int); create table Item (n int, at references Shop | Bin optional on delete set null)"
+        rows = {"Shop": [{"id": shop, "n": 1}, {"id": other, "n": 2}], "Bin": [], "Item": [{"id": id, "n": 5, "at": {"table": "Shop", "id": shop}} for id in items]}
+        for more, code in (("", None), ("; alter table Item add unique (n)", "unique_clash")):
+            made = case(f"delete from Shop where n = 1{more}", schema=schema, rows=rows)
+            side, sent = self.side({"select first": [[items[0], items[1]]], "select": []})
+            side.compare_rows = lambda *_: None
+            asked, right = Checks().play(made), side.so_far
+
+            def wrong(request, params):         # It takes the items along, instead of clearing their link.
+                found = right(request, params)
+                return dataclasses.replace(found, dump={**found.dump, "Item": []}) if isinstance(request[-1], t.Delete) and not found.code else found
+            side.so_far = wrong
+            outcomes = side.compare(dataclasses.replace(made, made=(Made((), None, None),)), asked)
+            tally = Tally()
+            tally.add(SimpleNamespace(made=(Made(("add unique",) if more else (), "add unique" if more else None, code),)), asked, outcomes, 1)
+            with self.subTest(more):
+                self.assertEqual(asked[0].code, code)
+                self.assertTrue(any(sql.startswith('delete from "item" where id in') for sql in sent), sent)
+                self.assertEqual((outcomes[0].copied, tally.requests), (1, Counter(copied=1)))
+                self.assertIn("1 only copied a delete", tally.show())
+                self.assertIn(f"1 because {COPIED}: delete 1", tally.show())
+
+    def test_the_kinds_that_postgres_has_nothing_for(self):
+        """Only these can go without ever working there. A pair with a unique rule is something it has, so `add between` isn't one."""
+        self.assertLessEqual(NEVER_THERE, KINDS.keys())
+        schema = "create type S as enum ('a'); create table P (n int); create table L (a references P, b references P{})"
+        for kind, change, more, there in [("add between", "alter table L add between a and b", ", unique (a, b)", True), ("add between", "alter table L add between a and b", "", False),
+                                          ("drop between", "alter table L drop between a and b", ", unique (a, b), between a and b", True),
+                                          ("add from", "alter table L add from a to b", ", unique (a, b)", False), ("create type", "create type T as enum ('b')", "", False),
+                                          ("alter type rename to", "alter type S rename to T", "", False), ("drop type", "drop type S", "", False),
+                                          ("add named by", "alter table P add named by n", "", False), ("set inverse", "alter table L alter column a set inverse ls", "", False)]:
+            side, _ = self.side({"select": []})
+            shape, tree = Shape.of(t.parse(schema.format(more))), t.parse(change)[0]
+            with self.subTest(change, more=more):
+                self.assertEqual(bool(side.carry_out(shape, shape.after(tree), tree, 1, Notes())), there)
+                self.assertEqual(kind in NEVER_THERE, not there and kind != "add between")
+
+    def test_a_link_to_a_table_that_comes_later(self):
+        """There's nothing to point at yet, and Postgres would refuse a foreign key to it."""
+        shape = Shape.of(t.parse("create table Shop (n int)"))
+        for change, there in (("create table Bag (at references Shop optional)", True), ("create table Bag (at references Van optional)", False)):
+            side, sent = self.side({"select": []})
+            side.db, side.absent = None, {}
+            side.list(shape, atoms(t.parse(change)), 0)
+            with self.subTest(change):
+                self.assertEqual(any("add foreign key" in sql for sql in sent), there)
 
     def test_a_new_name_with_other_capitals(self):
         """Postgres gets every name in small letters, so there it's no change. Two names that only differ in capitals can't go there at all."""
@@ -512,6 +606,15 @@ class WithPostgres(unittest.TestCase):
             before, notes = Shape.of(t.parse("create type S as enum ('a', 'b'); create table T (x enum('a', 'b'), y enum('a', 'b'), z enum('a', 'b'), v S, w S, check (x > y), "
                                              "check (v > w), check (v = y))")), Notes()
             change = t.parse(text)[0]
+            side.carry_out(before, before.after(change), change, 1, notes)
+            with self.subTest(text):
+                self.assertEqual(sum(map(bool, notes.checks[0])), asked)
+
+    def test_an_empty_choice_can_go_too(self):
+        for text, asked in [("alter table T alter column x drop value ''", 1), ("alter table T alter column x rename value '' to 'c'", 1), ("alter table T alter column x rename value '' to ''", 0),
+                            ("alter table T alter column x add value 'c'", 0)]:
+            side, _ = self.side({"select": []})
+            before, notes, change = Shape.of(t.parse("create table T (x enum('a', ''), y enum('a', ''), check (x > y))")), Notes(), t.parse(text)[0]
             side.carry_out(before, before.after(change), change, 1, notes)
             with self.subTest(text):
                 self.assertEqual(sum(map(bool, notes.checks[0])), asked)
@@ -640,6 +743,29 @@ class Counting(unittest.TestCase):
             code, out = run("--count", "2")
         self.assertEqual(code, 1)
         self.assertIn("This proves too little, because:\n", out)
+
+    def test_a_quiet_run_needs_as_much(self):
+        """A program that hasn't built anything opens every case and is never wrong."""
+        def not_built(checks, case):
+            asked = checks.play(case)
+            return asked, [Outcome("the program hasn't built it")] * len(asked)
+        with mock.patch.object(Checks, "check", autospec=True, side_effect=not_built):
+            for enough in (2, changes.ENOUGH):
+                for quiet in ([], ["--quiet"]):
+                    with mock.patch.object(changes, "ENOUGH", enough), self.subTest(enough=enough, quiet=quiet):
+                        code, out = run("--count", "2", *quiet)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn("This proves too little, because:\n  not one request was compared\n", out)
+        with mock.patch.object(changes, "ENOUGH", 2):
+            self.assertEqual(run("--count", "2", "--quiet")[0], 1)
+        self.assertEqual(run("--count", "2", "--quiet"), (0, ""))
+
+    def test_one_skip_does_not_excuse_a_kind(self):
+        """Postgres sometimes has something for `add between`, so that has to work there at least once."""
+        for kind, excused in (("add between", False), ("add named by", True), ("add unique", False)):
+            tally = self.full()
+            tally.worked[kind], tally.skipped[kind, NOTHING_THERE] = 0, 5
+            self.assertEqual(tally.missing(sql=True), [] if excused else [f"{kind} never worked"])
 
     def test_one_case_of_a_seed(self):
         with mock.patch.object(Checks, "check", autospec=True, side_effect=Different("It differs.")) as check:

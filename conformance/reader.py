@@ -36,6 +36,7 @@ class Step:
     changed: int | None = None
     after: list | None = None
     sql: dict = field(default_factory=dict)
+    there: Schema | None = None         # the structure after it, as the reference has it
 
 
 @dataclass
@@ -68,10 +69,13 @@ def known_codes():
 
 
 class Codes:
-    """What a program's error codes mean in ours. One of its codes can stand for several of ours."""
+    """What a program's error codes mean in ours. One of its codes can stand for several of ours, and each of those can need some words
+    in the request."""
     def __init__(self, given=None):
-        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(dict.fromkeys(ours)) for theirs, ours in (given or {}).items()}
-        self.needed = Counter()     # (their code, ours) for each refusal that only passed because of a list
+        # Their code to each of ours, with a pattern for the words that a request has to have. An empty one fits every request.
+        self.given = {theirs: ours if isinstance(ours, dict) else dict.fromkeys([ours] if isinstance(ours, str) else ours, "")
+                      for theirs, ours in (given or {}).items()}
+        self.needed = Counter()     # (their code, ours) for each refusal that only passed because a code means several things
 
     @staticmethod
     def read(path):
@@ -80,18 +84,37 @@ class Codes:
         if not isinstance(given, dict):
             raise BadQuestion("The file has to be a JSON object, from the program's codes to ours.")
         for theirs, ours in given.items():
-            ours = [ours] if isinstance(ours, str) else ours
+            if isinstance(ours, dict):
+                for one, words in ours.items():
+                    try:
+                        re.compile(words)
+                    except (TypeError, re.error):
+                        raise BadQuestion(f"{theirs!r} means {one!r} for some requests, and {words!r} isn't a pattern that says which.") from None
+            ours = [ours] if isinstance(ours, str) else [*ours] if isinstance(ours, dict) else ours
             if not isinstance(ours, list) or not ours or not all(isinstance(c, str) for c in ours):
-                raise BadQuestion(f"{theirs!r} needs one of our codes, or a list of them.")
+                raise BadQuestion(f"{theirs!r} needs one of our codes, a list of them, or an object from each to the words that go with it.")
             for unknown in set(ours) - known_codes():
                 raise BadQuestion(f"{theirs!r} means {unknown!r}, which isn't one of the codes in format.md.")
         return Codes(given)
 
-    def meanings(self, code):
-        return self.given.get(code, (code,))
+    def meanings(self, code, request):
+        """The codes of ours that it can stand for in a request with these words."""
+        return tuple(ours for ours, words in self.given.get(code, {code: ""}).items() if re.search(words, request, re.IGNORECASE))
+
+    def every(self, code):
+        """Everything it can stand for, whatever the request says."""
+        return {*self.given.get(code, (code,))}
+
+    def is_doubtful(self, code):
+        return len(self.given.get(code, ())) > 1
+
+    def count(self, theirs, ours):
+        """Notes a refusal that passed. If the code could have meant something else, `report` says so."""
+        if theirs != ours and self.is_doubtful(theirs):
+            self.needed[theirs, ours] += 1
 
     def report(self):
-        """How many refusals needed a list. A long one could hide a real mistake, so this is always said."""
+        """How many refusals passed because a code has several meanings. That could hide a real mistake, so this is always said."""
         if all(len(ours) == 1 for ours in self.given.values()):
             return ""
         n = self.needed.total()
@@ -329,7 +352,7 @@ class Reader:
             raise BadQuestion("It doesn't ask anything.")
         for step in question.steps:
             self.finish(step)
-        self.check_blockers(question)
+        self.follow(question)
         return question
 
     def part(self, question, name, at, body, labels):
@@ -455,18 +478,22 @@ class Reader:
         if step.blockers and code != "delete_blocked":
             raise BadQuestion(f"Only --- refuse delete_blocked can have blocked by, and this is {code}.")
 
-    def check_blockers(self, question):
-        """Each one has to be a reference in the tables there are by then, with a row in the way. --- after doesn't list the rules, so
-        these tables come from the changes themselves."""
-        schema, now, any_blocked = question.data.schema.copy(), question.data.schema, any(step.blockers for step in question.steps)
+    def follow(self, question):
+        """Notes the structure after each step, and checks what the step says about it. Whatever blocks a delete has to be a reference in
+        the tables there are by then, with a row in the way. --- after doesn't list the rules, so these come from the changes themselves."""
+        schema, now = question.data.schema.copy(), question.data.schema
         for step in question.steps:
+            there = now
+            if step.after is not None or step.blockers:
+                try:
+                    there = add_tables(now.copy(), step.ask, changes=True)
+                except BadQuestion:
+                    if step.blockers:
+                        raise
+                    # The reference refuses what this step says works. Running the question shows that, so it isn't a slip in the question.
+            step.there = now = now if step.code else there
             none = {name: {} for name in schema.tables}
-            after.follow([line for sign, line, *_ in step.after or () if sign == "table"], schema, none, dict(none), {}, step.ask)
-            if not any_blocked or step.code and not step.blockers:
-                continue
-            there = add_tables(now.copy(), step.ask, changes=True)
-            if not step.code:
-                now = there
+            after.follow([line for sign, line, *_ in step.after or () if sign == "table"], schema, none, dict(none), {}, step.ask, step.there)
             references = {(table.name, f.name) for table, f in there.references()}
             named = [(b["table"], b["field"]) for b in step.blockers]
             for (table, name), b in zip(named, step.blockers):

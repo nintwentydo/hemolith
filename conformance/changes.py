@@ -20,7 +20,7 @@ if __package__ in (None, ""):
 from conformance import generate  # noqa: E402  This has to come first, because it can put another reference in place.
 from conformance.changes_case import RUNNING, STATIC, Outcome, ask, by_rows, facts, opened, said, used, what_differs  # noqa: E402
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker  # noqa: E402
-from conformance.changes_sql import NOTHING_THERE, Side  # noqa: E402
+from conformance.changes_sql import COPIED, NEVER_THERE, Side  # noqa: E402
 from conformance.compare import difference, key  # noqa: E402
 from conformance.databases import SqlError  # noqa: E402
 from conformance.generate import Different, blockers_fit, columns, in_the_way, kind_of, loose, nodes, saved, show_answer, shrink  # noqa: E402
@@ -143,7 +143,7 @@ class Checks(generate.Checks):
             for i, (request, one) in enumerate(zip(case.requests, asked), 1):
                 got = self.program.ask(said(request), used(request, case.params))
                 try:
-                    outcomes.append(self.compare_reply(one, got, is_change(request[-1])))
+                    outcomes.append(self.compare_reply(one, got, is_change(request[-1]), said(request)))
                     if outcomes[-1].skipped:        # The program has other rows from here on.
                         return outcomes + [Outcome("an earlier request was skipped")] * (len(asked) - i)
                     if one.code is None:
@@ -152,14 +152,15 @@ class Checks(generate.Checks):
                     if saved(self.program.dump(), floats.floats) != saved(one.dump, floats.floats):
                         raise Different("The program was refused and still saved something." if one.code else "The program saved something else.")
                 except Different as error:
-                    raise Different(f"Request {i}: {error}") from None
+                    raise Different(f"Request {i}: {error}", kind_of(error)) from None
         except Trouble as error:
             raise Different(str(error).splitlines()[0]) from None       # It starts again for the next case.
         return outcomes
 
-    def compare_reply(self, asked, got, ends_in_change):
+    def compare_reply(self, asked, got, ends_in_change, text=""):
         """One request's reply. If a list of changes is refused because of its rows or a default, there's only one right reason, whatever
-        comes after it. Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
+        comes after it. That goes for both sides: a program can't refuse a list that works either, just because a row is refused later.
+        Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
         shown = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
@@ -167,8 +168,8 @@ class Checks(generate.Checks):
             return Outcome("the program hasn't built it")
         if code == "unsupported" != asked.code and self.allow_unsupported:
             return Outcome("the program says it's unsupported, and --allow-unsupported lets it")
-        meanings = self.codes.meanings(code) if code else ()
-        if set(meanings) - self.known:
+        meanings = self.codes.meanings(code, text) if code else ()
+        if code and self.codes.every(code) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it with --codes.")
         if bool(code) != bool(asked.code):
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {shown}")
@@ -178,12 +179,12 @@ class Checks(generate.Checks):
                     raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {shown}")
                 if key("", error.get("misfits")) != key("", asked.misfits):
                     raise Different(f"The rows that don't fit should be {json.dumps(asked.misfits)}, and the program gives {shown}")
-                if code != asked.code and len(meanings) > 1:
-                    self.codes.needed[code, asked.code] += 1
+                self.codes.count(code, asked.code)
                 return Outcome()
             words = asked.code in STATIC and set(meanings) & STATIC
-            by_list = by_rows(asked.code, asked.misfits) or asked.code == "does_not_fit"        # Without misfits, it's a default that doesn't fit.
-            rows = not ends_in_change and not by_list and asked.code not in STATIC and set(meanings) - STATIC
+            def of_a_row(code, misfits):        # Without misfits, does_not_fit is about a default.
+                return code not in STATIC and code != "does_not_fit" and not by_rows(code, misfits)
+            rows = not ends_in_change and of_a_row(asked.code, asked.misfits) and {one for one in meanings if of_a_row(one, error.get("misfits"))}
             if not words and not rows or rows == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
                 raise Different(f"The reference gives {asked.code}, and the program gives {shown}")
             return Outcome(other=(asked.code, code))
@@ -305,7 +306,9 @@ class Tally:
     def add(self, case, asked, outcomes, number):
         for made, one, outcome in zip(case.made, asked, outcomes):
             self.codes[one.code] += one.code is not None
-            self.requests["skipped" if outcome.skipped else "refused" if one.code else "agreed"] += 1
+            self.requests["skipped" if outcome.skipped else "copied" if outcome.copied else "refused" if one.code else "agreed"] += 1
+            if outcome.copied:
+                self.skipped["delete", COPIED] += outcome.copied
             if outcome.other:
                 count, first = self.others.get(outcome.other, (0, number))
                 self.others[outcome.other] = count + 1, first
@@ -323,7 +326,7 @@ class Tally:
         found = []
         for kind, looks in KINDS.items():
             refused = self.rows[kind] + self.words[kind] or sql and not looks
-            if not self.worked[kind] and kind not in NEVER_WORKS and not (sql and (kind, NOTHING_THERE) in self.skipped):
+            if not self.worked[kind] and kind not in NEVER_WORKS and not (sql and kind in NEVER_THERE):
                 found.append(f"{kind} never worked")
             if not refused:
                 found.append(f"{kind} was never refused")
@@ -332,7 +335,8 @@ class Tally:
         return found
 
     def show(self):
-        lines = [f"{self.requests.total()} requests: {self.requests['agreed']} worked, {self.requests['refused']} were refused, {self.requests['skipped']} skipped", "",
+        copied = f", {self.requests['copied']} only copied a delete" if self.requests["copied"] else ""
+        lines = [f"{self.requests.total()} requests: {self.requests['agreed']} worked, {self.requests['refused']} were refused, {self.requests['skipped']} skipped{copied}", "",
                  f"{'Kind of change':26}{'worked':>9}{'refused for rows':>18}{'for its words':>15}{'skipped':>9}"]
         skipped = Counter()
         for (kind, _), count in self.skipped.items():
@@ -359,7 +363,7 @@ def main(args=None):
     parser.add_argument("--against", metavar="WHAT", help="postgres, or a command that runs a program. Without it, only the checks on the reference itself run.")
     parser.add_argument("--case", type=int, metavar="NUMBER", help="only check this one of them")
     parser.add_argument("--stop-after", type=int, default=3, help="how many differences to look for")
-    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours, or to lists of ours")
+    parser.add_argument("--codes", metavar="FILE", help="a JSON object from the program's error codes to ours (see format.md)")
     parser.add_argument("--allow-unsupported", action="store_true", help="for now, count what the program calls unsupported as not built, unless the reference does too")
     parser.add_argument("--timeout", type=float, default=20, help="seconds to wait for a program's reply")
     parser.add_argument("--keep", action="store_true", help="use the shared Postgres container, and leave it running")
@@ -403,20 +407,24 @@ def main(args=None):
         except Trouble as error:
             found += 1
             print(f"Found after the last case: {error}")
-    if options.quiet:
-        return 1 if found else 0
-    print(tally.show())
-    if checks.side:
-        print("\nReads after a change: " + ", ".join(f"{count} {what}" for what, count in checks.side.reads.most_common()))
-    if codes.report():
-        print("\n" + codes.report())
     missing = tally.missing(options.against == "postgres") if options.case is None and not found else []
-    if missing and options.count >= ENOUGH:
-        print("\nThis proves too little, because:\n" + "\n".join(f"  {why}" for why in missing))
-    elif missing:
-        print(f"\nWith fewer than {ENOUGH} cases, some kinds don't turn up both ways: {', '.join(missing)}")
-    print(f"\n{found} differed")
-    return 1 if found or missing and options.count >= ENOUGH else 0
+    if missing and not tally.requests["agreed"] + tally.requests["refused"]:
+        too_little = ["not one request was compared"]
+    else:
+        too_little = missing if options.count >= ENOUGH else []
+    if not options.quiet:
+        print(tally.show())
+        if checks.side:
+            print("\nReads after a change: " + ", ".join(f"{count} {what}" for what, count in checks.side.reads.most_common()))
+        if codes.report():
+            print("\n" + codes.report())
+        if missing and not too_little:
+            print(f"\nWith fewer than {ENOUGH} cases, some kinds don't turn up both ways: {', '.join(missing)}")
+    if too_little:
+        print("\nThis proves too little, because:\n" + "\n".join(f"  {why}" for why in too_little))
+    if not options.quiet:
+        print(f"\n{found} differed")
+    return 1 if found or too_little else 0
 
 
 if __name__ == "__main__":

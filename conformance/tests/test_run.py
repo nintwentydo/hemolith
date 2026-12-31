@@ -376,6 +376,14 @@ class Filters(unittest.TestCase):
             self.assertIn("should be refused with check_failed, and it was refused with syntax", out)
             self.assertEqual("0 refusals passed only because" in out, len(wrong) > 1, out)
 
+    def test_a_code_can_need_words_in_the_request(self):
+        """This question's request is an update."""
+        for words, fits in (("", True), (r"set cost = -\d", True), ("UPDATE", True), ("drop value", False)):
+            code, out = self.refused({"syntax": {"bad_count": "", "check_failed": words}})
+            with self.subTest(words):
+                self.assertEqual(code, 0 if fits else 1, out)
+                self.assertIn("1 refusal passed only because" if fits else "0 refusals passed only because", out)
+
     def test_a_list_only_counts_where_it_was_needed(self):
         """The same code for both sides passes by itself, and a list of one is only a translation."""
         with tempfile.TemporaryDirectory() as folder:
@@ -408,6 +416,7 @@ class Filters(unittest.TestCase):
 
     def test_a_file_of_codes_has_to_make_sense(self):
         for codes, why in [({"syntax": "chek_failed"}, "chek_failed"), ({"syntax": ["check_failed", "nope"]}, "nope"), ({"syntax": []}, "syntax"),
+                           ({"syntax": {}}, "syntax"), ({"syntax": {"nope": ""}}, "nope"), ({"syntax": {"check_failed": "("}}, "isn't a pattern"), ({"syntax": {"check_failed": None}}, "isn't a pattern"),
                            ({"syntax": 5}, "syntax"), ({"syntax": [["check_failed"]]}, "syntax"), (["syntax"], "object"), ("{", "JSON"),
                            ('{"syntax": "check_failed", "syntax": "bad_count"}', "twice")]:
             code, out = self.refused(codes)

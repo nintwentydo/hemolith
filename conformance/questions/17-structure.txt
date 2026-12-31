@@ -1990,7 +1990,7 @@ alter table Item alter column n set inverse things
 # Choices
 
 === A new choice goes last
-why: z sorts after a and b because it was added last, and A would sort before them by letter. Adding one that's there is refused, even though nothing uses it.
+why: A sorts after b and a because it was added last. By letter it would come before both. Adding one that's there is refused, even though nothing uses it.
 reading: new-choice-last
 --- schema
 create table Item (n int, s enum('b', 'a'))
@@ -3585,7 +3585,7 @@ create table Shop (bags int)
 + table Shop (bags int)
 
 === A reference waits for the first table that's made with its name
-why: The first Shop is the one that Bag points at. So Bag follows its new name, Store, and the second Shop has nothing to do with it: a bag at the store comes back from the store. In the next request the first Shop is dropped, so Box points at a table that's gone, whatever is made after it.
+why: The first Shop is the one that Bag points at. So Bag follows its new name, Store, and the second Shop has nothing to do with it: a bag at the store comes back from the store. In the next request the first Van is dropped, so Box points at a table that's gone, whatever is made after it.
 reading: later-tables, structure-list, dropped-table-ids
 --- schema
 create table Item (n int)
@@ -3634,8 +3634,7 @@ create type Shop as enum ('b')
 --- refuse duplicate_name
 --- ask
 alter table Item add column at references Shop optional;
-alter type Kind rename to Shop;
-create table Shop (n int)
+alter type Kind rename to Shop
 --- refuse duplicate_name
 --- ask
 alter table Item add column at references Shop optional, drop column at;

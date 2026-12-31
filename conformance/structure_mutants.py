@@ -161,6 +161,8 @@ MISTAKES = [
     ("a table that a reference needs never has to come", "schema.py", "        for target, at in self.waiting.items():\n", "        for target, at in ():\n"),
     ("a renamed table can take a name that a reference waits for", S, "self.declarer.free_name(new, e.at)", "self.declarer.free_name(new, e.at, new_table=True)"),
     ("an enum type can take a name that a reference waits for", S, "self.declarer.free_name(name, at)", "self.declarer.free_name(name, at, new_table=True)"),
+    ("a renamed enum type can take a name that a reference waits for", S, "        self.new_type_name(e.to, e.at)\n",
+     "        waiting, self.declarer.waiting = self.declarer.waiting, {}\n        self.new_type_name(e.to, e.at)\n        self.declarer.waiting = waiting\n"),
     ("a name is free once the reference that waited for it has gone", "schema.py", "if name in self.waiting and not new_table:",
      "if name in self.waiting and not new_table and any(name in f.type.tables for _, f in self.schema.references()):"),
     ("a reference can wait while an enum type has the name", "schema.py", "if name in self.schema.types or not waits:", "if not waits:"),

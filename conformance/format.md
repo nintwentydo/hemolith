@@ -141,13 +141,13 @@ These come from changing the structure. The first five depend on the rows there 
 | `one_end_unique` | A unique rule on only one end of a two-way link, once a list of changes ends. If the same list made the table, it's `bad_rule`. |
 | `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |
 
-If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give it a list:
+If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give each one the words that a request has to have for it, as a regular expression. An empty one fits every request:
 
 ```json
-{"no_such_table": "unknown_table", "bad_limit": ["bad_count", "syntax"]}
+{"no_such_table": "unknown_table", "bad_limit": {"bad_count": "", "syntax": "limit [a-z]"}}
 ```
 
-A refusal passes if the expected code is in the list. The runner then says how many refusals needed a list and which codes they were, because a long list can hide a real mistake. Keep them short.
+A list, such as `["bad_count", "syntax"]`, takes either code for any request. A code with several meanings can hide a real mistake, so say as much as you can about when each one is right. The runner says how many refusals passed because of one, and which codes they were.
 
 ## Writing a question
 

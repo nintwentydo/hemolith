@@ -4,6 +4,7 @@ import random
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 from conformance import after, run
 from conformance.reader import BadQuestion, Reader
@@ -145,6 +146,30 @@ class After(unittest.TestCase):
         """The reader follows the changes from one ask to the next, so it knows that New has a reference."""
         made = "create table New (up references Shop); insert into New set up = one(Shop)\n--- changed 1\n--- after\n+ table New\n+ New {\"up\": \"@p\"}\n"
         self.assertEqual(outcome(START + made + "--- ask\ndelete from Shop where true\n--- refuse delete_blocked\nblocked by Item.at 1\nblocked by New.up 1\n"), "")
+
+    def test_a_link_that_stops_going_both_ways(self):
+        """Over HTTP nobody can say which end of a two-way link was saved first, so whoever asks there takes both. After this change its ends
+        can be read by themselves. So the runner has to know, and the other way round as well."""
+        schema = "create table P (n int);\ncreate table L (a references P, b references P, between a and b);\ncreate table M (a references P, b references P)"
+        text = f"=== One\nwhy: By hand.\n--- schema\n{schema}\n--- ask\nalter table L drop between a and b;\nalter table M add between a and b;\nalter table M rename column a to c\n--- changed 0\n--- after\n~ table M (c references P, b references P)\n"
+        with tempfile.TemporaryDirectory() as folder:
+            (Path(folder) / "questions").mkdir()
+            (Path(folder) / "questions" / "one.txt").write_text(text)
+            (question,), problems = Reader(folder).read_all()
+        self.assertEqual(problems, [])
+        expected = run.Expected(question.data)
+        self.assertEqual([(expected.schema.tables[name].ends or SimpleNamespace(both_ways=False)).both_ways for name in "LM"], [True, False])
+        expected.follow(question.steps[0], {"P": [], "L": [], "M": []})
+        self.assertIsNone(expected.schema.tables["L"].ends)
+        ends = expected.schema.tables["M"].ends
+        self.assertEqual((ends.a, ends.b, ends.both_ways), ("c", "b", True))
+
+    def test_a_table_can_have_the_name_an_enum_type_had(self):
+        start = START.replace("create table Shop", "create type Kind as enum ('a');\ncreate table Shop", 1)
+        drop, after_it = "drop type Kind", "\n--- changed 0\n--- after\n"
+        tables = ";\ncreate table Kind (n int);\ncreate table Bag (k references Kind optional)"
+        for text in (f"{drop}{tables}{after_it}+ table Kind\n+ table Bag\n", f"{drop}{after_it}--- ask\n{tables[2:]}{after_it}+ table Kind\n+ table Bag\n"):
+            self.assertEqual(outcome(start + text), "")
 
     def test_lines_that_make_no_sense(self):
         for line in ("~ table Item", "- table Item to Other", "- table Item (n int)", "+ table New to Other", "~ table Item ()", "~ table Item (n int, n int)",

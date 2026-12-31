@@ -78,6 +78,7 @@ class Outcome:
     """What came of one request: nothing to add, or why it was skipped, or which of its changes were."""
     skipped: str = ""
     absent: dict = field(default_factory=dict)      # a change's place in the request, to why nobody could be asked about it
+    copied: int = 0             # how many of its deletes were copied from the reference, so nobody else said which rows they reach
     other: tuple = ()           # (our code, theirs), if both are right
 
 

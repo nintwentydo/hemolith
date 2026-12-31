@@ -1,6 +1,7 @@
 """What a question says about its tables after a request that changed them. See "After a structure change" in format.md.
 
-The new fields come from the question and never from the program or the reference, so a mistake in either still shows.
+The new fields come from the question and never from the program or the reference, so a mistake in either still shows. What the rows
+can't show comes from the reference, as it does for the tables a question starts with: the ends of a link, and which names are enum types.
 """
 import re
 from dataclasses import dataclass, replace
@@ -65,8 +66,10 @@ def form(type):
     return type.name, type.places, len(type.tables) > 1
 
 
-def first_fields(ask, name, types):
-    """The fields a request makes a new table with, or None if it doesn't. If it makes two with that name, the last one is still there."""
+def first_fields(ask, name, before, after):
+    """The fields a request makes a new table with, or None if it doesn't. If it makes two with that name, the last one is still there.
+    An enum type can have gone in the same request, and then a table can have its name."""
+    types = {type: choices for type, choices in before.types.items() if type not in after.tables}
     try:
         made = next((x for x in reversed(t.parse(ask)) if isinstance(x, t.Create) and x.table == name), None)
         schema = Schema(types=types)
@@ -76,9 +79,10 @@ def first_fields(ask, name, types):
         raise BadQuestion(f"--- after doesn't give the fields of {name}, and the request doesn't say: {error.message}") from None
 
 
-def follow(lines, schema, tables, used, labels, ask):
+def follow(lines, schema, tables, used, labels, ask, there):
     """Applies the lines about tables. Rows keep the fields that are still there with values written the same way. Any other field
-    is UNSAID until a line about the row fills it in. If a new table's line doesn't give its fields, they come from `ask`."""
+    is UNSAID until a line about the row fills it in. If a new table's line doesn't give its fields, they come from `ask`.
+    `there` is the structure that the reference has after the request."""
     changed = [x for x in lines if x.sign != "+"]
     for x in changed:
         if x.name not in schema.tables:
@@ -107,10 +111,13 @@ def follow(lines, schema, tables, used, labels, ask):
             continue
         if x.name in tables:
             raise BadQuestion(f"--- after says the request made {x.name}, and it was there before.")
-        fields = x.fields or first_fields(ask, x.name, schema.types)
+        fields = x.fields or first_fields(ask, x.name, schema, there)
         if fields is None:
             raise BadQuestion(f"--- after says the request made {x.name}, and it didn't.")
         schema.tables[x.name], tables[x.name], used[x.name] = Table(x.name, fields=dict(fields)), {}, set()
+    schema.types = there.types
+    for name, table in schema.tables.items():       # If a table is missing on either side, the rows or the fields will show it.
+        table.ends = there.tables[name].ends if name in there.tables else None
 
 
 def check_said(tables, said):
