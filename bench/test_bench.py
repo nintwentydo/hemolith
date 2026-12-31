@@ -27,6 +27,37 @@ def write_csv(folder, name, header, rows):
         f.writelines(",".join(map(str, r)) + "\n" for r in rows)
 
 
+class LateAnswers(unittest.TestCase):
+    """When a request gets no answer, the runner looks at the server while it's still there."""
+
+    def test_a_late_line_is_passed_on_and_left_out(self):
+        proc = subprocess.Popen(["printf", "RESULT a\\nLATE order_by_id with 8 clients\\nRESULT b\\nDONE\\n"], stdout=subprocess.PIPE, text=True)
+        late = []
+        self.assertEqual(bench.expect(proc, "DONE", late=late.append), ["RESULT a", "RESULT b"])
+        self.assertEqual(late, ["order_by_id with 8 clients"])
+        proc.wait()
+        proc.stdout.close()
+
+    def test_it_says_what_each_thread_waits_for(self):
+        # A program that waits for one lock with one thread, and works with another.
+        code = "import threading, time\nx = threading.Lock(); x.acquire(); threading.Thread(target=x.acquire, daemon=True).start(); print('go', flush=True)\nwhile True: pass"
+        proc = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+        try:
+            bench.expect(proc, "go")
+            with tempfile.TemporaryDirectory() as group:
+                with open(os.path.join(group, "cgroup.procs"), "w") as f:
+                    f.write(f"{proc.pid}\n")
+                looks = bench.threads_of(group).split("\n\n")[:3]
+        finally:
+            proc.kill()
+            proc.wait()
+            proc.stdout.close()
+        for look in looks:
+            threads = [line.split() for line in look.split("\n") if line.startswith(str(proc.pid))]
+            self.assertEqual(len(threads), 2, look)
+            self.assertTrue(any(t[2] == "S" and t[4].startswith("futex") for t in threads), look)
+
+
 class Graph:
     """A small random friend graph, with a second, slower way to answer each question."""
 

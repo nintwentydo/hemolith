@@ -13,7 +13,7 @@
 namespace hemolith.server
 
 /// The one thing that the server asks of the C library itself, because Blood has no way to do it. [[serve]] needs it. So
-/// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`.
+/// `provide` it in `main`, and allow it in the manifest with `allow_ffi: true`. [[get_ready]] needs it too.
 ///
 /// **Nothing else should call it.** The C library doesn't expect its limits to change once a program has several threads.
 pub extern service Malloc {
@@ -49,14 +49,18 @@ priv const LEFT_IN_EACH_BYTES: i32 = 6_291_456
 /// is as high as the C library goes when it picks for itself.
 priv const OWN_PIECE_BYTES: i32 = 33_554_432
 
-/// Limits how much freed memory the C library keeps, and says in the log if it won't. `set` is [[set_limit]].
+/// Limits how much freed memory the C library keeps. False if it won't. `set` is [[set_limit]].
 ///
-/// **Call it just before the first thread starts.** The limits can't be set safely after that. Blood can set two of them
+/// **Call it before the first thread starts.** The limits can't be set safely after that. Blood can set two of them
 /// by itself, but not any more once [[serve]] has asked how many threads there can be.
-priv fn limit_kept_memory(log: Log, set: |i32, i32| -> i32) {
-    let done = set(M_ARENA_MAX, POOLS) != 0 && set(M_TRIM_THRESHOLD, KEPT_IN_EACH_BYTES) != 0
+priv fn limit_kept_memory(set: |i32, i32| -> i32) -> bool {
+    set(M_ARENA_MAX, POOLS) != 0 && set(M_TRIM_THRESHOLD, KEPT_IN_EACH_BYTES) != 0
         && set(M_TOP_PAD, LEFT_IN_EACH_BYTES) != 0 && set(M_MMAP_THRESHOLD, OWN_PIECE_BYTES) != 0
-    if done { return }
+}
+
+/// Says in the log if [[limit_kept_memory]] couldn't.
+priv fn say_limits(log: Log, are_set: bool) {
+    if are_set { return }
     say(log, "Warning: the C library wouldn't set every limit on the freed memory that it keeps. After big requests, the server can keep tens of megabytes for each connection.")
 }
 

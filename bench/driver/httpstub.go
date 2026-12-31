@@ -16,7 +16,7 @@ import (
 	"time"
 )
 
-var stubAddress = "127.0.0.1:" + port(48080)
+var stubAddress = "127.0.0.1:" + port(28080)
 
 func init() {
 	register(Spec{
