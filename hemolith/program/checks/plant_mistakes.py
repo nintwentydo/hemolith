@@ -55,6 +55,7 @@ MISTAKES = [
      "    if asked.work.request.query.len() > 300 { let _ = try hemolith.run.change_request(q, mut known, { need => may(asked, need) }, { move _ => .Some(()) }) }\n    let done = try hemolith.run.change_request(q,", KILL),
     ("a database's files are made while everyone waits", "hemolith/server/manage.blood",
      "    if (try Management.prepare_database()) is .Err(e) {", "    if (try { if false { Management.prepare_database()? } }) is .Err(e) {", databases("busy_disk")),
+    ("setup puts password hashes where others can read them", E + "engine.blood", "    check_private(own_folder(folder))?\n", "", databases("private_folders")),
     ("setup makes a new list over databases that are there", E + "engine.blood",
      "    if is_beheaded(folder)? { fail Error.UsersGone }\n    private_folder", "    private_folder", databases("damaged")),
     ("a closed database says it's there to anyone", E + "layer.blood",

@@ -460,6 +460,28 @@ def one_at_a_time(program):
             check(ran.returncode == 1 and "Make its first admin" in ran.stderr and not (server.folder / folder).exists(), f"{folder}: {ran.stderr}")
 
 
+def private_folders(program):
+    """Everyone's password hashes are in `users`. If that folder was there before, and others can look inside, setup has to say so."""
+    with Real(program, ()) as server:
+        for mode, is_link in ((0o755, False), (0o750, False), (0o755, True), (0o700, False), (0o700, True)):
+            data = server.folder / f"made before {mode:o} {is_link}"
+            users = server.folder / f"elsewhere {mode:o}" if is_link else data / "users"
+            data.mkdir()
+            users.mkdir()
+            users.chmod(mode)
+            if is_link:
+                (data / "users").symlink_to(users)
+            ran = server.command("setup", data, "ann", works=False)
+            what = f"{mode:o}{' through a link' if is_link else ''}"
+            if mode == 0o700:
+                check(ran.returncode == 0, f"setup refused a private folder, {what}: {ran.stderr}")
+            else:
+                check(ran.returncode == 1 and "chmod 700" in ran.stderr, f"setup with a folder that others can look inside, {what}, ended with {ran.returncode}: {ran.stderr}")
+                check(not list(users.iterdir()), f"setup left {sorted(p.name for p in users.iterdir())} in a folder that others can look inside")
+        others = [str(p.relative_to(server.data)) for p in server.data.rglob("*") if p.is_dir() and p.stat().st_mode & 0o077]
+        check(not others, f"others can look inside these: {others}")
+
+
 def odd_names(program):
     """A name can be any text, and is never a file name."""
     names = ["../../escaped", "a/b", "/etc/passwd", ".", "..", "new\nline", "nul\0byte", "Ω" * 64, " ", "shop", "Shop", "'; drop", "con", "🦀" * 32]
@@ -795,7 +817,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, another_list, odd_settings]
 
 
 def main():

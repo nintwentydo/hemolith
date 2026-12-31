@@ -7,6 +7,8 @@ pub enum Error {
     NotSetUp,
     /// There are databases in this folder, and the part that has their names and the users is missing.
     UsersGone,
+    /// The folder for the small database was there already, and others can look inside.
+    OpenToOthers { folder: str },
     /// Another program is using this folder.
     InUse,
     NameTaken { name: str },
@@ -37,6 +39,7 @@ pub fn Error.code(e: Error) -> str {
     match e {
         .NotSetUp => "not_set_up",
         .UsersGone => "users_gone",
+        .OpenToOthers { .. } => "open_to_others",
         .InUse => "folder_in_use",
         .NameTaken { .. } => "name_taken",
         .NameEmpty => "name_empty",
@@ -59,6 +62,7 @@ impl Show for Error {
         match e {
             .NotSetUp => s.push("there's no server in this folder yet"),
             .UsersGone => s.push("there are databases here, but the \"users\" folder that has their names and everyone's logins is missing. Put it back from a backup"),
+            .OpenToOthers { folder } => s.push("others can look inside $folder, and everyone's password hashes go in there. To change that: chmod 700 $folder"),
             .InUse => s.push("another server or command is using this folder"),
             .NameTaken { name } => s.push("there's already a database called '$name'"),
             .NameEmpty => s.push("a database needs a name"),

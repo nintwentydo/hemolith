@@ -84,6 +84,7 @@ pub fn set_up(folder: str) needs { std.sys.Fs } fails { Error } {
     if is_beheaded(folder)? { fail Error.UsersGone }
     private_folder("$folder/databases")?
     private_folder(own_folder(folder))?
+    check_private(own_folder(folder))?
     make_own(folder)?
 }
 
