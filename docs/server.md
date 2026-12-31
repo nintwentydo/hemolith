@@ -2,7 +2,7 @@
 
 One program, one folder. Everything the server keeps is in the folder you give it, and one program uses that folder at a time.
 
-> There's no release yet, and a newer version doesn't have to open an older one's files. Don't keep anything in Hemolith that you can't lose.
+> There's no release yet, and a newer version doesn't have to open an older one's files. It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
 
 ## The commands
 
@@ -90,7 +90,7 @@ It never has a password, a value or the text of a query in it. If the log can't 
 
 Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
 
-- **A change that was answered is still there.** The server only answers once the change is on the disk.
+- **A change that was answered is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk.
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
