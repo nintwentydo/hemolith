@@ -155,7 +155,7 @@ MISTAKES = [
     ("only half of the hash is compared", ACCESS,
      "std.crypto.ct_eq(hash, kept)", "std.crypto.ct_eq(hash[0..16], kept[0..16])"),
     ("the old password still works", ACCESS,
-     "    for u in mut s.users { if u.id == id { u.hash = hash } }\n", "    for u in mut s.users { if u.id == id && hash[0] == 0 { u.hash = hash } }\n"),
+     "        if u.id == id && u.hash != hash {\n", "        if u.id == id && u.hash != hash && hash[0] == 0 {\n"),
     ("made passwords favour some letters", ACCESS,
      "if b < 248 && text.len()", "if text.len()"),
     ("made passwords are short when random bytes run out", ACCESS,
@@ -229,7 +229,7 @@ def test(folder, which=()):
     """Runs the tests in `folder` and answers with Blood's own report. Its cache stays in there too, so it goes
     when the folder does."""
     env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"))
-    command = ["blood", "--db", str(folder / "cache"), "--json", "test", "--release", *which]
+    command = ["blood", "--db", str(folder / "cache"), "--json", "test", "--release", str(PACKAGE), *which]
     run = subprocess.run(command, cwd=folder, env=env, capture_output=True, text=True)
     try:
         return json.loads(run.stdout)
@@ -242,8 +242,8 @@ def copy_workspace(base, name):
     folder.mkdir()
     for f in ("workspace.blood", "package.lock"):
         shutil.copy(WORKSPACE / f, folder)
-    (folder / PACKAGE).parent.mkdir(parents=True)
-    shutil.copytree(WORKSPACE / PACKAGE, folder / PACKAGE, ignore=shutil.ignore_patterns("*.py", "__pycache__"))
+    # All of it, because every package that workspace.blood lists has to be there.
+    shutil.copytree(WORKSPACE / "hemolith", folder / "hemolith", ignore=shutil.ignore_patterns("*.py", "__pycache__"))
     return folder
 
 

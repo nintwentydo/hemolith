@@ -42,6 +42,7 @@ On the other end, `cli` is the command-line tool. It uses `client`, the library,
 | Random requests, over HTTP to a real server | `python3 hemolith/program/checks/random_cases.py` |
 | Killing the server while it saves | `python3 hemolith/program/checks/kill.py` |
 | Structure changes on a big table, over HTTP, with power cuts and time limits | `python3 hemolith/program/checks/structure.py` |
+| Whether transactions act as if they ran one at a time, with many clients while the server is killed | `python3 hemolith/program/checks/histories.py` |
 | The rest of the real server: users, several databases, disks that fail | the other files in `program/checks/` |
 | Rows on the disk, compared with a model | `tables-check/` |
 | Trees, the log and the store | `pagescheck/`, `log_check/`, `store_check/` |
