@@ -35,6 +35,7 @@ CLOSED = """    w.earlier.append_copy(w.changed.keys())
 PAGES_LENGTH = "    let pages = store.with_desk { mut d => d.length() }\n"
 NEXT_ROOT = "    let saved = Saved { number: state.number, generation: last.generation + 1, names: state.names, map, pages, mark }\n"
 NO_ROOM = "                if i > 0 && !batch.has_room() { return true }\n"
+AFTER_THE_LAST = "        d.from.push_bytes(number_key(n))\n        d.from.push(0)\n    }\n    batch.start_row()\n"
 SCANNED_TREE = "    let tree = t.still(m, name, spot)?\n    tree.part_onto("
 
 MISTAKES = [
@@ -138,7 +139,11 @@ MISTAKES = [
     ("a scan that wants one row copies its whole page", ROWS, ("../pages/entries.blood", "    if h.used() * (to - from) * SMALL_PART < PAGE * h.count {\n", "    if false {\n")),
     ("a scan goes on when the batch has all the bytes it takes", ROWS, (READS, "batch.room(), batch.full_at()", "batch.room(), std.u64.MAX")),
     ("a scan leaves out the first row of the next batch", ROWS,
-     (READS, "number_key(from), batch.room()", "number_key(if after.is_some() { from + 1 } else { from }), batch.room()")),
+     (READS, AFTER_THE_LAST, AFTER_THE_LAST.replace("number_key(n)", "number_key(n + 1)"))),
+    ("a batch goes on from the next number, so it passes over a damaged key in between", ROWS,
+     (READS, AFTER_THE_LAST, "        d.from.push_bytes(number_key(n + 1))\n    }\n    batch.start_row()\n")),
+    ("a scan starts at the first number, so it passes over a damaged key below it", ROWS,
+     (READS, AFTER_THE_LAST, AFTER_THE_LAST.replace("    }\n", "    } else { d.from.push_bytes(number_key(1)) }\n"))),
     ("a full batch still gets every long row of its last page", ROWS, (READS, NO_ROOM, "")),
     ("a batch that's full before a long row says that it's the last", ROWS, (READS, NO_ROOM, NO_ROOM.replace("true", "more"))),
     ("a long row cuts off the rows that come after it in the page", ROWS,

@@ -202,87 +202,144 @@ test "scans: a table of long rows doesn't have its pages copied again for every 
     }
 }
 
+// --- Damage -----------------------------------------------------------------------------------------
+
+/// Something wrong in T's tree: what's stored at `key`, and the row whose own key has gone, if one has. A scan has to give the `before` rows
+/// that come first, and then say that row `blamed` is damaged. That's 0 if the key isn't a row number.
+priv struct BadKey { key: Vec<u8>, value: Vec<u8>, gone: Option<u64>, before: u64, blamed: u64 }
+
+/// How often a batch ended just before the harm, so that only the next one could notice it: because it had all its rows, because the pages it
+/// copied were enough bytes, or because a long row made it enough.
+@derive(Copy)
+priv struct Ends { rows: u64, bytes: u64, long: u64 }
+
+/// The first key that can come after row `n`'s, but it isn't a row number.
+priv fn after_key(n: u64) -> Vec<u8> {
+    let key = number_key(n).to_vec()
+    key.push(0)
+    key
+}
+
+/// 120 rows in a few pages, and three of them are long.
+priv fn fill_t(mut s: Session) -> (u32, Vec<Kept>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.value.Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema()
+    let table = number_of_table(schema, "T")
+    let all: Vec<Kept> = []
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 1u64..=120 {
+            let row = row_for(schema, i, if i % 40 == 5 { 4000 } else { 60 + i })?
+            let made = hemolith.run.Changes.insert(table, .Some(uid(i)), row)?
+            all.push(Kept { number: made.number, id: uid(i), row })
+        }
+        save_it()?
+    }
+    (table, all)
+}
+
+/// Does this harm, and puts things right again. In between, a request has to fail, and so does every scan, whatever size its batches are.
+priv fn harm_is_noticed(mut s: Session, table: u32, all: Vec<Kept>, harm: BadKey, mut ends: Ends) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.test.Asserts } fails { Error, hemolith.store.Error, hemolith.pages.Error } {
+    let tree = rows_tree(table)
+    if harm.gone is .Some(n) { meddle(s, tree, number_key(n), .None)? }
+    let was: Vec<u8> = []
+    let was_there = {
+        let n = s.inner.read()?
+        defer n.close()
+        n.tree(tree)?.get(harm.key, mut was)?
+    }
+    meddle(s, tree, harm.key, .Some(harm.value.clone()))?
+    {
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            assert sum_within(64_000_000) == "damaged_row"
+            let rows = hemolith.run.RowBatch.new()
+            for room in [1u64, 2, 50, 256] {
+                for bytes in [1u64, 5000, 10_000, 65_536] {
+                    let seen: u64 = 0
+                    loop {
+                        rows.reset(room, bytes)
+                        match (try hemolith.run.Rows.scan(table, if seen == 0 { .None } else { .Some(seen) }, mut rows)) {
+                            .Ok(more) => {
+                                assert more && rows.len() > 0 && seen + rows.len() <= harm.before
+                                let long: u64 = 0
+                                for i in 0..rows.len() {
+                                    assert rows.number(i) == all[seen].number && rows.row(i) == all[seen].row.view_of()
+                                    if rows.row(i).len() > 3000 { long += rows.row(i).len() + TAIL }
+                                    seen += 1
+                                }
+                                if seen < harm.before { continue }
+                                if rows.len() == room { ends.rows += 1 } else if rows.bytes.len() - long >= bytes { ends.bytes += 1 } else { ends.long += 1 }
+                            },
+                            .Err(e) => { assert e == fault("damaged_row", harm.blamed); break },
+                        }
+                    }
+                    // With room for one at a time, it gets to the last good one first.
+                    if room == 1 { assert seen == harm.before }
+                }
+            }
+        }
+    }
+    meddle(s, tree, harm.key, if was_there { .Some(was) } else { .None })?
+    if harm.gone is .Some(n) { meddle(s, tree, number_key(n), .Some(harm.value.clone()))? }
+}
+
 test "scans: a damaged row is an error, wherever it is and whatever is around it" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_t()])?
         defer db.close()
         let s = db.open_session()?
         defer s.close()
-        let (table, all) = {
-            let m = s.start()?
-            defer m.close()
-            let schema = m.schema()
-            let table = number_of_table(schema, "T")
-            let all: Vec<Kept> = []
-            provide { Tables.Stored(m) } {
-                begin_now()?
-                for i in 1u64..=120 {
-                    let row = row_for(schema, i, if i % 40 == 5 { 4000 } else { 60 + i })?
-                    let made = hemolith.run.Changes.insert(table, .Some(uid(i)), row)?
-                    all.push(Kept { number: made.number, id: uid(i), row })
-                }
-                save_it()?
-            }
-            (table, all)
-        }
-        // Too short for a row, or with more pointers than it has bytes for, and the same in a long one. Then keys that aren't row numbers.
+        let (table, all) = fill_t(mut s)?
+        // Too short for a row, or with more pointers than it has bytes for, and the same in a long one.
         let bad_tail = Vec.filled<u8>(200, 255)
         let long_tail = Vec.filled<u8>(3000, 255)
-        let harms: Vec<(Vec<u8>, Vec<u8>, u64)> = []
+        let harms: Vec<BadKey> = []
         for n in [1u64, 2, 5, 60, 119, 120] {
-            for value in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(TAIL - 1, 0), Vec.filled<u8>(TAIL, 0), bad_tail.clone(), long_tail.clone()] { harms.push((number_key(n).to_vec(), value.clone(), n)) }
+            for value in [Vec.new<u8>(), [1, 2, 3], Vec.filled<u8>(TAIL - 1, 0), Vec.filled<u8>(TAIL, 0), bad_tail.clone(), long_tail.clone()] {
+                harms.push(BadKey { key: number_key(n).to_vec(), value: value.clone(), gone: .None, before: n - 1, blamed: n })
+            }
         }
+        // Then a good row too many, at a key that isn't a row number.
         let fine = saved_at(s, rows_tree(table), number_key(7))?
-        harms.push((number_key(MOST_ROWS + 1).to_vec(), fine.clone(), 0))
-        for n in [1u64, 60, 120] {
-            let longer = number_key(n).to_vec()
-            longer.push(0)
-            harms.push((longer, fine.clone(), 0))
-        }
-        for (key, value, blamed) in harms {
-            let was: Vec<u8> = []
-            let was_there = {
-                let n = s.inner.read()?
-                defer n.close()
-                n.tree(rows_tree(table))?.get(key, mut was)?
-            }
-            meddle(s, rows_tree(table), key, .Some(value.clone()))?
-            // How many rows come before it. A longer key comes after the row whose number it starts with.
-            let first = std.bytes.load_u64_be(key, 0)
-            let before = if key.len() > 8 { first } else { std.num.min(first - 1, all.len()) }
-            {
-                let m = s.start()?
-                defer m.close()
-                provide { Tables.Stored(m) } {
-                    let rows = hemolith.run.RowBatch.new()
-                    for room in [1u64, 2, 50, 256] {
-                        for bytes in [1u64, 5000, 65_536] {
-                            let seen: u64 = 0
-                            // A longer key lies between two row numbers. A batch that ends just before it goes on from the number after it, so nobody
-                            // looks at it. No row is missing then.
-                            while key.len() == 8 || seen != before {
-                                rows.reset(room, bytes)
-                                match (try hemolith.run.Rows.scan(table, if seen == 0 { .None } else { .Some(seen) }, mut rows)) {
-                                    .Ok(more) => {
-                                        assert more && rows.len() > 0 && seen + rows.len() <= before
-                                        for i in 0..rows.len() { assert rows.number(i) == all[seen].number && rows.row(i) == all[seen].row.view_of(); seen += 1 }
-                                    },
-                                    .Err(e) => { assert e == fault("damaged_row", blamed); break },
-                                }
-                            }
-                            // With room for one at a time, it gets to the last good one first.
-                            if room == 1 { assert seen == before }
-                        }
-                    }
-                }
-            }
-            meddle(s, rows_tree(table), key, if was_there { .Some(was) } else { .None })?
-        }
+        for n in [0u64, 1, 5, 60, 119, 120] { harms.push(BadKey { key: after_key(n), value: fine.clone(), gone: .None, before: n, blamed: 0 }) }
+        for key in [Vec.new<u8>(), [0], Vec.filled<u8>(7, 0), number_key(0).to_vec()] { harms.push(BadKey { key: key.clone(), value: fine.clone(), gone: .None, before: 0, blamed: 0 }) }
+        for n in [MOST_ROWS + 1, std.u64.MAX] { harms.push(BadKey { key: number_key(n).to_vec(), value: fine.clone(), gone: .None, before: all.len(), blamed: 0 }) }
+        let ends = Ends { rows: 0, bytes: 0, long: 0 }
+        for harm in harms { harm_is_noticed(mut s, table, all, harm, mut ends)? }
         let m = s.start()?
         defer m.close()
         provide { Tables.Stored(m) } { let _ = scan_is(table, all, .None, 256, 65_536, mut hemolith.run.RowBatch.new())? }
     }
 }
+
+test "scans: a row whose own key is damaged isn't left out, wherever the batch before it ended" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_t()])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let (table, all) = fill_t(mut s)?
+        let ends = Ends { rows: 0, bytes: 0, long: 0 }
+        for n in 1..=all.len() {
+            // Each row in turn moves to just after the row before it, and then to just after where it was. All the others are fine.
+            let keys: Vec<Vec<u8>> = [after_key(n - 1), after_key(n)]
+            if n == 1 { for key in [Vec.new<u8>(), Vec.filled<u8>(7, 0), number_key(0).to_vec()] { keys.push(key.clone()) } }
+            if n == all.len() { keys.push(number_key(MOST_ROWS + 1).to_vec()) }
+            let value = saved_at(s, rows_tree(table), number_key(n))?
+            for key in keys { harm_is_noticed(mut s, table, all, BadKey { key: key.clone(), value: value.clone(), gone: .Some(n), before: n - 1, blamed: 0 }, mut ends)? }
+        }
+        // It did come right after a full batch of each kind.
+        assert ends.rows > 100 && ends.bytes > 0 && ends.long > 0
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { let _ = scan_is(table, all, .None, 256, 65_536, mut hemolith.run.RowBatch.new())? }
+    }
+}
+
+// --- Memory -----------------------------------------------------------------------------------------
 
 /// Asks how many rows T has and what `n` adds up to, with this much memory. Gives the answer, or the code of the error.
 priv fn sum_within(memory: u64) -> str needs { hemolith.run.Rows, std.sys.Clock, std.sys.Random } {

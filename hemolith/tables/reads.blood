@@ -45,11 +45,18 @@ priv fn end_row(number: u64, start: u64, mut batch: hemolith.run.RowBatch) fails
 
 /// Pages are mostly copied whole, and each row stays where it lies in its page. So all of a page's rows go in, even if the batch is full by
 /// then. Long rows are different. A page only says where they are, so each one has to be loaded, and that's only done while there's room.
+///
+/// It looks at every key there is, so a damaged one is an error and never a row that's quietly missing. That's why a batch goes on right after
+/// the last row's key, and not at the next number: a damaged key could lie between the two. The first batch starts at the lowest key there can be.
 fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
-    let .Some(from) = first_above(after) else { return false }
+    d.from.clear()
+    if after is .Some(n) {
+        d.from.push_bytes(number_key(n))
+        d.from.push(0)
+    }
     batch.start_row()
-    let more = d.trees.part_onto(m, rows_tree(table), rows_spot(t), number_key(from), batch.room(), batch.full_at(), mut batch.bytes)?
+    let more = d.trees.part_onto(m, rows_tree(table), rows_spot(t), d.from, batch.room(), batch.full_at(), mut batch.bytes)?
     for i in 0..d.trees.places.len() {
         let number = d.trees.places.number(i) ?? 0
         if number == 0 || number > MOST_ROWS { fail damaged_row(0) }

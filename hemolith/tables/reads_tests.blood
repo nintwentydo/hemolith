@@ -137,7 +137,8 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
             rows.reset(most, 10_000_000)
             provide { Tables.Stored(m) } { assert hemolith.run.Rows.scan(c, .None, mut rows)? == (most < PAST_A_PART) }
             assert rows.len() == std.num.min(most, PAST_A_PART) && last_noted(m) == rows.len()
-            // A few rows are copied by themselves. A page only goes in whole if that's at most three times as long as the rows that are wanted from it.
+            // A few rows are copied by themselves. A page only goes in whole if that's at most three times as long as the rows that
+            // are wanted from it, going by the page's average entry.
             let saved: u64 = 0
             for len in lengths.view_of()[..rows.len()] { saved += len }
             assert rows.bytes.len() >= saved && (if most <= 16 { rows.bytes.len() == saved } else { rows.bytes.len() < 4 * saved })

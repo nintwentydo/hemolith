@@ -204,16 +204,16 @@ fn Places.back_to(mut p: Places, n: u64, longs: u64) {
     p.longs.truncate(longs)
 }
 
-/// How small a part of a page some entries have to be for them to be copied one by one: less than one in this many. Timed with values of
-/// 20 to 1,900 bytes, both ways take about as long at a third of a page.
+/// How small a part of a page some entries have to be for them to be copied one by one: less than one in this many, if each is as long as the
+/// page's average entry. Timed with values of 20 to 1,900 bytes, both ways take about as long at a third of a page.
 priv const SMALL_PART: u64 = 3
 
 /// Adds the values of a leaf's entries `from` to `to` to the end of `into`, and notes where each one is. False if any of them don't make
 /// sense, and then some may have been added.
 ///
 /// The whole page is copied in one go, and the values stay where they are in it. That's quicker than copying each value, because a page
-/// starts at a whole word and a value mostly doesn't. If they're only a small part of the page, just the values are copied. So nearly empty
-/// pages can't fill the buffer with nothing.
+/// starts at a whole word and a value mostly doesn't. If they're only a small part of the page, going by its average entry, just the values are
+/// copied. So nearly empty pages can't fill the buffer with nothing. If they're far shorter than the average, a page can still go in whole for them.
 @inline
 priv fn place_entries<P: Raw>(mut out: Places, p: P, h: Head, from: u64, to: u64, mut into: Vec<u8>) -> bool {
     if from >= to { return true }
