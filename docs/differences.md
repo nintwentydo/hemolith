@@ -13,7 +13,7 @@ These are wrong or untried in Hemolith today. The first four are about losing da
 | What can go wrong | What to do |
 | --- | --- |
 | **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, [copy the folder](server.md#backups) to another disk before you start the server again. Keep your last good copy as well. |
-| **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** After a normal stop, the server notices. | Never change the files in the data folder. |
+| **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** That can't happen after a normal stop. | Never change the files in the data folder. |
 | **`hemolith setup` can replace files of yours,** if they're in a folder called `users` and have the names `data.new`, `log0` or `log1`. | Give it a new folder. If the first setup is stopped partway, start again with another new one. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
 | If a disk stops answering and gives no error, requests that need it wait until it's back, whatever their time limit. If it's the disk with the server's own folder, and that happens while the server starts, no database can be used until then. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
