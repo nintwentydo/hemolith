@@ -1,0 +1,191 @@
+/// What refusals say. The words can change. These check the ones that would mislead someone if they were wrong.
+namespace hemolith.run
+
+/// Sends each request to its own copy of a store, and checks everything it's told.
+priv fn all_say(setup: str, wanted: Vec<(str, str)>) needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let all_right = true
+    for (text, words) in wanted {
+        let store = store_with(setup)?
+        let said = say(store, text, Params.new(), anything)
+        MemoryStore.release(move store)
+        if !said.contains(words) {
+            dbg("$text\n  said:   $said\n  wanted: $words")
+            all_right = false
+        }
+    }
+    assert all_right
+}
+
+test "a refusal says how to write a value once, and only what would work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_say(TWO_TABLES, [
+            ("select name from Person where at = 'soon'", ": 'soon' isn't a timestamp. Write a timestamp as a date, a T, a time with its seconds, and a time zone, like 2026-12-31T09:30:00Z or 2026-12-31T09:30:00+11:00. There can be up to 6 digits after a point. []"),
+            ("select name from Person where day = 'soon'", ": 'soon' isn't a date. Write a date as a year, a month and a day, like 2026-12-31. []"),
+            ("select name from Person where day = '2026-02-30'", ": '2026-02-30' isn't a date. There's no such date or time, or it's outside the years 1 to 9999. Times stop at 23:59:59.999999, and time zones are at most 15:59 from UTC. []"),
+            ("update Person set extra = '{' where true", ": '{' isn't json. This isn't valid JSON. Write one like '{\"a\": 1}'. []"),
+            // Hemolith doesn't round, so it can't say to ask for that.
+            ("create table T (d decimal(2) default 1.255)", "bad_default at 17..18: The default for T.d doesn't fit. Hemolith doesn't round, so write it with no more than 2 decimal places. []"),
+            ("create table T (d decimal(1) default 1.25)", "so write it with no more than 1 decimal place. []"),
+            ("alter table Chat alter column rate set default 0.05", "so write it with no more than 1 decimal place. []"),
+            ("create table T (d decimal(2) default 99999999999999999999999999999)", "The number is too big."),
+            ("select 1.00000000000000000000000000001 as x from Person", ": 1.00000000000000000000000000001 has more digits than a decimal can keep, and Hemolith doesn't round. []"),
+            ("select 99999999999999999999999999999.5 as x from Person", ": 99999999999999999999999999999.5 is too big for a decimal. []"),
+        ])?
+    }
+}
+
+test "text in a refusal has one pair of quotes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let long = "'${"a".repeat(80)}'"
+        all_say(TWO_TABLES, [
+            ("select name from Person where 'a' = true", "Can't compare 'a', which is text, with 'true', which is a bool. []"),
+            ("select name from Person where 'it''s' = true", "Can't compare 'it''s', which is text, with"),
+            ("select name from Person where '' = true", "Can't compare '', which is text, with"),
+            ("select name from Person where $long = true", "Can't compare '${"a".repeat(59)}…', which is text, with"),
+            ("select name from Person where name = true", "Can't compare 'name', which is text, with 'true', which is a bool. []"),
+            ("select name from Person where ('a' = 'b') = 'c'", "Can't compare ''a' = 'b'', which is a bool, with"),
+        ])?
+    }
+}
+
+test "a route that can't carry on says where its links go" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        all_say("create table Inspector (name text); create table Shipment (n int); create table Inspection (by references Inspector, of references Shipment, from by to of)", [
+            ("select hops from paths(Inspection, 3)", ": Inspection goes from Inspector to Shipment, so a route can't carry on after one step. Use paths(Inspection, 1). []"),
+        ])?
+    }
+}
+
+test "an average that never ends says what to do instead" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app. []"
+        all_say("create table T (g int); create table Kid (n int, of references T inverse kids);
+            insert into T set g = 1; insert into Kid set n = 1, of = one(T); insert into Kid set n = 1, of = one(T); insert into Kid set n = 2, of = one(T)", [
+            ("select avg(n) as x from Kid", instead),
+            ("select of.g as g, avg(n) as x from Kid group by of.g", instead),
+            ("select avg(n from kids) as x from T", instead),
+            // It's the division that never ends here, and there's no count to ask for.
+            ("select g / 3 as x from T", "The exact result needs more digits than a decimal has, and Hemolith doesn't round. []"),
+            ("select sum(n) / count(*) as x from Kid", "The exact result needs more digits than a decimal has, and Hemolith doesn't round. []"),
+        ])?
+    }
+}
+
+test "a name that a reference is waiting for says so" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let pin = "create table Pin (n int, city references City)"
+        let waits = "Pin.city points to a new table called City, so nothing else can take the name before that table is made. []"
+        all_say(TWO_TABLES, [
+            ("$pin; alter table Chat rename to City; create table City (n int)", waits),
+            ("$pin; select n from Pin; alter table Chat rename to City; create table City (n int)", waits),
+            ("$pin; select n from Pin; create type City as enum ('a'); create table City (n int)", waits),
+            ("$pin; alter table Pin rename to Tack, rename column city to town; alter table Chat rename to City; create table City (n int)", "Tack.town points to a new table called City"),
+            ("alter table Chat rename to Person", ": There's already a table or enum type called Person. []"),
+        ])?
+    }
+}
+
+/// `depth` lists inside each other, on a table whose rows have others of the same table under them.
+priv fn lists_in_lists(depth: u64, innermost: str) -> str {
+    let text = "list($innermost from kids)"
+    for _ in 1..depth { text = "list($text from kids)" }
+    text
+}
+
+test "lists can go 32 deep, and one more is refused before anything runs" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, up references T optional inverse kids); insert into T set n = 1")?
+        defer MemoryStore.release(move store)
+        for (inner, start) in [("n", ""), ("n, n + 1", ""), ("n", "1, "), ("distinct n", "")] {
+            let start_of = { depth: u64 => if start.is_empty() { lists_in_lists(depth, inner) } else { "list($start${lists_in_lists(depth - 1, inner)} from kids)" } }
+            let fits = say(store, "select ${start_of(MOST_LISTS)} as x from T", Params.new(), anything)
+            if !fits.starts_with("changed 0 x |") { dbg(fits.clone()) }
+            assert fits.starts_with("changed 0 x |")
+            let said = say(store, "select ${start_of(MOST_LISTS + 1)} as x from T", Params.new(), anything)
+            if !said.starts_with("too_deep at 7..") || !said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []") { dbg(said.clone()) }
+            assert said.starts_with("too_deep at 7..") && said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []")
+        }
+        // Lists next to each other don't add up, and neither do ones that only choose rows.
+        let wide = std.text.join(["list(n from kids) as x$i" for i in 0..40u64], ", ")
+        assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0 ")
+        // A change in the same request isn't kept, and neither is one that comes with nothing to run.
+        assert say(store, "insert into T set n = 2; select ${lists_in_lists(33, "n")} as x from T", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select ${lists_in_lists(33, "n")} as x from T where false", Params.new(), anything).starts_with("too_deep ")
+        assert say(store, "select count(*) as n from T", Params.new(), anything) == "changed 0 n | 1"
+    }
+}
+
+test "dropping a column only needs with data if a row has something in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, a int optional, b int optional, c text optional, d int optional); create table Other (x int optional, y int optional);
+            insert into T set n = 1; insert into T set n = 2, b = 5; insert into T set n = 3, c = ''; insert into Other set x = 1"
+        for (text, wanted) in [
+            ("alter table T drop column a", "changed 0"),
+            ("alter table T drop column a, drop column d", "changed 0"),
+            ("alter table T drop column n", "This would lose what's in T.n, and there's data in it. If that's what you want, add with data. []"),
+            ("alter table T drop column b", "This would lose what's in T.b, and"),
+            // Empty text is a value.
+            ("alter table T drop column c", "This would lose what's in T.c, and"),
+            // The first command that loses something is the one that's named, whichever row it's in.
+            ("alter table T drop column c, drop column b", "loses_data at 26..27: This would lose what's in T.c, and"),
+            ("alter table T drop column a, drop column c, drop column n", "loses_data at 41..42: This would lose what's in T.c, and"),
+            ("alter table T drop column a, drop column c with data, drop column n", "This would lose what's in T.n, and"),
+            ("alter table Other drop column y; alter table T drop column a; alter table Other drop column x", "This would lose what's in Other.x, and"),
+            ("alter table T drop column a; alter table Other drop column x; alter table T drop column b", "This would lose what's in Other.x, and"),
+            // Whatever it's called by then, it's the saved field that counts.
+            ("alter table T rename column b to e, drop column e", "This would lose what's in T.e, and"),
+            ("alter table T rename column a to e, drop column e", "changed 0"),
+            ("alter table T rename column a to z, rename column b to a, drop column a", "This would lose what's in T.a, and"),
+            ("alter table T rename column b to z, rename column a to b, drop column b", "changed 0"),
+            ("alter table T drop column a, rename column b to a, drop column a", "This would lose what's in T.a, and"),
+            ("alter table T rename to U; alter table Other rename to T; alter table U drop column b", "This would lose what's in U.b, and"),
+            ("alter table T rename to U; alter table Other rename to T; alter table T drop column y", "changed 0"),
+            ("alter table T alter column b type decimal(1), drop column b", "This would lose what's in T.b, and"),
+            ("alter table T alter column a type decimal(1), drop column a", "changed 0"),
+            // Rows that are older than a field have whatever it starts with.
+            ("alter table T add column e int default 7; select n from T; alter table T drop column e", "This would lose what's in T.e, and"),
+            ("alter table T add column e int optional; select n from T; alter table T drop column e", "changed 0"),
+            ("alter table T add column e int default 7, drop column e", "changed 0"),
+            // It goes by what this request has done so far.
+            ("update T set b = null where true; alter table T drop column b", "changed 3"),
+            ("update T set a = 1 where n = 3; alter table T drop column a", "This would lose what's in T.a, and"),
+            ("delete from T where true; alter table T drop column n", "changed 3"),
+            // A whole table goes by its rows.
+            ("drop table Other", "This would lose the rows of Other, and there's data in it."),
+        ] {
+            let store = store_with(setup)?
+            let said = say(store, text, Params.new(), anything)
+            MemoryStore.release(move store)
+            if !said.contains(wanted) { dbg("$text\n  said:   $said\n  wanted: $wanted") }
+            assert said.contains(wanted)
+        }
+    }
+}
+
+test "a login that can't read a table isn't told whether a column has anything in it" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let heard: Vec<str> = []
+        for size in ["null", "1"] {
+            let store = store_with("create table T (n int, a int optional); insert into T set n = 1, a = $size")?
+            heard.push(say(store, "alter table T drop column a", Params.new(), { need => need.action is .Structure }))
+            MemoryStore.release(move store)
+        }
+        assert heard[0] == "loses_data at 26..27: This would lose what's in T.a, and there are rows in the table, which this login can't read. If that's what you want, add with data. []"
+        assert heard[1] == heard[0]
+    }
+}
+
+test "looking for data in a column counts as work" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int, a int optional)")?
+        defer MemoryStore.release(move store)
+        let rows = std.text.join(["insert into T set n = $i" for i in 0..3_000u64], "; ")
+        assert say(store, rows, Params.new(), anything).starts_with("changed 3000")
+        let request = hemolith.query.parse("alter table T drop column a") catch { _ => assert false; return }
+        // Too little work to see every row, so it can't promise that nothing goes.
+        let said = try send(store, request, "alter table T drop column a", Params.new(), Limits { work: 2_000, ..PLENTY }, anything)
+        let .Err(e) = said else { assert false; return }
+        assert error_text(e) == "loses_data at 26..27: This would lose what's in T.a. The table has too many rows to look through them all for data. If that's what you want, add with data. []"
+        assert limited(store, "alter table T drop column a with data", Limits { work: 2_000, ..PLENTY }).starts_with("changed")
+    }
+}

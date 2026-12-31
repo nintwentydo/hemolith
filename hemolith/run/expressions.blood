@@ -28,7 +28,7 @@ priv fn loose_expression(mut c: Checker, q: Asked, id: hemolith.query.ExprId) ->
         .IsNull { value, negated } => {
             let found = loose_expression(mut c, q, value)?
             if found.is_route || found.kind is .List(_) {
-                fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is never missing, so there's nothing to test.")
+                fail refuse(mut c, .TypeMismatch, found.at, "${quoted(q, found.at)} is never missing, so there's nothing to test.")
             }
             let node = add_over(mut c, .IsNull { value: found.node, negated }, at, found.node, false)
             truth(node, at)
@@ -98,13 +98,13 @@ priv fn add_list(mut c: Checker, op: Op, at: hemolith.query.Span, first: u32, co
 priv fn condition(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> u32 needs { std.sys.Clock } fails { Stop } {
     let found = expression(mut c, q, id)?
     if found.is_route || found.kind is .Row(_) {
-        fail refuse(mut c, .WholeRow, found.at, "'${said(q, found.at)}' is a whole row, not true or false. Compare it with something.")
+        fail refuse(mut c, .WholeRow, found.at, "${quoted(q, found.at)} is a whole row, not true or false. Compare it with something.")
     }
     if found.kind is .Null && !(found.soft is .Param) && c.plan.nodes[found.node.to_u64()].op is .Constant(_) {
         fail refuse(mut c, .TypeMismatch, found.at, "null is neither true nor false. To test for a missing value, say is null.")
     }
     if !(found.kind is .Bool | .Null) {
-        fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is ${a_type(q, found)}, not true or false. Compare it with something.")
+        fail refuse(mut c, .TypeMismatch, found.at, "${quoted(q, found.at)} is ${a_type(q, found)}, not true or false. Compare it with something.")
     }
     found.node
 }
@@ -118,7 +118,10 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
         .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
         .Decimal(d) => {
             let x = hemolith.value.read_decimal(d.text()) catch {
-                e => fail refuse(mut c, .BadValue, at, "${said(q, at)} is too big for a decimal. ${e.message()}")
+                e => {
+                    let why = if e.kind is .Inexact { "has more digits than a decimal can keep, and Hemolith doesn't round" } else { "is too big for a decimal" }
+                    fail refuse(mut c, .BadValue, at, "${said(q, at)} $why.")
+                },
             }
             constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .Number, at)?
         },
@@ -391,15 +394,16 @@ priv fn read_as(mut c: Checker, q: Asked, text: str, other: Type, at: hemolith.q
             constant(mut c, .Reference(hemolith.value.RowRef { table, id }), other.clone(), .No, at)?
         },
         _ => {
+            // What's wrong with a date or a time already says how to write one.
             let (kind, example): (hemolith.value.FieldType, str) = match other {
-                .Date => (.Date, "'2026-12-31'"),
-                .Time => (.Time, "'09:30:00'"),
-                .Timestamp => (.Timestamp, "'2026-12-31T09:30:00Z', with its time zone"),
-                .Json => (.Json, "'{\"a\": 1}'"),
-                _ => (.Bytes, "'00ff', in hex"),
+                .Date => (.Date, ""),
+                .Time => (.Time, ""),
+                .Timestamp => (.Timestamp, ""),
+                .Json => (.Json, " Write one like '{\"a\": 1}'."),
+                _ => (.Bytes, " Write one like '00ff', in hex."),
             }
             let v = hemolith.value.read_text(text, kind) catch {
-                e => fail refuse(mut c, .BadValue, at, "'$words' isn't ${a_kind(q, other)}. ${e.message()} Write one like $example.")
+                e => fail refuse(mut c, .BadValue, at, "'$words' isn't ${a_kind(q, other)}. ${e.message()}$example")
             }
             constant(mut c, v, other.clone(), .No, at)?
         },
@@ -443,7 +447,7 @@ priv fn number(mut c: Checker, q: Asked, move f: Found, doing: str) -> Found nee
     plain(mut c, q, f, doing)?
     let found = if f.kind is .Text && f.soft is .Param { number_from_text(mut c, q, move f, false)? } else { move f }
     if !is_number(found.kind) && !(found.kind is .Null) {
-        fail refuse(mut c, .TypeMismatch, found.at, "'${said(q, found.at)}' is ${a_type(q, found)}, and $doing needs a number.")
+        fail refuse(mut c, .TypeMismatch, found.at, "${quoted(q, found.at)} is ${a_type(q, found)}, and $doing needs a number.")
     }
     found
 }
@@ -569,10 +573,10 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     let two = loose_expression(mut c, q, r)?
     let is_place = c.plan.nodes[one.node.to_u64()].op is .Row(_) | .Own { .. } | .OwnId(_) | .Through { .. } | .ThroughId(_) | .Part { .. }
     if is_place && same(c.plan, q.text, one.node, two.node) {
-        fail refuse(mut c, .SameBothSides, at, "Both sides are the same '${said(q, one.at)}'. To mean a row further out, name it with as and say which one.")
+        fail refuse(mut c, .SameBothSides, at, "Both sides are the same ${quoted(q, one.at)}. To mean a row further out, name it with as and say which one.")
     }
     if one.soft is .Named && two.soft is .Named {
-        fail refuse(mut c, .TypeMismatch, at, "'${said(q, one.at)}' and '${said(q, two.at)}' are both a row's ID with its table, sent with the request. Compare one with a reference or an ID.")
+        fail refuse(mut c, .TypeMismatch, at, "${quoted(q, one.at)} and ${quoted(q, two.at)} are both a row's ID with its table, sent with the request. Compare one with a reference or an ID.")
     }
     count_both(mut c, q.everything, one.kind, two.kind, at)?
     let one_kind = one.kind.clone()
@@ -584,7 +588,7 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
     // A choice or a named row that hasn't changed by now has met something that it doesn't go with.
     let is_loose = (left.soft is .Choice | .Named) && !(right.kind is .Null) || (right.soft is .Choice | .Named) && !(left.kind is .Null)
     if is_loose || !comparable(q.everything, left.kind, right.kind) {
-        fail refuse(mut c, .TypeMismatch, at, "Can't compare '${said(q, left.at)}', which is ${a_type(q, left)}, with '${said(q, right.at)}', which is ${a_type(q, right)}.")
+        fail refuse(mut c, .TypeMismatch, at, "Can't compare ${quoted(q, left.at)}, which is ${a_type(q, left)}, with ${quoted(q, right.at)}, which is ${a_type(q, right)}.")
     }
     if !(op is .Equal | .NotEqual) {
         sortable(mut c, q, left, "a comparison like this")?
@@ -596,7 +600,7 @@ priv fn compare(mut c: Checker, q: Asked, op: hemolith.query.CompareOp, l: hemol
 
 @cold
 priv fn cannot_compare(mut c: Checker, q: Asked, f: Found) -> Stop {
-    refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, which can't be compared.")
+    refuse(mut c, .TypeMismatch, f.at, "${quoted(q, f.at)} is ${a_type(q, f)}, which can't be compared.")
 }
 
 priv fn comparable(s: hemolith.schema.Schema, a: Type, b: Type) -> bool {

@@ -210,6 +210,31 @@ priv fn said(q: Asked, at: hemolith.query.Span) -> str {
     shorten(std.text.from_utf8_lossy(q.text[start..end]))
 }
 
+/// The same words in quotes. A text constant has its own already.
+priv fn quoted(q: Asked, at: hemolith.query.Span) -> str {
+    let words = said(q, at)
+    match text_end(words) {
+        .Some(end) if end == words.len() => words,
+        // It was cut short, and its last quote went with the rest.
+        .None => "$words'",
+        _ => "'$words'",
+    }
+}
+
+/// Where a text constant that starts here ends. 0 if it doesn't start with one, and `.None` if it doesn't end.
+priv fn text_end(words: str) -> Option<u64> {
+    if !words.starts_with("'") { return .Some(0) }
+    let i: u64 = 1
+    while i < words.len() {
+        if words.byte(i) == '\'' {
+            if i + 1 == words.len() || words.byte(i + 1) != '\'' { return .Some(i + 1) }
+            i += 1
+        }
+        i += 1
+    }
+    .None
+}
+
 /// The most of anyone's words a message repeats.
 priv const MOST_SAID: u64 = 60
 

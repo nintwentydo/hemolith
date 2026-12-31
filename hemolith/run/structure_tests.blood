@@ -201,7 +201,8 @@ test "data is only dropped if the request says so" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         for (text, wanted) in [
             ("alter table Person drop column size", "field_in_use"),
-            ("alter table Person drop column day", "loses_data at 31..34: This would lose what's in Person.day"),
+            ("alter table Person drop column day", "fine"),
+            ("update Person set day = '2026-12-31' where true; alter table Person drop column day", "loses_data at 81..84: This would lose what's in Person.day"),
             ("drop table Person", "table_in_use"),
             ("drop table Chat", "fine"),
             ("insert into Chat set title = 'One'; drop table Chat", "loses_data at 47..51: This would lose the rows of Chat"),

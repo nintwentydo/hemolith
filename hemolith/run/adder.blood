@@ -85,6 +85,15 @@ priv fn finish_adder(a: Adder) -> hemolith.value.Value fails { NoTotal } {
     }
 }
 
+/// Turns down a total that can't be worked out.
+@cold
+priv fn total_refused(mut r: Runner, e: hemolith.value.Error, what: hemolith.value.Aggregate, places: Places, at: hemolith.query.Span) -> Stop {
+    if what is .Average && e.kind is .Inexact && !(places is .Fixed(_)) {
+        return stop(mut r, .Inexact, at, "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app.")
+    }
+    sum_refused(mut r, e, places is .Fixed(_), at)
+}
+
 /// A total of the group being read.
 priv fn total_answer(p: Plan, mut r: Runner, t: u32, at: hemolith.query.Span) -> Cell fails { Stop } {
     let number = r.group * r.total_width + (t - r.first_total).to_u64()
@@ -95,7 +104,7 @@ priv fn total_answer(p: Plan, mut r: Runner, t: u32, at: hemolith.query.Span) ->
             r.problem = r.adders[number].failed.clone()
             fail .Refused
         },
-        .Err(.Sum(e)) => fail sum_refused(mut r, e, places is .Fixed(_), at),
+        .Err(.Sum(e)) => fail total_refused(mut r, e, r.adders[number].what, places, at),
         .Ok(v) => match r.adders[number].what {
             .Min | .Max => match r.adders[number].best {
                 .Text(_) => .Text(Stretch { buffer: BEST, start: number.to_u32(), end: 0 }),
@@ -114,7 +123,7 @@ priv fn small_total(mut r: Runner, a: Adder, places: Places, at: hemolith.query.
             r.problem = a.failed.clone()
             fail .Refused
         },
-        .Err(.Sum(e)) => fail sum_refused(mut r, e, places is .Fixed(_), at),
+        .Err(.Sum(e)) => fail total_refused(mut r, e, a.what, places, at),
         .Ok(v) => match a.what {
             .Min | .Max => match a.best {
                 .Text(_) => .Text(hold_best(mut r, a)?),

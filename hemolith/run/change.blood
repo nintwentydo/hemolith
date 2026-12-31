@@ -286,14 +286,7 @@ priv fn check_cleared(p: Plan, mut r: Runner, s: DeleteStep, cleared: Vec<RowAt>
 // --- Structure ---
 
 priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith.schema.Schema) needs { Rows, Changes, std.sys.Clock } fails { Stop } {
-    let batch = RowBatch.new()
-    for i in 0..s.unsaid.len() {
-        batch.reset(1, BATCH_BYTES)
-        let _ = Rows.scan(s.unsaid[i].table, .None, mut batch) catch { e => fail read_failed(mut r, e) }
-        if batch.len() > 0 {
-            fail stop(mut r, .LosesData, s.unsaid[i].at, "This would lose ${s.unsaid[i].what}, and there's data in it. If that's what you want, add with data.")
-        }
-    }
+    check_unsaid(mut r, s.unsaid)?
     Changes.restructure(s.next, s.steps, r.cutoff) catch {
         e => {
             let at = step_place(s, e)
@@ -308,6 +301,85 @@ priv fn run_structure(p: Plan, mut r: Runner, s: StructureStep, schema: hemolith
     }
     mark_changed(mut r)
     for i in 0..s.again.len() { check_saved_rows(p, mut r, p.tables[s.again[i].to_u64()])? }
+}
+
+/// Refuses the first command that would lose data and doesn't say so. It goes through each table once, however many of
+/// its fields are dropped.
+priv fn check_unsaid(mut r: Runner, unsaid: Vec<Unsaid>) needs { Rows, std.sys.Clock } fails { Stop } {
+    let tables: Vec<Vec<u64>> = []
+    let places: std.Map<u32, u64> = std.Map.new()
+    for i in 0..unsaid.len() {
+        if places.lookup(unsaid[i].table) is .Some(at) { tables[at].push(i); continue }
+        places.insert(unsaid[i].table, tables.len())
+        tables.push([i])
+    }
+    let first = unsaid.len()
+    for own in tables {
+        // The tables are in the order of their first command, so the rest can only have later ones.
+        if own[0] > first { break }
+        if first_lost(mut r, unsaid, own)? is .Some(i) { first = std.num.min(first, i) }
+    }
+    if first == unsaid.len() { return }
+    let lost: view Unsaid = unsaid[first]
+    let why = if lost.field.is_some() && has_number(r.unseen, lost.table) { "there are rows in the table, which this login can't read" } else { "there's data in it" }
+    fail stop(mut r, .LosesData, lost.at, "This would lose ${lost.what}, and $why. If that's what you want, add with data.")
+}
+
+/// The first of these that has something to lose. They're all about the same table.
+priv fn first_lost(mut r: Runner, unsaid: Vec<Unsaid>, move left: Vec<u64>) -> Option<u64> needs { Rows, std.sys.Clock } fails { Stop } {
+    let table = unsaid[left[0]].table
+    // Whether a row has a value in one field is as good as reading it, so a login that can't is only told that there are rows.
+    let is_hidden = has_number(r.unseen, table)
+    let found: Option<u64> = .None
+    let batch = RowBatch.new()
+    let after: Option<u64> = .None
+    let most: u64 = 1
+    while true {
+        batch.reset(most, BATCH_BYTES)
+        let more = Rows.scan(table, after, mut batch) catch { e => fail read_failed(mut r, e) }
+        if batch.len() == 0 {
+            if more { fail broken_storage(mut r) }
+            return found
+        }
+        let held = batch.bytes.len() + batch.len() * ROW_EXTRA
+        hold_other(mut r, held)?
+        let units = batch.len() + batch.len() * left.len() / FIELDS_PER_UNIT
+        if units > r.work_left {
+            let next: view Unsaid = unsaid[left[0]]
+            fail stop(mut r, .LosesData, next.at, "This would lose ${next.what}. The table has too many rows to look through them all for data. If that's what you want, add with data.")
+        }
+        spend(mut r, units)?
+        check_time(mut r, units + batch.bytes.len() / BYTES_PER_UNIT)?
+        for i in 0..batch.len() {
+            for j in 0..left.len() {
+                if !is_hidden && !has_something(mut r, unsaid[left[j]], batch.row(i))? { continue }
+                found = .Some(left[j])
+                left.truncate(j)
+                break
+            }
+            if left.is_empty() { break }
+        }
+        after = .Some(batch.number(batch.len() - 1))
+        let_go(mut r, held)
+        if left.is_empty() || !more { return found }
+        most = MOST_ROWS
+    }
+    found
+}
+
+/// How many fields of a row can be looked at for what one row costs.
+priv const FIELDS_PER_UNIT: u64 = 64
+
+/// Whether a row has anything that would be lost.
+priv fn has_something(mut r: Runner, u: Unsaid, row: [u8]) -> bool fails { Stop } {
+    let .Some(f) = u.field else { return true }
+    let .Some(saved) = hemolith.value.Row.open(row) else { fail damaged(mut r) }
+    match saved.bytes(f.slot.to_u64()) {
+        .Here(_) => true,
+        .Missing => false,
+        .NotYet => f.older_have,
+        .Damaged => fail damaged(mut r),
+    }
 }
 
 /// Where in the request the change was that a step belongs to.
