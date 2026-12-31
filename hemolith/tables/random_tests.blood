@@ -130,7 +130,7 @@ priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_i
 }
 
 test "random: every request leaves the trees agreeing, and a replay makes the same ones" (seed: u64) {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let d = Dice { state: seed * 7919 + 1 }
         let made: Vec<Made> = []

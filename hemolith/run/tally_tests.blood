@@ -2,7 +2,7 @@
 namespace hemolith.run
 
 /// Some rows in an order that jumps about, each one several times. The numbers come from `number`.
-priv fn check_tally(count: u64, spread: u64, number: u64 -> u64) {
+priv fn check_tally(count: u64, spread: u64, number: u64 -> u64) needs { std.sys.Clock } fails { ChangeError } {
     let t = new_tally()
     let first: Vec<u64> = []
     let times: Vec<u64> = Vec.filled(spread, 0u64)
@@ -12,7 +12,11 @@ priv fn check_tally(count: u64, spread: u64, number: u64 -> u64) {
         let which = at % spread
         if times[which] == 0 { first.push(which) }
         times[which] += 1
+        // As a walk does it, with room for a few at a time.
+        if at % 3 == 0 { fit_more(mut t, 1 + at % 90, Cutoff {})? }
+        fit_more(mut t, 1, Cutoff {})?
         count_row(mut t, number(which))
+        assert t.found.len() * 2 <= t.slots.len()
     }
     assert t.found.len() == first.len()
     for i in 0..first.len() {
@@ -26,13 +30,15 @@ priv fn check_tally(count: u64, spread: u64, number: u64 -> u64) {
 priv fn unlucky_row(which: u64) -> u64 { (which + 1) * 0xF1DE_83E1_9937_733D }
 
 test "shortcuts: counting rows by their numbers agrees with a plain list" {
-    for (count, spread) in [(0u64, 1u64), (1, 1), (50, 3), (64, 33), (2_000, 31), (2_000, 32), (2_000, 33), (30_000, 9_000)] {
-        check_tally(count, spread) { which => which + 1 }
-        // Far apart, and with nothing in the low bits.
-        check_tally(count, spread) { which => (which + 1) << 40 }
+    provide { std.sys.Clock.Fixed } {
+        for (count, spread) in [(0u64, 1u64), (1, 1), (50, 3), (64, 33), (2_000, 31), (2_000, 32), (2_000, 33), (30_000, 9_000)] {
+            check_tally(count, spread, { which => which + 1 })?
+            // Far apart, and with nothing in the low bits.
+            check_tally(count, spread, { which => (which + 1) << 40 })?
+        }
+        assert tally_slot(unlucky_row(5), 58) == 0 && tally_slot(unlucky_row(900), 50) == 0
+        check_tally(3_000, 700, { which => unlucky_row(which) })?
     }
-    assert tally_slot(unlucky_row(5), 58) == 0 && tally_slot(unlucky_row(900), 50) == 0
-    check_tally(3_000, 700) { which => unlucky_row(which) }
 }
 
 /// Every one of these groups routes by one end and counts them, or nearly does.
@@ -274,6 +280,75 @@ test "shortcuts: the memory limit counts the groups that routes are counted by, 
     }
 }
 
+/// The groups are copied out of the tally while it's still there. That's nearly as much again, so it has to fit before any of it is made.
+test "shortcuts: groups are only made once there's room for them beside the tally" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = star_store(400)?
+        defer MemoryStore.release(move store)
+        let text = "select count(*) as n from paths(Link, 1) group by end limit 1"
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let ready = check(request, text, known, Params.new(), 0, anything)?
+            let .Read(step) = ready.steps[0] else { assert false; return }
+            let tally = 399 * TALLIED_BYTES
+            let copies = 399 * (std.mem.size_of<Cell>() + std.mem.size_of<u64>())
+            let (counted_first, done) = (0u64, 0u64)
+            for i in 0..80u64 {
+                let memory = 16_000 + i * 1_000
+                let r = new_runner(ready, Limits { memory, ..PLENTY }, .None)?
+                if (try gather(ready.plan, mut r, step)) is .Ok(groups) {
+                    assert groups == 399 && r.counts.len() == 399
+                    done += 1
+                    continue
+                }
+                if !r.counts.is_empty() || !r.keys.items.is_empty() { dbg("with $memory bytes, it made ${r.counts.len()} counts and ${r.keys.items.len()} keys") }
+                assert r.counts.is_empty() && r.keys.items.is_empty()
+                if r.other_bytes >= tally + copies { counted_first += 1 }
+            }
+            // Otherwise this proves nothing.
+            if counted_first < 5 || done < 5 { dbg("$counted_first had counted everybody, and $done had enough") }
+            assert counted_first >= 5 && done >= 5
+        }
+    }
+}
+
+/// A tally can have millions of rows. Making it bigger and taking the groups out of it both go through all of them, and nothing else gets a turn.
+test "shortcuts: a long tally sees that time is up, or that the request was stopped" {
+    let watch = new_watch()
+    defer end_watch(move watch)
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } { cut_a_long_tally(watch)? }
+}
+
+priv fn cut_a_long_tally(watch: TablesWatch) needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error, ChangeError } {
+    let store = star_store(3)?
+    defer MemoryStore.release(move store)
+    let text = "select count(*) as n from paths(Link, 1) group by end"
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let ready = check(request, text, known, Params.new(), 0, anything)?
+    set_flag(watch.stop, true)
+    for (cutoff, wanted) in [(Cutoff {}, ""), (Cutoff { until: .Some(0) }, "time_limit"), (Cutoff { stop: .Some(watch.stop) }, "stopped")] {
+        let t = new_tally()
+        for row in 1..=3_000u64 {
+            fit_more(mut t, 1, Cutoff {})?
+            count_row(mut t, row)
+        }
+        let r = new_runner(ready, PLENTY, .None)?
+        r.cutoff = cutoff
+        let taken = try take_groups(mut r, t, 0, [])
+        let why = if r.problem is .Some(e) { e.code() } else { "" }
+        if why != wanted { dbg("taking the groups: $why, not $wanted") }
+        assert why == wanted && taken.is_err() == (wanted != "")
+        let grown = try fit_more(mut t, 3_000, cutoff)
+        let ended = match grown { .Ok(_) => "", .Err(.OutOfTime) => "time_limit", .Err(.Stopped) => "stopped", .Err(_) => "something else" }
+        if ended != wanted { dbg("making it bigger: $ended, not $wanted") }
+        assert ended == wanted
+    }
+}
+
 /// Links only go one way here. 1 leads to 2 and then to 3. From 4 there are 80 links to 5, and one from there to 6.
 priv fn chain_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let parts: Vec<str> = ["create table Stop (n int); create table Track (a references Stop, b references Stop, from a to b)"]
@@ -455,6 +530,39 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
         }
         if in_time < 50 { dbg("It was only late $in_time times, for ${std.text.join(["$n" for n in counts], ", ")} calls") }
         assert in_time >= 50
+    }
+}
+
+/// Each of those rows is looked up by itself, before the walk sets out. So a time limit mustn't have to wait for hundreds of them.
+test "shortcuts: looking up the rows that a walk leaves out ends soon after the time is up or somebody stops it" {
+    provide { std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_the_looking_up(watch)?
+    }
+}
+
+priv fn cut_the_looking_up(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        let store = star_store(30)?
+        defer MemoryStore.release(move store)
+        for (rest, wanted) in [("", "n | 30"), (" group by end order by n desc limit 1", "n | 2")] {
+            let text = "select count(*) as n from paths(Link, 1) where start.id = ${crowd_id(1)} and ${leave_out(5_000, 300)}$rest"
+            reset_watch(watch)
+            assert send_cut(store, watch, text, .None) == wanted
+            assert calls_of(watch, .NumberOf) >= 300
+            // Looking at the clock costs something, so that's only done now and then.
+            for (what, code, most) in [(CutShort.OutOfTime, "time_limit", 64u64), (.Stopped, "stopped", 1)] {
+                for nth in 1..=230u64 {
+                    reset_watch(watch)
+                    cut_short_at(watch, .NumberOf, nth, what)
+                    let said = send_cut(store, watch, text, .None)
+                    let more = calls_of(watch, .NumberOf) - nth
+                    if said != "nothing changed: $code" || more > most { dbg("$nth: $said, after $more more rows") }
+                    assert said == "nothing changed: $code" && more <= most
+                }
+            }
+        }
     }
 }
 

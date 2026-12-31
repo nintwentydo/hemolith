@@ -14,7 +14,7 @@ pub fn Session.check(s: Session) -> Vec<hemolith.pages.Problem> needs { std.sys.
         let _ = d.space.hold(d.saved.number)
         hemolith.pages.SavedRoot { generation: d.saved.generation, number: d.saved.number, names: d.saved.names, map: d.saved.map, pages: d.saved.pages, extra: [] }
     }
-    let problems = hemolith.pages.check_saved(hemolith.pages.Uncached { file: store.data }, root)
+    let problems = hemolith.pages.check_saved(hemolith.pages.Uncached { file: store.data }, store.layout, root)
     store.with_desk { mut d => let _ = d.space.release(root.number) }
     problems
 }

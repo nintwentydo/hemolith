@@ -11,7 +11,7 @@ priv fn fill_memory(db: Store, s: Session, pages: u64) needs { std.sys.Fs } fail
 }
 
 test "pace: a write that finds memory full writes out one burst, and not everything" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
         defer db.close()
@@ -31,7 +31,7 @@ test "pace: a write that finds memory full writes out one burst, and not everyth
 }
 
 test "pace: a write that finds memory full while somebody else has the file asks again" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", Options { log_limit: 8_388_608, ..small() }, again)?
         defer db.close()
@@ -79,7 +79,7 @@ priv fn save_large(s: Session, count: u64, letter: str) needs { std.sys.Fs } fai
 priv fn roomy_log() -> Options { Options { log_limit: 1 << 30, write_bytes: 8_388_608, ..tight() } }
 
 test "pace: a write that's bigger than memory writes itself out, a burst at a time" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         // Memory has room for about 50 new pages.
         let db = open<Error>("/db", roomy_log(), large_again)?
@@ -128,7 +128,7 @@ priv const LARGE: u64 = 200
 /// - The second one replaces pages that are in the file, though no root has them yet.
 /// - The third one uses the numbers of those pages again. So the file has something else there until it's written.
 /// - Then comes the only tidy-up, and the fourth one replaces pages that the newest root has.
-priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails { Error } {
+priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Error } {
     let db = open<Error>("/db", roomy_log(), large_again)?
     defer db.close()
     let s = db.open_session()?
@@ -167,7 +167,7 @@ priv fn all_from(s: Session, n: u64) -> bool needs { std.sys.Fs } fails { Error,
 
 /// A `large_day` with nothing wrong, and how many writes and flushes it takes. It has to do what the tests below are for.
 priv fn whole_large_day() -> (LargeDay, u64) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let day = blank_day()
         large_day(mut day, 0)?
@@ -187,7 +187,7 @@ priv fn whole_large_day() -> (LargeDay, u64) needs { std.sys.Fs, std.test.Assert
 
 /// Cuts the power at `at` and opens again. `whole` is the same day without a cut. What was answered has to be there. The write after that may be there as well, but then all of it.
 priv fn cut_large_day(whole: LargeDay, seed: u64, at: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let day = blank_day()
         let _ = try large_day(mut day, at)
@@ -233,7 +233,7 @@ priv fn hears_of_stop(db: Store) -> bool needs { std.sys.Fs } {
 }
 
 test "pace: a write that waits for room in memory hears about it when the store stops" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let db = open<Error>("/db", Options { log_limit: 1 << 30, burst: 8_388_608, write_bytes: 8_388_608, ..tight() }, again)?
         defer db.close()
@@ -264,7 +264,7 @@ test "pace: a write that waits for room in memory hears about it when the store 
 }
 
 test "pace: memory that's filling up gets a tidy-up long before the log is due for one" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let options = Options { log_limit: 1 << 30, ..tight() }
         let db = open<Error>("/db", options, again)?
@@ -284,7 +284,7 @@ test "pace: memory that's filling up gets a tidy-up long before the log is due f
 test "pace: whoever wants a tidy-up while one is running doesn't keep anyone from writing" {
     // The first flush is for the pages, and the second is for the root.
     for hold in 1u64..3 {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", small())?
             let db = open<Error>("/db", Options { burst: 8_388_608, ..small() }, next_again)?
             defer db.close()
@@ -311,7 +311,7 @@ test "pace: whoever wants a tidy-up while one is running doesn't keep anyone fro
 }
 
 test "pace: a lone writer never waits, however often there's a tidy-up" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -353,7 +353,7 @@ priv fn pretend(db: Store, done: Option<u64>) {
 }
 
 test "pace: while a tidy-up runs, the log grows in step with it, and whoever has waited longest goes first" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let limit: u64 = 262_144
         let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
@@ -388,7 +388,7 @@ test "pace: while a tidy-up runs, the log grows in step with it, and whoever has
 }
 
 test "pace: after one large record, others go on before the tidy-up ends" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let limit: u64 = 262_144
         let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
@@ -425,7 +425,7 @@ test "pace: after one large record, others go on before the tidy-up ends" {
 }
 
 test "pace: writes stop just before memory is full, and go on when there's room" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", Options { log_limit: 1 << 30, ..tight() }, again)?
         defer db.close()
@@ -446,7 +446,7 @@ test "pace: writes stop just before memory is full, and go on when there's room"
 }
 
 test "pace: on a full disk with nobody to tidy up, deletes still get through" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -472,7 +472,7 @@ test "pace: on a full disk with nobody to tidy up, deletes still get through" {
 }
 
 test "pace: a delete that asks for a moment at a time still gets through, on a full disk with nobody to tidy up" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -505,7 +505,7 @@ test "pace: a delete that asks for a moment at a time still gets through, on a f
 test "pace: a write that never wants to wait still gets through, with nobody to tidy up" {
     // With a billionth of a second it's the same: hardly any of that would count.
     for wait in [0u64, 1] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
@@ -530,7 +530,7 @@ test "pace: a write that never wants to wait still gets through, with nobody to 
 }
 
 test "pace: only a tidy-up that ends well starts the second again" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -559,7 +559,7 @@ test "pace: only a tidy-up that ends well starts the second again" {
 }
 
 test "pace: once nobody came for a second, nobody waits for a second again" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -587,7 +587,7 @@ test "pace: once nobody came for a second, nobody waits for a second again" {
 }
 
 test "pace: writes that do the tidy-ups themselves keep in step with them too" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let limit: u64 = 262_144
         let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
@@ -607,7 +607,7 @@ test "pace: writes that do the tidy-ups themselves keep in step with them too" {
 }
 
 test "pace: a second is a second, however many writes wait for it" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -630,7 +630,7 @@ test "pace: a second is a second, however many writes wait for it" {
 test "pace: a write never waits for memory if no tidy-up is due, however little there is" {
     // From hardly any memory to a little more than that.
     for i in 0u64..12 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             let options = Options { sessions: 1, cache_bytes: 240_000 + i * 45_000, log_limit: 1 << 30, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
@@ -650,7 +650,7 @@ test "pace: a write never waits for memory if no tidy-up is due, however little 
 }
 
 test "pace: a file that grows is flushed soon, so that a save never has much to wait for" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         // The log's file never has to grow, because then a save has to flush the data file.
         let options = Options { log_limit: 8_388_608, step: 65_536, log: hemolith.log.Options { first_size: 16_777_216, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
         create("/db", options)?
@@ -669,5 +669,23 @@ test "pace: a file that grows is flushed soon, so that a save never has much to 
         let _ = dbg("it grew by $grown pages of zeros, with $flushes flushes of the data file")
         // Nothing else flushes it here: there's no tidy-up, and only the first save has to tell the root anything.
         assert grown > 100 && db.stats().tidied == 1 && flushes >= grown / (4 * burst)
+    }
+}
+
+test "pace: a saved root counts as a flush of all the pages before it" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        // So large that nothing is flushed halfway.
+        let options = Options { burst: 8_388_608, ..small() }
+        create("/db", options)?
+        let db = open<Error>("/db", options, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..5 {
+            save(s, 1, "k$i", "x".repeat(3000))?
+            assert s.squeeze()? && db.core.with_desk { mut d => d.unflushed } > 0
+            s.tidy()?
+            assert db.core.with_desk { mut d => d.unflushed } == 0
+        }
     }
 }

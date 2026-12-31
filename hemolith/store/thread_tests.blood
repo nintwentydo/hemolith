@@ -223,7 +223,7 @@ priv fn crowd(db: Store, c: Crowd, h: Heard) needs { std.sys.Fs, std.tasks.Tasks
 }
 
 /// Opens it with nobody else about, and gives how many writes there are if everything's right.
-priv fn count_after(options: Options, keeps: u64) -> Option<u64> needs { std.sys.Fs } {
+priv fn count_after(options: Options, keeps: u64) -> Option<u64> needs { std.sys.Fs, hemolith.direct.Disk } {
     let db = open<Error>("/db", options, next_again) catch { e => { let _ = dbg("won't open: $e"); return .None } }
     defer db.close()
     let s = db.open_session() ?? { return .None }
@@ -238,7 +238,7 @@ priv fn count_after(options: Options, keeps: u64) -> Option<u64> needs { std.sys
 }
 
 test "threads: everyone at once, with nothing going wrong" (seed: u64) {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let h = heard_nothing()
         {
@@ -258,7 +258,7 @@ test "threads: everyone at once, with nothing going wrong" (seed: u64) {
 
 /// Something goes wrong while everyone's busy. Whatever anyone was told has to be there when it opens again.
 priv fn trouble(f: Faults, cut: Option<u64>, upkeep: bool) -> (u64, u64, u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let h = heard_nothing()
         create("/db", small()) ?? { return (0, 0, 1, .None) }
         {
@@ -330,7 +330,7 @@ priv fn tidies(db: Store) -> bool needs { std.sys.Fs } {
 test "threads: a write that runs out of room waits for the tidy-up that's running" {
     // With bursts this big, the first flush is for the pages and the second is for the root.
     for hold in 1u64..3 {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", small())?
             let saved = std.sync.Atomic.new<u64>(0)
             {
@@ -344,7 +344,7 @@ test "threads: a write that runs out of room waits for the tidy-up that's runnin
                     let tidier = fork { tidies(db) }
                     Drive.wait_for_hold()
                     // From now on no file can get any bigger, so the writer soon needs what the tidy-up will free.
-                    Drive.set_faults(Faults { room: Drive.size(1) + Drive.size(2) + Drive.size(3) })
+                    Drive.set_faults(Faults { room: used() })
                     let writer = fork { let r = saves_until_full(db, saved); answered.store(1, .Release); r }
                     a_moment()
                     early = answered.load(.Acquire)
@@ -379,7 +379,7 @@ priv fn gets_a_turn(db: Store) -> bool needs { std.sys.Fs } {
 }
 
 test "threads: whoever waits a while for their turn gets it as soon as it's free" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let db = open<Error>("/db", small(), next_again)?
         defer db.close()
@@ -400,7 +400,7 @@ test "threads: whoever waits a while for their turn gets it as soon as it's free
 
 test "threads: a refusal waits for the flush under it" {
     for fails in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", small())?
             let db = open<Error>("/db", small(), next_again)?
             defer db.close()
@@ -428,7 +428,7 @@ test "threads: a refusal waits for the flush under it" {
 }
 
 test "threads: many readers and one writer, with far less memory than data" (seed: u64) {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let options = Options { write_bytes: 131_072, log_limit: 400_000, ..tight() }
         let h = heard_nothing()
@@ -451,7 +451,7 @@ test "threads: many readers and one writer, with far less memory than data" (see
 }
 
 test "threads: writes that come faster than tidy-ups can save them" (seed: u64) {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         // Memory is so small that a few writes fill it, and every flush is slow.
         let options = Options { write_bytes: 131_072, ..tight() }
@@ -485,7 +485,7 @@ priv fn loads_and_gives_up(db: Store) -> bool needs { std.sys.Fs } {
 
 /// Only one thread at a time may flush the data file or write to it, or the wrong one could hear that a flush failed.
 test "threads: a load waits to write while a tidy-up is flushing" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         // The file has room to start with, because growing it doesn't have to wait.
         let options = Options { step: 4_194_304, ..small() }
         create("/db", options)?
@@ -519,7 +519,7 @@ priv fn writes_out(db: Store) -> bool needs { std.sys.Fs } {
 
 /// If two threads wrote pages at once, the slower one could put an old page back over a new one.
 test "threads: whoever runs out of memory waits to write while a tidy-up is writing" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -558,7 +558,7 @@ priv fn settles(db: Store) -> Option<u64> needs { std.sys.Fs } {
 
 test "threads: a snapshot of what a write started from waits until that's safe" {
     for fails in [false, true] {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", small())?
             let db = open<Error>("/db", small(), next_again)?
             defer db.close()
@@ -593,7 +593,7 @@ priv fn replaces_meanwhile(db: Store, keys: u64) -> bool needs { std.sys.Fs, Dri
 /// A session that couldn't find a page in memory stops keeping pages there, in case something's wrong. That must not happen just because
 /// somebody replaced a page that it was about to write.
 test "threads: a session still keeps pages after others replaced some that it was writing" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         let options = Options { log_limit: 1 << 40, ..small() }
         create("/db", options)?
         { let db = open<Error>("/db", options, again)?; defer db.close(); let s = db.open_session()?; defer s.close(); for i in 0u64..30 { save(s, 1, "still$i", "$i ".repeat(2000))? } }
@@ -605,11 +605,14 @@ test "threads: a session still keeps pages after others replaced some that it wa
         for i in 0u64..30 { save(s, 1, "busy$i", "first ".repeat(1000))? }
         Drive.set_faults(Faults { hold_write: 1 })
         let (wrote, replaced) = (false, false)
+        // As a tidy-up does it. All of the pages are on one list, and it takes several writes.
+        s.store.file_turn.acquire(1)
         scope {
             let other = fork { replaces_meanwhile(db, 30) }
-            wrote = (try s.write_out()).is_ok()
+            wrote = (try s.write_waiting()).is_ok()
             replaced = std.tasks.Task.join_ok(move other)
         }
+        s.store.file_turn.release(1)
         assert wrote && replaced
         for i in 0u64..30 { assert value_of(s, 1, "still$i")? == .Some("$i ".repeat(2000)) }
         Drive.set_faults(Faults {})
@@ -624,7 +627,7 @@ test "threads: a session still keeps pages after others replaced some that it wa
 /// another piece, and not its list of what's in use either.
 test "threads: a tidy-up writes nothing more once somebody else's flush has failed" {
     for keys in [1u64, 100] {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             let options = Options { burst: 8_388_608, log_limit: 1 << 40, log: hemolith.log.Options { first_size: 2_097_152, step: 12_288, kept_back: 8192, pending_limit: 20_480 }, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, again)?
@@ -656,7 +659,7 @@ test "threads: a tidy-up writes nothing more once somebody else's flush has fail
 /// doesn't go in the log.
 test "threads: a save that's making room writes nothing more once somebody else's flush has failed" {
     for fits in [true, false] {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             let options = Options { log_limit: 1 << 40, step: 262_144, burst: 8_388_608, ..small() }
             create("/db", options)?
             let db = open<Error>("/db", options, long_again)?
@@ -688,7 +691,7 @@ test "threads: a save that's making room writes nothing more once somebody else'
 /// A new page goes in memory, and then on the list of pages to write. In between, somebody else goes through that list. If an older page
 /// with the same number were still on it, they couldn't find that one, and the database would stop. `reuse_tests.blood` has a model of it.
 test "threads: a page's number can be used again while somebody writes out" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let used_again: u64 = 0
         {
@@ -740,7 +743,7 @@ priv fn problems_in(db: Store) -> Option<u64> needs { std.sys.Fs } {
 
 /// The check is halfway through when everything that it still has to read gets replaced.
 test "threads: a full check can still read what gets replaced while it runs" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -766,10 +769,20 @@ test "threads: a full check can still read what gets replaced while it runs" {
     }
 }
 
-/// Lets the held flush go on once a tidy-up has written its pages and wants to flush them. These are the faults from then on.
-priv fn lets_go_late(db: Store, faults: Faults) -> bool needs { std.sys.Fs, Drive, std.tasks.Tasks } {
-    for _ in 0u64..500 { if db.stats().unwritten > 0 { a_moment() } }
-    let ready = db.stats().unwritten == 0
+/// How many pages will have been written to the data file once a tidy-up has written everything but its list of what's in use. Nobody else
+/// may be writing any.
+priv fn written_without_list(s: Session) -> u64 {
+    s.store.with_desk { mut d =>
+        let waiting = [page for page in d.unwritten.keys() if !d.space.is_free(page)]
+        d.written + waiting.len()
+    }
+}
+
+/// Lets the held flush go on once a tidy-up has written its pages and its list too. That's the last thing it writes before it wants to flush.
+/// `before` is from `written_without_list`. These are the faults from then on, so nothing that the tidy-up wrote counts.
+priv fn lets_go_late(db: Store, before: u64, faults: Faults) -> bool needs { std.sys.Fs, Drive, std.tasks.Tasks } {
+    for _ in 0u64..500 { if db.stats().written <= before { a_moment() } }
+    let ready = db.stats().written > before
     for _ in 0u64..3 { a_moment() }
     Drive.set_faults(faults)
     Drive.let_go()
@@ -780,7 +793,7 @@ priv fn lets_go_late(db: Store, faults: Faults) -> bool needs { std.sys.Fs, Driv
 /// same way, and it's waiting to flush them. Its own flush would look fine.
 test "threads: a tidy-up doesn't trust its own flush after somebody else's failed" {
     for shows_lost in [true, false] {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
             create("/db", options)?
             {
@@ -802,7 +815,8 @@ test "threads: a tidy-up doesn't trust its own flush after somebody else's faile
                 scope {
                     let saver = fork { saves_one(db, "new", "v") }
                     Drive.wait_for_hold()
-                    let other = fork { lets_go_late(db, Faults { flush: 1, shows_lost }) }
+                    let before = written_without_list(s)
+                    let other = fork { lets_go_late(db, before, Faults { flush: 1, shows_lost }) }
                     tidied = (try finish_tidy(s, log, move t)).is_ok()
                     ready = std.tasks.Task.join_ok(move other)
                     saved = std.tasks.Task.join_ok(move saver)
@@ -825,10 +839,10 @@ test "threads: a tidy-up doesn't trust its own flush after somebody else's faile
 /// them itself before it writes its root. The power goes at every moment after that flush.
 test "threads: a tidy-up doesn't count on a flush that began before its pages were written" {
     let (power, tidied) = (2u64, false)
-    while !tidied {
+    while !tidied && power < 14 {
         // Some of these keep every piece but one, and that's usually a piece of a page.
         for seed in [0u64, 1, 2, 3, 11, 19] {
-            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
                 let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
                 create("/db", options)?
                 let (saved, ready) = (false, false)
@@ -850,8 +864,9 @@ test "threads: a tidy-up doesn't count on a flush that began before its pages we
                     scope {
                         let saver = fork { saves_one(db, "new", "v") }
                         Drive.wait_for_hold()
+                        let before = written_without_list(s)
                         // The held flush is the first thing that counts.
-                        let other = fork { lets_go_late(db, Faults { power }) }
+                        let other = fork { lets_go_late(db, before, Faults { power }) }
                         tidied = (try finish_tidy(s, log, move t)).is_ok()
                         ready = std.tasks.Task.join_ok(move other)
                         saved = std.tasks.Task.join_ok(move saver)
@@ -871,10 +886,10 @@ test "threads: a tidy-up doesn't count on a flush that began before its pages we
         }
         power += 1
     }
-    // The held flush, the pages' flush, the root's write and flush, and the note's write make five, so this ends at 7. Without the pages'
-    // flush it ends at 6. That has to be noticed by what's lost, and not here.
-    if power < 6 { let _ = dbg("the tidy-up was done by $power") }
-    assert power >= 6
+    // The held flush, the pages' flush, a write and a flush for each of the root's two slots, and the note's write make seven, so this ends at 9.
+    // Without the pages' flush it ends at 8. That has to be noticed by what's lost, and not here.
+    if !tidied || power < 8 { let _ = dbg("the tidy-up was done by $power: $tidied") }
+    assert tidied && power >= 8
 }
 
 /// Loads one long value with a session of its own. Says whether that worked.
@@ -891,7 +906,7 @@ test "threads: nothing more is written once the database has stopped, whichever 
         let (flushes, hold) = (0u64, 0u64)
         // The first time round nothing is held, and it counts the flushes.
         while hold <= flushes {
-            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
                 create("/db", small())?
                 let db = open<Error>("/db", small(), again)?
                 defer db.close()
@@ -933,7 +948,7 @@ test "threads: nothing more is written once the database has stopped, whichever 
 test "threads: nobody hears that a save worked while a failed flush hasn't said so" {
     let (flushes, hold) = (0u64, 0u64)
     while hold <= flushes {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             // It flushes after every page.
             let options = Options { burst: 8192, log_limit: 1 << 40, ..small() }
             create("/db", options)?

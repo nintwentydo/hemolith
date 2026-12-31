@@ -18,6 +18,9 @@ from pathlib import Path
 
 from programs import WORKSPACE, add_arguments, ready
 
+sys.path.insert(0, str(WORKSPACE / "hemolith/program/checks"))
+from real import need_tested_disk  # noqa: E402
+
 HERE = Path(__file__).resolve().parent
 # To save time, these get more words after them. They still run the script, the parts and the options that the page has.
 SHORTER = {"python3 histories.py": "--few --histories 60", "python3 histories.py --mistakes": "--histories 30 --only-mistake new_id",
@@ -68,6 +71,8 @@ def main():
             wrong += 1
             print(f"✗ The page mentions {name}, and it isn't here")
     has_questions = (Path(os.environ.get("CONFORMANCE", WORKSPACE)) / "conformance" / "run.py").exists()
+    if has_questions:
+        need_tested_disk()
     with ready(options) as (stand_in, command, _):
         for example in examples:
             words = shlex.split(example)

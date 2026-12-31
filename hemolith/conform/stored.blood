@@ -10,7 +10,7 @@ priv const STORED_CACHE: u64 = 8_388_608
 /// The database closes and opens again after this many requests.
 priv const ASKS_PER_OPEN: u64 = 7
 
-priv fn serve_stored(folder: str, shortcuts: Shortcuts) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn serve_stored(folder: str, shortcuts: Shortcuts) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
     let lines = new_lines()
     let number: u64 = 0
     // Two of these can share a folder, and one that was killed leaves its database behind.
@@ -36,7 +36,8 @@ priv fn serve_stored(folder: str, shortcuts: Shortcuts) needs { std.sys.Stdio, s
     clear_away(own)?
 }
 
-priv fn stored_options() -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: STORED_CACHE } } }
+/// Every database in here is thrown away at the end, so any disk will do.
+priv fn stored_options() -> hemolith.tables.Options { hemolith.tables.Options { store: hemolith.store.Options { cache_bytes: STORED_CACHE, allow_unproven_disk: true } } }
 
 priv fn storage_trouble(e: hemolith.tables.Error) -> Trouble { .Store(hemolith.run.ReadError { code: e.code(), at: 0, detail: "$e" }) }
 
@@ -55,7 +56,7 @@ priv fn opens_another(line: [u8]) -> bool {
 }
 
 /// Makes a database and fills it. `text` is its schema, for a refusal that says where the problem is.
-priv fn open_stored(folder: str, line: [u8], mut text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Refusal } {
+priv fn open_stored(folder: str, line: [u8], mut text: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Refusal } {
     hemolith.tables.create(folder, stored_options()) catch { e => fail storage_refusal(e) }
     check_line(line)?
     let .Some(database) = member(std.json.Cursor.new(line), "open")? else { fail bad_shape() }
@@ -74,7 +75,7 @@ priv fn open_stored(folder: str, line: [u8], mut text: str) needs { std.sys.Fs, 
 }
 
 /// Answers `first` and the lines after it. Gives back the first line that's for another time the database is open, if there is one.
-priv fn answer_stored(folder: str, mut lines: std.io.StdinLineReader, move first: Vec<u8>, shortcuts: Shortcuts) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+priv fn answer_stored(folder: str, mut lines: std.io.StdinLineReader, move first: Vec<u8>, shortcuts: Shortcuts) -> Option<Vec<u8>> needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
     let db = hemolith.tables.open(folder, stored_options()) catch { e => fail storage_trouble(e) }
     defer db.close()
     let s = db.open_session() catch { e => fail storage_trouble(e) }

@@ -23,8 +23,6 @@ priv const TRY_EVERY: u64 = 100
 priv fn Core.flush(s: Core) needs { std.sys.Fs } fails { Error } {
     // Whoever flushed last may have lost some of this caller's pages.
     if s.is_stopped() { fail Error.Stopped }
-    // Pages are only counted once they've been written, so this flush covers all of these.
-    s.with_desk { mut d => d.unflushed = 0 }
     std.sys.Fs.sync(s.data, .Stable) catch { e => { s.stop(); fail Error.Disk { kind: e.kind } } }
 }
 
@@ -287,18 +285,16 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     store.flush_turn.acquire(1)
     defer store.flush_turn.release(1)
     store.flush()?
-    let (slots, _) = slots_now(store)?
     // A write may have saved the last root again since this tidy-up began, so look at these now.
-    let (saved, unsure, known) = store.with_desk { mut d => (d.saved, d.unsure, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
-    let generation = saved.generation + 1
-    let root = hemolith.pages.SavedRoot { generation, number: state.number, names: state.names, map, pages, extra: extra_bytes(mark, unsure, known) }
-    write_root(store, slots, root)?
-    // Only now can the old root's pages be used again.
+    let (last, known) = store.with_desk { mut d => (d.saved, Known { sizes: larger(d.known.sizes, log_sizes), reached: std.num.max(d.known.reached, mark.number) }) }
+    let saved = Saved { number: state.number, generation: last.generation + 1, names: state.names, map, pages, mark }
+    // Everybody can use the old root's pages after this, and the log can use its part again. So one bad slot must not be able to bring the
+    // old root back.
+    store.save_in_slots(saved.with_note(known), 2)?
     store.with_desk { mut d =>
-        let _ = d.space.release(saved.number)
+        let _ = d.space.release(last.number)
         let_go(store, mut d)
-        d.saved = Saved { number: state.number, generation, names: state.names, map, pages }
-        d.unsure = 0
+        d.saved = saved
         d.known = known
         d.tidied += 1
         d.no_room_for = std.u64.MAX
@@ -306,22 +302,24 @@ fn Session.save_root(s: Session, state: State, changes: hemolith.pages.MapChange
     }
 }
 
-/// Puts a root in the next slot, and flushes it. The caller has `flush_turn`, or nobody else is here.
-priv fn write_root(store: Core, slots: Vec<hemolith.pages.Slot>, root: hemolith.pages.SavedRoot) needs { std.sys.Fs } fails { Error } {
-    // It may have stopped since the last flush, and then nothing more is written.
-    if store.is_stopped() { fail Error.Stopped }
-    hemolith.pages.write_slot(store.data, hemolith.pages.next_slot(slots), root) catch { e => fail page_error(e) }
-    store.flush()?
+/// The last root again, with this about the log. It has to be certain. The caller has `flush_turn`, or nobody else is here.
+///
+/// One slot is enough. If it's lost, the root before it needs the same pages and the same part of the log.
+fn Core.save_again(s: Core, known: Known) needs { std.sys.Fs } fails { Error } {
+    let last = s.with_desk { mut d => d.saved }
+    s.save_last(Saved { generation: last.generation + 1, ..last }, known, 1)?
 }
 
-/// The root slots, and which one has the newest root. If that isn't the root we last saved, it has been damaged since. Going on from an
-/// older one would bring back pages that have been used for something else.
-priv fn slots_now(store: Core) -> (Vec<hemolith.pages.Slot>, u64) needs { std.sys.Fs } fails { Error } {
-    let slots = hemolith.pages.read_slots(store.data) catch { e => fail page_error(e) }
-    let .Some(newest) = hemolith.pages.newest_slot(slots) else { fail Error.BadRoot }
-    let known = store.with_desk { mut d => d.saved.generation }
-    if !(slots[newest] is .Valid { root } && root.generation == known) { fail Error.BadRoot }
-    (slots, newest)
+/// The last root again as a new opening's first, which is the first thing that it writes. An older root can't come back after this, so its
+/// pages and its part of the log can be used.
+fn Core.save_for_opening(s: Core) needs { std.sys.Fs } fails { Error } {
+    let (last, known) = s.with_desk { mut d => (d.saved, d.known) }
+    s.save_last(Saved { generation: last.generation + NEW_OPENING, ..last }, known, 2)?
+}
+
+priv fn Core.save_last(s: Core, saved: Saved, known: Known, copies: u64) needs { std.sys.Fs } fails { Error } {
+    s.save_in_slots(saved.with_note(known), copies)?
+    s.with_desk { mut d => d.saved = saved; d.known = known }
 }
 
 /// Saves which pages are in use, and gives the root of that.
@@ -487,18 +485,6 @@ fn Session.is_behind(s: Session) -> bool {
     }
 }
 
-/// Puts a second copy of the newest root in another slot.
-///
-/// If the newest root is damaged, opening goes back to the one before and makes the changes since then again from the log. After a
-/// change that isn't in the log, that would leave the change out and nobody could tell. With two copies, damage to one does no harm.
-priv fn Session.copy_root(s: Session) needs { std.sys.Fs } fails { Error } {
-    s.store.flush_turn.acquire(1)
-    defer s.store.flush_turn.release(1)
-    let (slots, newest) = slots_now(s.store)?
-    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    write_root(s.store, slots, root)?
-}
-
 /// What the newest root still has to say about the log before anyone can hear that record `logged` is safe. That record has been flushed.
 ///
 /// - How long the log's files are, once a save goes past the length that the root knows. Until then there's nothing in the new part to
@@ -521,24 +507,14 @@ fn Session.tell_root(s: Session, logged: u64) needs { std.sys.Fs } fails { Error
     if store.is_stopped() { fail Error.Stopped }
     // Somebody else may just have done it.
     let .Some(next) = store.with_desk { mut d => news(d, logged) } else { return }
-    save_again(store, next) catch { _ => { store.stop(); fail Error.Stopped } }
+    store.save_again(next) catch { _ => { store.stop(); fail Error.Stopped } }
 }
 
 /// For closing, unless the database has stopped. Nobody else is here any more, and everything that readers can see has been flushed.
 fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
     let logged = s.shown.with { mut v => v.state.logged }
     let known = s.with_desk { mut d => d.known }
-    if known.reached < logged { save_again(s, Known { reached: logged, ..known })? }
-}
-
-/// The same root again, with this about the log. It has to be certain. The caller has `flush_turn`, or nobody else is here.
-fn save_again(store: Core, known: Known) needs { std.sys.Fs } fails { Error } {
-    let (slots, newest) = slots_now(store)?
-    let .Valid { root } = slots[newest] else { fail Error.BadRoot }
-    let .Some((mark, _, _)) = read_extra(root.extra) else { fail Error.BadRoot }
-    let next = hemolith.pages.SavedRoot { generation: root.generation + 1, extra: extra_bytes(mark, store.with_desk({ mut d => d.unsure }), known), ..root }
-    write_root(store, slots, next)?
-    store.with_desk { mut d => d.known = known; d.saved = Saved { generation: d.saved.generation + 1, ..d.saved } }
+    if known.reached < logged { s.save_again(Known { reached: logged, ..known })? }
 }
 
 /// Notices when a save goes in a part of the log's file that the root doesn't know about. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,
@@ -566,7 +542,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)?; s.copy_root()? }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }
@@ -587,21 +563,18 @@ priv fn mark_root(store: Core, log: hemolith.log.Log) -> u64 needs { std.sys.Fs 
     number
 }
 
-/// What the store keeps in a root: the version of this layout, how many roots before it might not have reached the disk, the log's mark,
-/// and what's known about the log.
-priv const EXTRA: u32 = 1
+/// What the store keeps in a root: the version of this layout, the log's mark, and what's known about the log.
+priv const EXTRA: u32 = 2
 
-fn extra_bytes(mark: hemolith.log.Mark, unsure: u64, known: Known) -> Vec<u8> {
-    let b: Vec<u8> = []
-    b.push_u32_le(EXTRA)
-    b.push_u32_le(unsure.to_u32())
-    for n in [mark.generation, mark.number, known.sizes.0, known.sizes.1, known.reached] { b.push_u64_le(n) }
-    b
+fn Saved.with_note(s: Saved, known: Known) -> hemolith.pages.SavedRoot {
+    let extra: Vec<u8> = []
+    extra.push_u32_le(EXTRA)
+    for n in [s.mark.generation, s.mark.number, known.sizes.0, known.sizes.1, known.reached] { extra.push_u64_le(n) }
+    hemolith.pages.SavedRoot { generation: s.generation, number: s.number, names: s.names, map: s.map, pages: s.pages, extra }
 }
 
-fn read_extra(b: [u8]) -> Option<(hemolith.log.Mark, u64, Known)> {
-    if b.len() != 48 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
-    let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 8), number: std.bytes.load_u64_le(b, 16) }
-    let known = Known { sizes: (std.bytes.load_u64_le(b, 24), std.bytes.load_u64_le(b, 32)), reached: std.bytes.load_u64_le(b, 40) }
-    .Some((mark, std.bytes.load_u32_le(b, 4).to_u64(), known))
+fn read_note(b: [u8]) -> Option<(hemolith.log.Mark, Known)> {
+    if b.len() != 44 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
+    let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 4), number: std.bytes.load_u64_le(b, 12) }
+    .Some((mark, Known { sizes: (std.bytes.load_u64_le(b, 20), std.bytes.load_u64_le(b, 28)), reached: std.bytes.load_u64_le(b, 36) }))
 }

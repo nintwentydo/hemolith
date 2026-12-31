@@ -160,20 +160,27 @@ fn change_error(e: hemolith.run.ChangeError) -> Error {
     }
 }
 
-/// Makes an empty database in `folder`, making the folder too if it isn't there. If the power goes partway, call this again.
-pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error } {
-    let made = try hemolith.store.create(folder, options.store)
+/// Makes an empty database in `folder`, making the folder too if it isn't there. If the power goes partway, call this again. It gets a random
+/// ID, unless `options.store.id` has one.
+pub fn create(folder: str, options: Options) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error } {
+    let id = options.store.id ?? { std.Uuid.v4() catch { _ => fail Error.NoRandomness } }
+    let made = try hemolith.store.create(folder, hemolith.store.Options { id: .Some(id), ..options.store.clone() })
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere { fail store_error(e) } }
-    let store = open_store(folder, options)?
+    let store = open_store(folder, options) catch {
+        // Then a file of someone else's is in the way.
+        Error.Store { error: .NotThere } => fail store_error(hemolith.store.Error.AlreadyThere),
+        e => fail e,
+    }
     defer store.close()
     let s = store.open_session() catch { e => fail store_error(e) }
     defer s.close()
     // The files can be there with nothing in them, if the power went during an earlier `create`.
     if is_set_up(s)? { fail store_error(hemolith.store.Error.AlreadyThere) }
-    set_up(s)?
+    // An earlier `create` may have made the files, with an ID of its own.
+    set_up(s, store.id())?
 }
 
-priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs { std.sys.Fs } fails { Error } {
+priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let again = Replay.new()
     again.sorting = sorting_in(folder, options)
     let opened = try hemolith.store.open<hemolith.store.Error>(folder, options.store) { mut w, s, r => again.apply(mut w, s, r)? }
@@ -184,7 +191,7 @@ priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs 
 }
 
 /// Opens the database in `folder`. Everything that was ever said to be saved is there.
-pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random } fails { Error } {
+pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
     let store = open_store(folder, options)?
@@ -219,6 +226,8 @@ pub fn Database.stats(db: Database) -> hemolith.store.Stats { db.store.stats() }
 
 /// See [[hemolith.store.Store.tell_end]].
 pub fn Database.tell_end(db: Database) -> bool needs { std.sys.Fs } { db.store.tell_end() }
+/// What the person who runs this database should know about its disk, if there's something. See [[hemolith.store.Store.warning]].
+pub fn Database.warning(db: Database) -> Option<str> { db.store.warning() }
 
 /// See [[hemolith.store.Store.page_looks]].
 pub fn Database.page_looks(db: Database) -> (u64, u64) { db.store.page_looks() }

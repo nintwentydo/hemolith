@@ -2,7 +2,7 @@
 namespace hemolith.store
 
 test "odd: only one can open it at a time" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         let second = try open<Error>("/db", small(), again)
@@ -17,7 +17,7 @@ test "odd: only one can open it at a time" {
 }
 
 test "odd: what isn't there can't be opened" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         match (try open<Error>("/db", small(), again)) { .Ok(db) => { db.close(); assert false }, .Err(e) => assert e == Error.NotThere }
     }
 }
@@ -26,7 +26,7 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
     provide { std.sys.MemFs } {
         let finished: u64 = 0
         for at in 1u64..40 {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 Drive.set_faults(Faults { power: at })
                 let made = (try create("/db", small())).is_ok()
                 if made { finished += 1 }
@@ -34,7 +34,19 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
                 let opened = try open<Error>("/db", small(), again)
                 match move opened {
                     .Ok(db) => db.close(),
-                    .Err(e) => { assert !made && e == Error.NotThere; create("/db", small())?; let db = open<Error>("/db", small(), again)?; db.close() },
+                    .Err(e) => {
+                        assert !made && e == Error.NotThere
+                        // If the disk put nonsense in `data.new` before the start of it was safe, nobody can tell whose file it is. So a person
+                        // has to delete it.
+                        let left = if Drive.exists("/db/data.new") { Drive.bytes(Drive.find("data.new"), false) } else { Vec.new<u8>() }
+                        if (left.get(0) ?? 0) != 'H' && left.any({ b => b == NONSENSE }) {
+                            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+                            std.sys.Fs.remove("/db/data.new")?
+                        }
+                        create("/db", small())?
+                        let db = open<Error>("/db", small(), again)?
+                        db.close()
+                    },
                 }
             }
         }
@@ -43,8 +55,212 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
     }
 }
 
+/// The program is killed while it makes a database, but far enough on that somebody can open it. The next program saves something, and then
+/// the power goes. Nobody may lose that because the first one never got to its last flush.
+test "odd: a database that was only just made keeps its first save" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let opened: u64 = 0
+        for at in 1u64..40 {
+            // Only one or two of these are at the moment that matters, so each has to meet every kind of power cut.
+            for mix in 0u64..8 {
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                    Drive.set_faults(Faults { power: at })
+                    let _ = try create("/db", small())
+                    Drive.set_faults(Faults {})
+                    Drive.all_let_go()
+                    if !Drive.exists("/db/data") { continue }
+                    opened += 1
+                    {
+                        let db = open<Error>("/db", small(), again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        save(s, 1, "a", "first")?
+                    }
+                    Drive.cut((seed * 40 + at) * 8 + mix)
+                    let db = open<Error>("/db", small(), again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    assert value_of(s, 1, "a")? == .Some("first")
+                }
+            }
+        }
+        assert opened > 0
+    }
+}
+
+test "odd: a new database can lose either copy of its first root" {
+    for slot in 0u64..2 {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            create("/db", small())?
+            Drive.set_faults(Faults { unreadable: 2u64 << slot, unwritable: 2u64 << slot })
+            for i in 0u64..3 {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                if i > 0 { assert value_of(s, 1, "k")? == .Some("v${i - 1}") }
+                save(s, 1, "k", "v$i")?
+            }
+        }
+    }
+}
+
+/// Somebody may have a file with one of our names in the folder. That's their file, even if there's an empty `data.new` beside it.
+test "odd: making a database never touches a file that isn't its own" {
+    for (name, beside, zeros) in [("data", false, false), ("data.new", false, false), ("data.new", false, true), ("log0", false, false), ("log1", false, false), ("log0", true, false), ("log1", true, true), ("lock", false, false), ("lock", true, false)] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            let theirs = if zeros { Vec.filled<u8>(8, 0) } else { Vec.new<u8>() }
+            theirs.push_bytes(std.bytes.of_str("somebody's notes").view_of())
+            if beside { std.sys.Fs.close_quiet(std.sys.Fs.open("/db/data.new", .ReadWriteCreate)?) }
+            {
+                let file = std.sys.Fs.open("/db/$name", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, 0, theirs)?
+            }
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            for other in ["data", "data.new", "log0", "log1", "lock"] { assert Drive.exists("/db/$other") == (other == name || (beside && other == "data.new")) }
+            assert Drive.bytes(Drive.find(name), false).view_of() == theirs.view_of()
+        }
+    }
+}
+
+test "odd: a short lock that's somebody else's stays as it is" {
+    for text in ["mine", "1", "hemolith", "Hemoliti", "\n", "pid 1234"] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            {
+                let file = std.sys.Fs.open("/db/lock", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, 0, std.bytes.of_str(text).view_of())?
+            }
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            assert Drive.bytes(Drive.find("lock"), false).view_of() == std.bytes.of_str(text).view_of()
+        }
+    }
+}
+
+/// Somebody gave a real database this name, and part of it has gone bad since. What's left can still be worth something to them.
+test "odd: a damaged database that's called data.new stays as it is" {
+    let page = hemolith.pages.PAGE
+    // Its first page, or every root.
+    for (from, to) in [(0u64, page), (LAYOUT.slot_at(0), LAYOUT.slot_at(LAYOUT.slots))] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            create("/db", small())?
+            {
+                let db = open<Error>("/db", small(), again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                save(s, 1, "k", "v".repeat(3000))?
+                s.tidy()?
+            }
+            std.sys.Fs.rename("/db/data", "/db/data.new")?
+            // With these there, it would refuse anyway.
+            for log in ["log0", "log1"] { std.sys.Fs.remove("/db/$log")? }
+            {
+                let file = std.sys.Fs.open("/db/data.new", .ReadWrite)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, from, Vec.filled<u8>(to - from, 0).view_of())?
+            }
+            let before = Drive.bytes(Drive.find("data.new"), false)
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            assert Drive.bytes(Drive.find("data.new"), false).view_of() == before.view_of()
+        }
+    }
+}
+
+/// Somebody moved a database out of the way, and gave its file the one name that `create` replaces. Even one save makes it theirs.
+test "odd: making a database never replaces a real one that's called data.new" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "a", "first")?
+        }
+        std.sys.Fs.rename("/db/data", "/db/data.new")?
+        for _ in 0u64..2 {
+            let before = Drive.bytes(Drive.find("data.new"), false)
+            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+            assert Drive.bytes(Drive.find("data.new"), false).view_of() == before.view_of() && Drive.exists("/db/log0") && Drive.exists("/db/log1")
+            // Without the rest of its pages, it's no longer than a new one. But the roots still say that something was saved.
+            let file = std.sys.Fs.open("/db/data.new", .ReadWrite)?
+            defer std.sys.Fs.close_quiet(move file)
+            std.sys.Fs.truncate(file, FIRST * hemolith.pages.PAGE)?
+        }
+    }
+    // One that's empty, or that only has zeros in it, is what a power cut leaves.
+    for len in [0u64, 100, FIRST * hemolith.pages.PAGE] {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            {
+                let file = std.sys.Fs.open("/db/data.new", .ReadWriteCreate)?
+                defer std.sys.Fs.close_quiet(move file)
+                let _ = std.sys.Fs.write_at(file, 0, Vec.filled<u8>(len, 0).view_of())?
+            }
+            create("/db", small())?
+            let db = open<Error>("/db", small(), again)?
+            db.close()
+        }
+    }
+}
+
+/// Makes a file for each folder that's flushed, with the folder's name in it. Flushing the ones in `fails` doesn't work.
+priv layer NotesFolders(fails: Vec<str>, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        for name in ["/", "/a", "/a/b", "/a/b/c"] {
+            if dir != std.path.OsPath.from_str(name) { continue }
+            if fails.any({ f => f == name }) { fail std.sys.io(kind, "flush of $name") }
+            std.sys.Fs.write("/flushed${name.replace("/", "-")}", Vec.new<u8>())?
+        }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+/// A new folder's name is kept in the one above it, and flushing the new one doesn't save that.
+test "odd: the folders above a new database are flushed too" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, NotesFolders([], .Denied) } {
+        create("/a/b/c", small())?
+        for name in ["-", "-a", "-a-b", "-a-b-c"] { assert std.sys.Fs.exists("/flushed$name")? }
+    }
+    // If this made the folder, its name has to be safe. One that was there already may be in a folder that we're not allowed to open, or that
+    // can't be flushed at all.
+    for kind in [std.sys.IoKind.Denied, .NotPermitted, .Invalid] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, NotesFolders(["/a"], kind) } {
+            assert (try create("/a/b/c", small())) is .Err(.Disk { .. })
+            create("/a/b/c", small())?
+        }
+    }
+    // But a disk that fails is never fine.
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, NotesFolders(["/a"], .Other { code: 5 }) } {
+        for _ in 0u64..2 { assert (try create("/a/b/c", small())) is .Err(.Disk { .. }) }
+    }
+}
+
+/// An older version's file has its root slots somewhere else. This refuses it, says what to do, and changes nothing in it.
+test "odd: a file from an older version is refused, with a word on what to do" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        create("/db", small())?
+        let old: Vec<u8> = []
+        old.push_bytes(std.bytes.of_str("Hemolith").view_of())
+        for n in [1u32, hemolith.pages.PAGE.to_u32()] { old.push_u32_le(n) }
+        old.resize_u8(32, 0)
+        old.push_u32_le(std.hash.crc32(old.view_of()))
+        old.resize_u8(20 * hemolith.pages.PAGE, 0)
+        std.sys.Fs.write("/db/data", old.clone())?
+        for _ in 0u64..2 {
+            let opened = try open<Error>("/db", small(), again)
+            match move opened { .Ok(db) => { db.close(); assert false }, .Err(e) => assert "$e".contains("Export it with the version that made it") }
+            assert std.sys.Fs.read("/db/data")? == old
+        }
+    }
+}
+
 test "odd: a write too big for its memory is refused, and changes nothing" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -66,7 +282,7 @@ test "odd: a write too big for its memory is refused, and changes nothing" {
 
 /// Both writes fit on their own. Replaying them together must not count as one write that's too big.
 test "odd: writes that fitted when they were saved always come back" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let big = "x".repeat(3000)
         {
@@ -105,7 +321,7 @@ priv fn many_again(mut w: Write, s: Session, r: hemolith.log.Record) needs { std
 }
 
 test "odd: a write can't be used with another database" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -124,8 +340,49 @@ test "odd: a write can't be used with another database" {
     }
 }
 
+/// Every file of a database, one after the other.
+priv fn all_files(folder: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let all: Vec<Vec<u8>> = []
+    for name in ["data", "log0", "log1", "lock"] { all.push(std.sys.Fs.read("$folder/$name")?) }
+    all
+}
+
+test "odd: a data file from another database is refused before anything is changed" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        let ids = [std.Uuid { hi: 0x0102_0304_0506_0708, lo: 0x090a_0b0c_0d0e_0f10 }, std.Uuid { hi: 0x0102_0304_0506_0708, lo: 0x090a_0b0c_0d0e_0f11 }]
+        for i in 0u64..2 {
+            let own = Options { id: .Some(ids[i]), ..small() }
+            create("/$i", own)?
+            // Both have a save that's only in the log.
+            let db = open<Error>("/$i", own, again)?
+            defer db.close()
+            assert db.id() == ids[i]
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "who", "$i")?
+        }
+        // In the order that people write them in, so that they can be found with any tool.
+        assert std.sys.Fs.read("/0/data")?.view_of()[16..32] == [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
+        let own = Options { id: .Some(ids[0]), ..small() }
+        let right = std.sys.Fs.read("/0/data")?
+        std.sys.Fs.write("/0/data", std.sys.Fs.read("/1/data")?)?
+        let before = all_files("/0")?
+        for _ in 0u64..2 { assert refused(try open<Error>("/0", own, again)) == .Some(Error.WrongDataFile) }
+        assert all_files("/0")? == before
+        std.sys.Fs.write("/0/data", right)?
+        for options in [own, small()] {
+            let db = open<Error>("/0", options, again)?
+            defer db.close()
+            assert db.id() == ids[0]
+            let s = db.open_session()?
+            defer s.close()
+            assert value_of(s, 1, "who")? == .Some("0")
+        }
+    }
+}
+
 test "odd: a refused key or value doesn't end the write" {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -146,7 +403,7 @@ test "odd: a cache bigger than the memory there is gets refused" {
         std.sys.Fs.make_dir_all("/proc")?
         std.sys.Fs.make_dir_all("/sys/fs/cgroup")?
         std.sys.Fs.write("/proc/meminfo", std.bytes.of_str("MemFree:  1 kB\nMemTotal:       9000 kB\nBuffers: 5 kB\n"))?
-        provide { DriveState, DiskFs } {
+        provide { DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             // The computer has 9,216,000 bytes, and `small` uses 8,388,608 of them.
             open<Error>("/db", small(), again)?.close()
@@ -232,7 +489,7 @@ priv fn refused(move r: Result<Store, Error>) -> Option<Error> needs { std.sys.F
 test "odd: the smallest and biggest limits still open" {
     for options in [Options { write_bytes: 0, ..small() }, Options { write_bytes: 8192, ..small() }, Options { burst: 0, ..small() }, Options { step: 0, ..small() }, Options { log_limit: 0, ..small() },
         Options { write_bytes: std.u64.MAX, burst: std.u64.MAX, log_limit: std.u64.MAX, ..small() }] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", options)?
             for i in 0u64..3 {
                 let db = open<Error>("/db", options, again)?
@@ -245,7 +502,7 @@ test "odd: the smallest and biggest limits still open" {
     }
     // Nobody can have this many sessions or this much disk, so these are refused and don't stop the program.
     for options in [Options { sessions: std.u64.MAX, ..small() }, Options { step: std.u64.MAX, ..small() }, Options { kept_back: std.u64.MAX, ..small() }] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             Drive.set_faults(Faults { room: 4_000_000 })
             match (try open<Error>("/db", options, again)) {
@@ -259,7 +516,7 @@ test "odd: the smallest and biggest limits still open" {
 /// It's refused before anything else happens, so the file doesn't grow, and a full disk doesn't matter either.
 test "odd: a load refuses a key or value that's too long, and carries on" {
     for (full, long_key) in [(true, true), (true, false), (false, true), (false, false)] {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             let db = open<Error>("/db", small(), again)?
             defer db.close()
