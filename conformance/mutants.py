@@ -574,6 +574,99 @@ MISTAKES = [
     ("an ID can be read before one of its tables is made", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)\n", ""),
 ]
 
+# Reads and lists that do two of their steps in the wrong order. Each mistake swaps the usual code for STAGES, which does the
+# steps in whatever order it's given. In the right order it passes every question (test_generate.py checks some of them).
+STEPS = "where", "group", "having", "columns", "distinct", "order", "offset", "limit"
+FEWER = tuple(s for s in STEPS if s not in ("group", "having"))     # what a list has, and a read with no totals
+STAGES = '''
+        def in_stages(groups, plan, columns, distinct, total=False, having=None, one=lambda f: f.out):
+            stages, done = STAGES_HERE if total == GROUPED else STAGES_ELSEWHERE, set()
+
+            def out(f):
+                if id(f) not in done:
+                    done.add(id(f))
+                    f.out = [self.value(c, f) for c in columns]
+                return tuple(f.out)
+
+            def only(test):
+                return [kept for g in groups if (kept := [f for f in g if test(f)])]
+
+            def key(node):
+                return lambda f: (isinstance(node, Heading) and out(f), self.value(node, f))[1]
+
+            for stage in stages:
+                flat, seen = [f for g in groups for f in g], set()
+                if stage == "where" and plan.where:
+                    groups = only(lambda f: self.value(plan.where, f) is True)
+                elif stage == "group" and total:
+                    groups = [self.gather(plan, flat)]
+                elif stage == "having" and having:
+                    groups = only(lambda f: self.value(having, f) is True)
+                elif stage == "columns":
+                    groups = only(lambda f: out(f) is not None)
+                elif stage == "distinct" and distinct:
+                    groups = only(lambda f: not (out(f) in seen or seen.add(out(f))))
+                elif stage == "order" and plan.order:
+                    groups = rank(flat, [(key(n), down) for n, down in plan.order])
+                    if getattr(plan, "oldest", False):
+                        groups = [[f] for g in groups for f in g]
+                elif stage == "offset" and stages[-2:] == ("offset", "limit"):
+                    break       # Nothing comes after these two, so cut() can do them and keep the ties.
+                elif stage == "offset" and plan.offset:
+                    groups = [[f] for f in flat[plan.offset:]]
+                elif stage == "limit" and plan.limit is not None:
+                    groups = [[f] for f in flat[:plan.limit]]
+            cuts = (plan.limit, plan.offset) if stages[-2:] == ("offset", "limit") else (None, 0)
+            return cut([[one(f) for f in g] for g in groups], *cuts)
+'''
+
+
+def in_stages(kind, stages):
+    """The mistake that does the steps of a "plain read", a "grouped read" or a "list" in this order, without its name."""
+    grouped = kind == "grouped read"
+    body = STAGES.replace("STAGES_HERE", repr(tuple(stages))).replace("STAGES_ELSEWHERE", repr(STEPS)).replace("GROUPED", repr(grouped))
+    if kind == "list":
+        old = "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n"
+        return "evaluate.py", old, body + (
+            "        if node.function == \"list\":\n"
+            "            groups = [[f] for f in frames] if isinstance(node.source, Get) else [frames] if frames else []\n"
+            "            return in_stages(groups, node, node.args, node.how, one=lambda f: f.out[0] if len(node.args) == 1 else tuple(f.out))\n") + old
+    old = "        frames = [Frame({0: row}) for row in source]\n"
+    return "evaluate.py", old, old + body + (
+        "        return Answer(plan.headings, tuple(c.type for c in plan.columns),\n"
+        "                      in_stages([frames] if frames else [], plan, plan.columns, plan.distinct, bool(plan.total), plan.having))\n")
+
+
+# Swaps that change nothing, so no question could notice them.
+SAME = {
+    "distinct before columns": "it has to work the columns out to compare them",
+    "order before columns": "both look at every row, and any-one-error allows either error",
+    "columns after order": "both look at every row, and any-one-error allows either error",
+    "order before distinct": "with distinct, a sort key has to be one of the columns, so rows that repeat are together",
+}
+
+
+def possible(stages):
+    """Groups are made from the rows that where keeps, and everything that can read a total needs them."""
+    before = stages[:stages.index("group")] if "group" in stages else ()
+    return "group" not in stages or "where" in before and set(before) <= {"where", "offset", "limit"}
+
+
+def swaps(kind):
+    """Every pair of steps the wrong way round: the later one moved up, then the earlier one moved down if that's different."""
+    steps = STEPS if kind == "grouped read" else FEWER
+    for i, first in enumerate(steps):
+        for j in range(i + 1, len(steps)):
+            up = *steps[:i], steps[j], *steps[i:j], *steps[j + 1:]
+            down = *steps[:i], *steps[i + 1:j + 1], first, *steps[j + 1:]
+            yield f"{steps[j]} before {first}", up
+            if down != up:
+                yield f"{first} after {steps[j]}", down
+
+
+MISTAKES += [(f"in a {kind}, {name}", *in_stages(kind, stages)) for kind in ("plain read", "grouped read", "list")
+             for name, stages in swaps(kind) if name not in SAME and possible(stages)]
+
 
 def plant(folder, file, old, new):
     """Copies the reference into a folder and makes one mistake in it. Gives the command that runs it."""

@@ -627,6 +627,16 @@ class Mutants(unittest.TestCase):
         self.assertIn("generate.py broke", broken)
         self.assertEqual(caught, [])
 
+    def test_steps_in_the_right_order_pass(self):
+        """If the planted steps were wrong before any swap, a question that notices a swap would prove nothing."""
+        questions = [q for q in Reader(mutants.HERE).read_all()[0] if Path(q.file).name[:2] in ("07", "08", "09", "21")]
+        self.assertGreater(len(questions), 100)
+        options = SimpleNamespace(timeout=20, with_generator=False)
+        for kind in ("plain read", "grouped read", "list"):
+            with self.subTest(kind):
+                right = "steps in the right order", *mutants.in_stages(kind, mutants.STEPS if kind == "grouped read" else mutants.FEWER)
+                self.assertEqual(mutants.try_mistake(right, questions, options), (None, []))
+
     def test_a_late_reply_only_counts_if_it_stays_late(self):
         questions, _ = Reader(mutants.HERE).read_all()
         questions = [q for q in questions if q.title == "Limit and offset"]
