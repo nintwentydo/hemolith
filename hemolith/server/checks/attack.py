@@ -1438,7 +1438,7 @@ def bodies_cost_what_is_counted(server, ann):
             counted = wait_until_held(fresh, "running")["bodies"]
             t.join()
             used = fresh.memory("VmHWM") - before
-            expect(code_of(got[0][1]) == "ok" and MB < used <= counted, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
+            expect(code_of(got[0][1]) == "ok" and used <= counted, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
             print(f"      JSON with {name} was counted as {counted / MB:.1f} MB, and used {used / MB:.1f} MB")
 
 

@@ -70,6 +70,9 @@ priv fn set_limit(limit: i32, value: i32) -> i32 needs { Malloc } { if std.os.li
 /// [[trim]] runs at most this often.
 priv const TRIM_PAUSE_NS: u64 = 1_000_000_000
 
+/// Notes that something was freed, for [[trim]]. It looks first, so that threads don't take turns to write what's there already.
+priv fn note_freed(shared: Shared) { if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) } }
+
 /// Gives freed memory back to the machine, if a request has ended since the last time. The limits above only give back what's at the
 /// end of a pool, and one small piece that's still in use can keep tens of megabytes in front of it. Those go back here, a whole
 /// page (4 KB) at a time, so a few small pieces always stay. What's at the end of a pool stays too, unless it's the main one.
