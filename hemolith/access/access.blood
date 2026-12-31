@@ -494,6 +494,9 @@ priv fn Allowed.allowed_on(a: Allowed, table: u32) -> u8 {
     match a.tables.get_view(i) { .Some(t) if t.table == table => t.allowed, _ => 0 }
 }
 
+/// The number of the database that this is about.
+pub fn Allowed.database_number(a: Allowed) -> u32 { a.database }
+
 /// Whether it may do anything at all here, exporting included. A database where it can't should look as if
 /// it isn't there.
 ///

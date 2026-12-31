@@ -6,19 +6,26 @@ priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell ne
     let fixed = node.reads == NOTHING
     if fixed { if r.known[number.to_u64()] is .Some(cell) { return cell } }
     let s: view Small = p.smalls[number.to_u64()]
-    let found = match s.work {
-        .Exists => exists_answer(p, mut r, s)?,
-        .One => one_answer(p, mut r, s, node.at)?,
-        .CountRows => count_answer(p, mut r, s)?,
-        .List => list_answer(p, mut r, s)?,
-        .Total { what, kind, places } => added_answer(p, mut r, s, what, kind, places, node.at)?,
-    }
+    let turns = first_turn(p, mut r, s.body)
+    let result = try small_once(p, mut r, s, node.at)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try small_once(p, mut r, s, node.at) }
+    let found = result?
     if fixed {
         let kept = keep(p, mut r, found, .Known)?
         r.known[number.to_u64()] = .Some(kept)
         return kept
     }
     found
+}
+
+priv fn small_once(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    match s.work {
+        .Exists => exists_answer(p, mut r, s)?,
+        .One => one_answer(p, mut r, s, at)?,
+        .CountRows => count_answer(p, mut r, s)?,
+        .List => list_answer(p, mut r, s)?,
+        .Total { what, kind, places } => added_answer(p, mut r, s, what, kind, places, at)?,
+    }
 }
 
 priv fn exists_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
@@ -99,7 +106,8 @@ priv fn add_value(mut a: Adder, p: Plan, mut r: Runner, value: u32) needs { Rows
         return
     }
     let before = mark(r)
-    let found = try eval(p, mut r, value)
+    // Counting only has to tell them apart.
+    let found = if a.what is .Count { try loose(p, mut r, value) } else { try eval(p, mut r, value) }
     match found {
         .Ok(cell) => add_cell(mut a, p, mut r, cell)?,
         .Err(_) => a.failed = .Some(hold_back(mut r, before)?),
@@ -117,7 +125,8 @@ priv enum Phase { Values, Order, Neither }
 priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[s.body.to_u64()]
     let from = mark(r)
-    let sorted = l.way is .ByIndex(IndexWay { sorted: true, .. })
+    start(p, mut r, s.body)?
+    let (sorted, leading) = order_given(p, r, s.body)
     let order: [SortKey] = if sorted { s.order[0..0] } else { s.order }
     let safe = l.all_safe
     for i in 0..s.args.len() { if p.nodes[s.args[i].to_u64()].can_fail { safe = false } }
@@ -126,12 +135,45 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
     let refused: Phase = .Neither
     let why: Option<Error> = .None
     let row: Vec<Cell> = []
-    start(p, mut r, s.body)?
+    let done: Vec<bool> = []
     if safe && order.is_empty() && s.limit.is_some() { expect(p, mut r, s.body, k.most) }
-    while !(safe && order.is_empty() && k.count >= k.most) {
-        if !next(p, mut r, s.body)? { break }
+    // Only the row after the last one that's wanted can say that the rest aren't.
+    if leading > 0 && s.lazy { expect(p, mut r, s.body, k.most.saturating_add(1)) }
+    may_give_up(p, mut r, s.body)
+    while !(safe && k.count >= k.most && (order.is_empty() || k.most == 0 && s.lazy)) {
+        if !next(p, mut r, s.body)? {
+            if !gave_up(r, s.body) { break }
+            // The index was no help, so it looks at every row instead, and sorts them.
+            scan_instead(p, mut r, s.body)
+            let_go(mut r, seen_weight(seen) + keeper_weight(k))
+            seen = new_seen()
+            order = s.order
+            leading = 0
+            k = new_keeper(s.args.len(), order.len(), s.limit, s.offset)
+            refused = .Neither
+            why = .None
+            release(mut r, from)
+            continue
+        }
         if refused is .Values { continue }
         let before = mark(r)
+        if s.lazy && !order.is_empty() {
+            match rank(k, p, mut r, order, s.args, leading, mut row, mut done)? {
+                .Past => {
+                    release(mut r, before)
+                    if leave_list(mut r, s.body) { continue }
+                    break
+                },
+                .Unwanted => {
+                    release(mut r, before)
+                    continue
+                },
+                .Wanted => {},
+            }
+            finish_row(p, mut r, s.args, mut row, done)?
+            keep_row(mut k, p, mut r, order, row, .Short, from)?
+            continue
+        }
         row.clear()
         if (try eval_all(p, mut r, s.args, mut row)) is .Err(_) {
             why = .Some(hold_back(mut r, before)?)
@@ -175,6 +217,10 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
 
 priv fn eval_all(p: Plan, mut r: Runner, nodes: [u32], mut out: Vec<Cell>) needs { Rows, std.sys.Clock } fails { Stop } {
     for i in 0..nodes.len() { out.push(eval(p, mut r, nodes[i])?) }
+}
+
+priv fn loose_all(p: Plan, mut r: Runner, nodes: [u32], mut out: Vec<Cell>) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..nodes.len() { out.push(loose(p, mut r, nodes[i])?) }
 }
 
 priv fn eval_keys(p: Plan, mut r: Runner, order: [SortKey], mut out: Vec<Cell>) needs { Rows, std.sys.Clock } fails { Stop } {

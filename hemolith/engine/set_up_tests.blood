@@ -28,3 +28,28 @@ test "setting up: every folder that has a new one in it is flushed, however many
         }
     }
 }
+
+/// A disk that fails to flush one folder.
+priv layer Failing(folder: str, kind: std.sys.IoKind): std.sys.Fs needs { std.sys.Fs } {
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } {
+        if dir.to_str_lossy() == folder { fail std.sys.IoError { kind, path: "" } }
+        std.sys.Fs.sync_dir_os(dir)?
+    }
+    ..
+}
+
+test "setting up: a folder further up that can't be flushed stops it, unless that folder is someone else's" {
+    for (above, is_own) in [("/a/b", true), ("/a", false), ("/", false)] {
+        for (kind, is_fine) in [(std.sys.IoKind.Other { code: std.os.EIO }, false), (.Other { code: std.os.ENOSPC }, false), (.Denied, !is_own), (.NotPermitted, !is_own), (.Invalid, !is_own)] {
+            provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let made = provide { Failing(above, kind) } { try set_up("/a/b") }
+                // It has to say so again when it's opened, or a second try would look as if all is well.
+                let opened = provide { Failing(above, kind) } { match move (try open("/a/b", Options {})) { .Ok(e) => { e.close(); true }, .Err(_) => false } }
+                if (made is .Ok) != is_fine || opened != is_fine { let _ = dbg((above.clone(), kind, made is .Ok, opened)); assert false }
+                // Nothing is broken by it. Once the disk works again, so does the server.
+                set_up("/a/b")?
+                open("/a/b", Options {})?.close()
+            }
+        }
+    }
+}

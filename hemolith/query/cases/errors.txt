@@ -211,6 +211,11 @@ bad_limit	select a from paths(T, ‹0›)
 bad_limit	select a from paths(T, ‹n›)	
 bad_function_use	select a from paths(‹T›)	T, ...
 bad_function_use	select a from cheapest(‹T›)	T, ...
+bad_function_use	select a from paths(T, 1‹, 3›)		one number, and finds routes with exactly that many
+bad_function_use	select a from paths(T, $a‹, $b›) where c		one number, and finds routes with exactly that many
+bad_function_use	select a from reachable(T‹, 3›)		where hops <= 3
+bad_function_use	select a from reachable(T‹, $n›) order by a		where hops <= $n
+bad_function_use	select a from shortest(T‹, 3›)		where hops <= 3
 not_supported	select a from reachable(T ‹where› b)	
 not_supported	select a from shortest(T ‹where› b)	
 not_supported	select a from paths(T, 2 ‹where› b)	
