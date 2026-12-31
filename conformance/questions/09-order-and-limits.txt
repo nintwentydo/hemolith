@@ -401,6 +401,58 @@ reading: errors-before-limit
 select 100 / cost as x from Shipment where cost < 600 order by cost limit 2 offset 1
 --- refuse divide_by_zero
 
+=== where looks at every row, whatever the limit
+why: Shipment 7 costs 0, and it comes last by number. All the others match, so shipment 1 alone would fill the limit. Checking the cost first means 7 is never divided.
+reading: errors-before-limit, left-to-right
+--- ask
+select number from Shipment where 0 / cost = 0 order by number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 limit 1
+--- refuse divide_by_zero
+--- ask
+select count(*) as n from Shipment where 0 / cost = 0 limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where cost > 0 and 0 / cost = 0 order by number limit 1
+--- answer
+{"number": "int"}
+[1]
+
+=== Columns, groups and sorting come before the limit
+why: Shipment 7 costs 0, and nothing wants it: the limit is 0, or it comes last. Every shipment has a number of its own, so each is a group by itself.
+reading: errors-before-limit
+--- ask
+select 0 / cost as x from Shipment limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment order by 0 / cost limit 0
+--- refuse divide_by_zero
+--- ask
+select distinct 0 / cost as x from Shipment limit 1
+--- refuse divide_by_zero
+--- ask
+select number, 0 / sum(cost) as x from Shipment group by number order by number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment group by number having 0 / sum(cost) = 0 order by number limit 1
+--- refuse divide_by_zero
+
+=== One row is still sorted
+why: Only shipment 7 is left, and it costs 0. If its sort key were skipped, the request would start to fail when a second row turned up. Shipment 1 costs 500, and 0 / 500 is 0.
+reading: errors-before-limit
+--- ask
+select number from Shipment where number = 7 order by 0 / cost
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment where number = 7 order by 0 / cost) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where number = 1 order by 0 / cost
+--- answer
+{"number": "int"}
+[1]
+
 === Rows that where drops can't fail
 why: Shipment 7 is gone before the division. 1100 / 1100 is 1.
 --- ask

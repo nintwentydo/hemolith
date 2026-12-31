@@ -627,6 +627,16 @@ class Mutants(unittest.TestCase):
         self.assertIn("generate.py broke", broken)
         self.assertEqual(caught, [])
 
+    def test_a_late_reply_only_counts_if_it_stays_late(self):
+        questions, _ = Reader(mutants.HERE).read_all()
+        questions = [q for q in questions if q.title == "Limit and offset"]
+        options = SimpleNamespace(timeout=1, with_generator=False)
+        def sleepy(seconds):
+            return ("replies come late", "evaluate.py", "    def read(self, plan):\n",
+                    f"    def read(self, plan):\n        if plan.limit is not None:\n            __import__('time').sleep({seconds})\n")
+        self.assertEqual(mutants.try_mistake(sleepy(1.5), questions, options), (None, []))
+        self.assertEqual(mutants.try_mistake(sleepy(60), questions, options), (None, ["Limit and offset"]))
+
     def test_every_mistake_can_still_be_planted(self):
         reference = Path(mutants.__file__).with_name("reference")
         for name, file, old, new in mutants.MISTAKES:

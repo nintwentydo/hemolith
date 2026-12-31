@@ -18,7 +18,7 @@ if __package__ in (None, ""):
 
 from conformance.reader import Reader  # noqa: E402
 from conformance.run import HERE, ask_all  # noqa: E402
-from conformance.targets import Program  # noqa: E402
+from conformance.targets import LATE, Program  # noqa: E402
 
 # (what the mistake is, the file, the exact text, what replaces it)
 MISTAKES = [
@@ -44,8 +44,9 @@ MISTAKES = [
     ("a dot can follow any function", "text.py", "isinstance(value, Call) and value.name == \"one\"):", "isinstance(value, Call)):"),
     ("a dot can't follow brackets", "text.py", "        at, value = self.now.at, self.simple()\n", "        at, value = self.now.at, self.simple()\n        if self.now.word == \".\" and self.tokens[self.pos - 1].word == \")\" and not isinstance(value, Call):\n            self.fail(\"A dot can't follow brackets.\")\n"),
     ("a small table can be in brackets", "text.py", "        source = source or self.small_table()\n", "        source = source or (self.dots() if self.now.word == \"(\" else self.small_table())\n"),
-    ("exists takes the small tables of one(…)", "text.py", "        source = source or self.small_table()\n",
-     "        source = source or (self.dots() if self.now.word == \"one\" and self.ahead().word == \"(\" else self.small_table())\n"),
+    ("exists takes the small tables of one(…)", "text.py", "        source = source or self.small_table()\n        base = source\n",
+     "        loose = not source and self.now.word == \"one\" and self.ahead().word == \"(\"\n"
+     "        source = source or (self.dots() if loose else self.small_table())\n        base = Name(source.at, source.end, \"\") if loose else source\n"),
     ("a quoted name is a table", "text.py", "        name = self.name(\"a table or a small table\")\n        value = Name(name.at, name.end, name.text)",
      "        name = self.take() if self.now.kind == \"text\" else self.name(\"a table or a small table\")\n"
      "        value = Name(name.at, name.end, name.text.strip(\"'\"))"),
@@ -247,6 +248,28 @@ MISTAKES = [
      "            for tied in rank(frames, self.keys(node.order)):\n                kept += tied if at < node.offset + node.limit else []\n"
      "                at += len(tied)\n            frames = [f for f in frames if f in kept]\n"
      "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
+    ("where stops at the limit when an index gives the whole order", "evaluate.py", "            frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:",
+     "            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            if plan.limit and len(order) < 2 and all(isinstance(n, Get) for n in (*plan.columns, *(n for n, _ in order))) and not (plan.total or plan.distinct):\n                rows, frames = [f for tied in rank(frames, self.keys(order)) for f in tied], []\n                for f in rows:\n                    if len(frames) < plan.offset + plan.limit and self.value(plan.where, f) is True:\n                        frames.append(f)\n            else:\n                frames = [f for f in frames if self.value(plan.where, f) is True]\n        if plan.total:"),
+    ("a limit of 0 skips the columns and the sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        if plan.limit == 0:\n            frames = []\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("one row isn't sorted", "evaluate.py", "        groups = [[f.out for f in g] for g in rank(frames, self.keys(plan.order))]",
+     "        groups = [[f.out for f in g] for g in ([frames] if len(frames) == 1 else rank(frames, self.keys(plan.order)))]"),
+    ("select distinct stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        if plan.distinct and plan.limit is not None and not plan.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(c, f) for c in plan.columns]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < plan.offset + plan.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("having stops at the limit", "evaluate.py", "            frames = [f for f in frames if self.value(plan.having, f) is True]\n        for f in frames:",
+     "            order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n            early = plan.limit is not None and not plan.distinct and all(isinstance(n, Get) for n, _ in order)\n            groups, frames = [f for tied in (rank(frames, self.keys(order)) if early else [frames]) for f in tied], []\n            for f in groups:\n                if not early or len(frames) < plan.offset + plan.limit:\n                    frames += [f] if self.value(plan.having, f) is True else []\n        for f in frames:"),
+    ("columns stop at the limit for groups", "evaluate.py", "        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]",
+     "        order = [(plan.columns[n.index] if isinstance(n, Heading) else n, down) for n, down in plan.order]\n        if plan.group and plan.limit is not None and order and all(isinstance(n, Get) for n, _ in order) and not plan.distinct:\n            frames = [f for tied in rank(frames, self.keys(order)) for f in tied][:plan.offset + plan.limit]\n        for f in frames:\n            f.out = [self.value(c, f) for c in plan.columns]"),
+    ("a total with a limit of 0 looks at no rows", "evaluate.py", "        if plan.where:\n            frames = [f for f in frames if self.value(plan.where, f) is True]",
+     "        if plan.limit == 0 and plan.total and not plan.group:\n            return Answer(plan.headings, tuple(c.type for c in plan.columns), cut([], 0, 0))\n        if plan.where:\n            frames = [f for f in frames if self.value(plan.where, f) is True]"),
+    ("where in a list stops at the limit", "evaluate.py", "        if node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match",
+     "        if node.where and node.function == \"list\" and node.limit and not node.how and all(isinstance(n, Get) for n in (*node.args, *(n for n, _ in node.order))):\n            rows, frames = [f for tied in rank(frames, self.keys(node.order)) for f in tied], []\n            for f in rows:\n                if len(frames) < node.offset + node.limit and self.value(node.where, f) is True:\n                    frames.append(f)\n        elif node.where:\n            frames = [f for f in frames if self.value(node.where, f) is True]\n        match"),
+    ("a list with a limit of 0 skips its values and its sort", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
+     "        if node.limit == 0:\n            return cut([], 0, 0)\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
+    ("a list of one row isn't sorted", "evaluate.py", "        if node.order:\n            groups = rank(frames, self.keys(node.order))",
+     "        if node.order:\n            groups = [frames] if len(frames) == 1 else rank(frames, self.keys(node.order))"),
+    ("list(distinct …) stops at the limit", "evaluate.py", "        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]",
+     "        if node.how and node.limit is not None and not node.order:\n            some = []\n            for f in frames:\n                try:\n                    f.out = [self.value(a, f) for a in node.args]\n                    some.append(f)\n                except Refused:\n                    if len(self.different(some)) < node.offset + node.limit:\n                        raise\n            frames = some\n        for f in frames:\n            f.out = [self.value(a, f) for a in node.args]"),
     ("distinct keeps every missing value", "evaluate.py", "seen.setdefault(tuple(f.out), f)", "seen.setdefault(tuple(f.out) if None not in f.out else id(f), f)"),
     ("select distinct keeps repeats", "evaluate.py", "if plan.distinct:", "if False:"),
     ("list(distinct …) keeps repeats", "evaluate.py", "        if node.how:\n            frames = self.different(frames)", "        pass"),
@@ -557,8 +580,11 @@ def try_mistake(mistake, questions, options):
         probe.stop()
         if broken:
             return f"the reference can't do anything with it in: {broken}", []
-        results = ask_all(questions, Program(command, options.timeout), patience=3)
-        caught = [q.title if q else "after the last question" for q, outcome, _ in results if outcome != "passed"]
+        failed = [r for r in ask_all(questions, Program(command, options.timeout), patience=3) if r[1] != "passed"]
+        if failed and all(any(late in text for late in LATE) for _, _, text in failed):
+            # A busy machine is late too. A program that really hangs is still late with six times as long.
+            failed = [r for r in ask_all(questions, Program(command, 6 * options.timeout), patience=1) if r[1] != "passed"]
+        caught = [q.title if q else "after the last question" for q, _, _ in failed]
         if not caught and options.with_generator:
             found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
                                     "--count", str(options.count), "--quiet"], capture_output=True, text=True)
