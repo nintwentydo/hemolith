@@ -82,6 +82,47 @@ test "a frame set aside for a read that failed comes back when its seat closes" 
     }
 }
 
+/// Misses a page, offers one without any words in its place, and says what's wrong with the cache while the seat is still open.
+priv fn keep_nothing(broken: Rule, file: view std.os.Fd) -> str needs { std.sys.Fs } fails { Error, std.NotFound, hemolith.pages.Error } {
+    // The pages that `seal_bytes` gives out are like that.
+    let space = hemolith.pages.Space.new(hemolith.pages.Layout {})
+    let w = hemolith.pages.Write.begin(hemolith.pages.Uncached { file }, hemolith.pages.EMPTY, 1)
+    w.put(1, [1], [2])?
+    let sealed = w.seal_bytes(mut space)?.sealed
+    let empty = sealed.pages[0].words.as_view()
+
+    let c = Cache.with_steps(Broken { rule: broken }, small(16, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let r = seat.reader(file)
+    for p in 100u32..103 {
+        let found = r.look(at(p, 1)) { _ => {} }
+        r.keep(at(p, 1), empty)
+        found = r.look(at(p, 1)) { _ => {} } || found
+        if found { return "found a page that was never there" }
+        r.keep(at(p, 1), empty)
+        let wrong = audit(c)
+        if wrong != "" { return wrong }
+    }
+    if c.stats().kept != 0 { return "kept a page that isn't there" }
+    // Every frame is still there for real pages.
+    let page = page_words(1, 1)?
+    for p in 1u32..=c.stats().frames.to_u32() { let _ = c.written(c.put(at(p, 1), page.as_view())?) }
+    if c.stats().pages != c.stats().frames { return "there's no room for as many pages as before" }
+    audit(c)
+}
+
+test "a page without words isn't kept, and the frame that was set aside for it comes back at once" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        assert keep_nothing(.None, file)? == ""
+        assert keep_nothing(.ReturnSpare, file)? == "a frame was lost"
+    }
+}
+
 test "a damaged page is never kept, and loads once it's mended" {
     provide { std.sys.MemFs } {
         let bytes = page_bytes(0, 1)
@@ -107,7 +148,7 @@ test "a damaged page is never kept, and loads once it's mended" {
     }
 }
 
-test "after a failed read, a seat won't keep a page that changed since, and a new seat will" {
+test "after a failed read, a seat won't keep a page that changed since, until it starts afresh, and a new seat will" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("/data", Vec.new<u8>())?
         let file = std.sys.Fs.open("/data", .Read)?
@@ -137,6 +178,18 @@ test "after a failed read, a seat won't keep a page that changed since, and a ne
         // Nobody missed this one, so it isn't taken on trust.
         r2.keep(at(5, 1), page.as_view())
         assert c.stats().kept == 2
+        c.forget(3)
+        for kept in [2u64, 3] {
+            if kept == 3 { first.start_afresh() }
+            assert !r.look(at(3, 1)) { _ => {} }
+            r.keep(at(3, 1), page.as_view())
+            assert c.stats().kept == kept
+        }
+        // It still minds a page that changes while it's being read.
+        assert !r.look(at(6, 1)) { _ => {} }
+        c.forget(6)
+        r.keep(at(6, 1), page.as_view())
+        assert c.stats().kept == 3
         assert audit(c) == ""
     }
 }

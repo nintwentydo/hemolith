@@ -229,7 +229,12 @@ test "a page that says it's newer than the write is refused" {
         let w = Write.begin(s, toy.names, 5)
         assert (try w.delete(1, [1u8])) == .Err(refused)
         let w = Write.begin(s, toy.names, 5)
-        assert (try w.clear(1)) == .Err(refused)
+        w.drop_tree(1)?
+        toy.space.newest = 4
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 5)
+        assert (try w.drop_newest(9)) == .Err(refused)
     }
 }
 

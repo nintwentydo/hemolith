@@ -50,7 +50,7 @@ order by first.number
 | [Changing data](changes.md) | Adding, changing and deleting, and sending a change again safely |
 | [Changing the structure](structure.md) | What you can change about a table after it's made |
 | [Users and roles](users.md) | Who can log in, and what they can do |
-| [The command-line tool](tool.md) | Sending requests by hand or from a script |
+| [The command-line tool](tool.md) | Sending requests and looking after users, by hand or from a script |
 | [The HTTP interface](http.md) | Requests, answers, types and limits, for writing a client |
 | [Error codes](errors.md) | Every code, and what to do about it |
 | [Running a server](server.md) | Settings, memory, disks, crashes, backups, and other computers |

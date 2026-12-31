@@ -84,7 +84,7 @@ test "copying half a page copies every word of that half, and touches nothing el
     for second in [false, true] {
         // A longer run of words, with the page in the middle, so that a word written past either end shows.
         let into = [std.sync.Atomic.new<u64>(i) for i in 0u64..WORDS * 3]
-        p.copy_half(second, into.view_of()[WORDS..WORDS * 2])
+        assert p.copy_half(second, into.view_of()[WORDS..WORDS * 2])
         let from = if second { WORDS + WORDS / 2 } else { WORDS }
         for i in 0u64..WORDS * 3 {
             let copied = i >= from && i < from + WORDS / 2
@@ -99,4 +99,40 @@ test "only a whole page makes a view" {
     let words = [std.sync.Atomic.new<u64>(0) for _ in 0u64..WORDS + 1]
     assert PageView.over(words).is_none()
     assert PageView.over(words.view_of()[1..]).is_some()
+}
+
+test "a page that isn't whole says no to everything, and nothing is copied" {
+    // `PageView.over` won't make one of these, but the pages from `Write.seal_bytes` have no words at all.
+    for count in [0u64, 1, WORDS / 2, WORDS - 1] {
+        let page = PageWords { words: [std.sync.Atomic.new<u64>(i) for i in 0u64..count] }
+        let p = page.as_view()
+        assert !PageSource.is_whole(p)
+        let out: Vec<u8> = [7u8]
+        for at in [0u64, 1, 7, 8, 13, PAGE / 2, PAGE - 8, PAGE - 1, PAGE, PAGE + 1, std.u64.MAX] {
+            for len in [0u64, 1, 7, 8, 9, 64, PAGE / 2, PAGE - 1, PAGE, std.u64.MAX] {
+                assert !p.holds(at, len)
+                assert !p.copy_out(at, len, mut out)
+                assert p.cmp(at, len, [0u8, 1]).is_none()
+            }
+            if at >= count * 8 { assert p.word(at / 8).is_none() && p.u8(at).is_none() && p.u16(at).is_none() && p.u32(at).is_none() && p.u64(at).is_none() && p.u64_be(at).is_none() }
+        }
+        assert out == [7u8]
+        let into = [std.sync.Atomic.new<u64>(i) for i in 0u64..WORDS]
+        for second in [false, true] { assert !p.copy_half(second, into) }
+        for i in 0u64..WORDS { assert into[i].load(.Relaxed) == i }
+        assert !p.copy_page(mut out) && out.is_empty()
+    }
+}
+
+test "half a page is only copied to somewhere with room for a whole one" {
+    let bytes = Vec.filled<u8>(PAGE, 9)
+    let page = PageWords.from_bytes(bytes).get()?
+    for count in [0u64, WORDS / 2, WORDS - 1, WORDS + 1] {
+        let into = [std.sync.Atomic.new<u64>(i) for i in 0u64..count]
+        for second in [false, true] {
+            assert !page.as_view().copy_half(second, into)
+            assert !PageSource.copy_half(PageBytes.over(bytes).get()?, second, into)
+        }
+        for i in 0u64..count { assert into[i].load(.Relaxed) == i }
+    }
 }

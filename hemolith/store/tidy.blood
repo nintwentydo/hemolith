@@ -96,6 +96,9 @@ fn Core.make_room(s: Core, top: u64, spare: u64) needs { std.sys.Fs } fails { Er
             s.with_desk { mut d => d.room = to; d.unflushed += to - have }
             return
         }
+        // Where nobody tested it, Linux may be telling about pages that were written before this, and nothing can build on those then. The
+        // log doesn't need this, because it flushes everything before it grows.
+        if is_full(e.kind) && s.warning.is_some() { s.stop(); fail Error.DiskFull }
         // Give back what this took, so that the log can have it. Nobody has used anything past the old end.
         let cut = try std.sys.Fs.truncate(s.data, have * hemolith.pages.PAGE)
         if !is_full(e.kind) || cut.is_err() { s.stop(); fail Error.Stopped }
@@ -239,14 +242,20 @@ priv fn start_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { st
 priv fn begin_tidy(s: Session, log: hemolith.log.Log) -> Option<Tidy> needs { std.sys.Fs } fails { Error } {
     let store = s.store
     errdefer store.file_turn.release(1)
-    let (state, saved) = store.with_desk { mut d => let_go(store, mut d); (d.newest, d.saved.number) }
+    let (state, saved) = store.with_desk { mut d =>
+        let_go(store, mut d)
+        // A load saves a root too, and then nothing waits for one any more.
+        if d.newest.number == d.saved.number { d.cleared = 0 }
+        (d.newest, d.saved.number)
+    }
     if store.is_stopped() { fail Error.Stopped }
     if state.number == saved { store.file_turn.release(1); return .None }
-    let sizes = log_sizes(store.folder)?
+    let sizes = log.sizes()
     s.wait_for(state.logged)?
     let switched = switch_log(store, log)?
     let changes = store.with_desk { mut d =>
         d.pace = Pace { is_running: true, work: d.unwritten.len(), done: 0, is_out: false, from: store.first_line(), ..d.pace }
+        d.cleared = 0
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
@@ -346,7 +355,10 @@ priv fn write_map(store: Core, map: hemolith.pages.Root, changes: hemolith.pages
 /// If not, it leaves a note in the log that everything so far is safe. **Without that note, damage to the last few saves looks just
 /// like a power cut, and they'd vanish without an error.** Each tidy-up leaves one too, and `close` tells the root instead.
 ///
-/// Once a second it also lets writes try a disk that was full again.
+/// It also lets go of the pages of trees that were dropped, a few thousand at a time. So the space of a big one comes back over seconds or
+/// minutes, and nobody waits meanwhile.
+///
+/// Once a second it lets writes try a disk that was full again.
 ///
 /// If it's never called, writes do the tidy-ups themselves, but nothing leaves notes in between. The same goes if it's called and then
 /// isn't any more, once a write has waited a second for it.
@@ -362,6 +374,7 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
     // If the next one is due straight after, writers may be short of room already.
     let tidied: u64 = 0
     while tidied < MOST_TIDIES && s.is_due(log) { s.tidy()?; tidied += 1 }
+    s.clear_dropped(log, std.u64.MAX, PART_WAIT)?
     if tidied > 0 { return }
     leave_note(s.store, log)?
 }
@@ -369,10 +382,12 @@ pub fn Session.upkeep(s: Session) needs { std.sys.Fs } fails { Error } {
 /// How many tidy-ups one call to `upkeep` does at most.
 priv const MOST_TIDIES: u64 = 8
 
-/// Whether it's time for a tidy-up. Either the log has reached its limit, or pages that aren't in the file yet take up three quarters of
-/// the memory that they can have.
-priv fn Session.is_due(s: Session, log: hemolith.log.Log) -> bool {
-    log.used() >= s.store.options.log_limit || s.store.with_desk({ mut d => d.unwritten.len() }) >= std.num.max(s.store.most_unwritten * 3 / 4, 1)
+/// Whether it's time for a tidy-up. The log has reached its limit, pages that aren't in the file yet take up three quarters of the memory that
+/// they can have, or a lot of pages of dropped trees are waiting for a new root.
+fn Session.is_due(s: Session, log: hemolith.log.Log) -> bool {
+    if log.used() >= s.store.options.log_limit { return true }
+    let many = std.num.max(s.store.most_unwritten * 3 / 4, 1)
+    s.store.with_desk { mut d => d.unwritten.len() >= many || d.cleared >= MANY_CLEARED }
 }
 
 /// After a write. Does a tidy-up if one is due, nobody is at it, and nobody else is going to.
@@ -390,7 +405,15 @@ fn Session.tidy_if_due(s: Session) needs { std.sys.Fs } fails { Error } {
 }
 
 priv fn Session.has_to_tidy(s: Session, log: hemolith.log.Log) -> bool {
-    s.is_due(log) && (s.store.shown.with({ mut v => v.looks == 0 }) || s.store.with_desk({ mut d => d.pace.is_overdue || d.pace.idle >= OVERDUE }))
+    s.is_due(log) && s.nobody_keeps()
+}
+
+/// Whether nobody has called `upkeep` since the database was opened.
+fn Session.never_kept(s: Session) -> bool { s.store.shown.with { mut v => v.looks == 0 } }
+
+/// Whether nobody calls `upkeep`, so that writes have to do its work themselves.
+fn Session.nobody_keeps(s: Session) -> bool {
+    s.never_kept() || s.store.with_desk({ mut d => d.pace.is_overdue || d.pace.idle >= OVERDUE })
 }
 
 /// With a very small limit, one ordinary record would be far more than all of it. So writes keep in step with at least this much.
@@ -518,11 +541,11 @@ fn Core.tell_end(s: Core) needs { std.sys.Fs } fails { Error } {
 }
 
 /// Notices when a save goes in a part of the log's file that the root doesn't know about. The caller has the turn. Only a write makes a file longer, and that's flushed before it goes on,
-/// so these sizes are certain.
-fn Core.look_at_sizes(s: Core, used: u64) needs { std.sys.Fs } fails { Error } {
+/// so these sizes are certain. The log knows them, so this can't fail when Linux has no more files to give.
+fn Core.look_at_sizes(s: Core, log: hemolith.log.Log) {
     let size = s.with_desk { mut d => if d.log_file == 0 { d.log_sizes.0 } else { d.log_sizes.1 } }
-    if used <= size { return }
-    let sizes = log_sizes(s.folder)?
+    if log.used() <= size { return }
+    let sizes = log.sizes()
     s.with_desk { mut d => d.log_sizes = larger(d.log_sizes, sizes) }
 }
 
@@ -542,7 +565,7 @@ fn Session.save_now(s: Session, base: State, move sealed: hemolith.pages.Sealed)
         let _ = d.space.hold(state.number)
         d.space.map_changes()
     }
-    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes(store.folder)?)? }
+    let done: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log.sizes())? }
     if done.is_none() { store.stop(); fail Error.Stopped }
     let marked = mark_root(store, log) catch { _ => { store.stop(); fail Error.Stopped } }
     let state = State { logged: marked, ..state }

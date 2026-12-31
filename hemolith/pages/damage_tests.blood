@@ -81,11 +81,12 @@ priv fn try_everything(mut t: std.rand.Rng, toy: Toy, s: Careless, n: u64) needs
     let w = Write.begin(s, toy.names, toy.number + 1)
     for _ in 0u64..12 {
         let i = t.below(n * 2)
-        let _ = match t.below(5) {
+        let _ = match t.below(6) {
             0 => (try w.put(1, even_key(i), even_key(i).view_of()[8..])).is_ok(),
             1 => (try w.put(2, odd_key(i), odd_val(i + 1))).is_ok(),
             2 => (try w.delete(1, even_key(i))).is_ok(),
             3 => (try w.delete(2, odd_key(i))).is_ok(),
+            4 => (try w.drop_newest(t.below(50))).is_ok(),
             _ => (try w.under(2, [], mut got)).is_ok(),
         }
     }
@@ -101,7 +102,9 @@ test "damaged pages never cause a trap or an endless loop, whatever is in them" 
         let t = std.rand.seeded(seed + 500)
         let looks = [std.sync.Atomic.new<u64>(0)]
         let toy = stocked(mut t, file, 1500)?
-        for _ in 0u64..60 {
+        for go in 0u64..80 {
+            // From here on, tree 2 is one that was dropped.
+            if go == 60 { drop_now(mut toy, file, 2)? }
             let hurt: Vec<u64> = []
             let was: Vec<Vec<u8>> = []
             for _ in 0u64..1 + t.below(3) {
@@ -263,7 +266,8 @@ test "a read that fails partway through a write leaves nothing changed" {
         let looks = [std.sync.Atomic.new<u64>(0)]
         let toy = stocked(mut t, file, 1500)?
         let kinds = Set.new<str>()
-        for what in 0u64..7 {
+        for what in 0u64..8 {
+            if what == 7 { drop_now(mut toy, file, 2)? }
             let fail_at: u64 = 0
             while true {
                 looks[0].store(0, .Relaxed)
@@ -284,6 +288,14 @@ test "a read that fails partway through a write leaves nothing changed" {
     }
 }
 
+/// Drops a tree, and nothing more. Its pages are still there.
+priv fn drop_now(mut toy: Toy, file: std.os.Fd, tree: u64) needs { std.sys.Fs } fails { Error } {
+    let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, toy.number + 1)
+    w.drop_tree(tree)?
+    let sealed = w.seal(mut toy.space)?
+    toy.accept(move sealed)
+}
+
 /// Makes one change and seals it. If it fails, everything after it has to be refused.
 priv fn one_change(s: Careless, names: Root, number: u64, what: u64, mut space: Space) -> Result<(), Error> needs { std.sys.Fs, std.test.Asserts } {
     let w = Write.begin(s, names, number)
@@ -295,7 +307,8 @@ priv fn one_change(s: Careless, names: Root, number: u64, what: u64, mut space: 
         3 => (try { let _ = w.delete(2, odd_key(102))? }),
         4 => (try { let _ = w.delete(2, odd_key(3))? }),
         5 => (try { for i in 0u64..1000 { let _ = w.delete(1, even_key(i))? } }),
-        _ => try w.clear(2),
+        6 => try w.drop_tree(2),
+        _ => (try { assert w.drop_newest(std.u64.MAX)? }),
     }
     if got.is_err() {
         assert (try w.put(1, [1u8], [1u8])) == .Err(Error.WriteStopped)

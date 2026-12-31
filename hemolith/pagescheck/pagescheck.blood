@@ -133,6 +133,8 @@ priv fn one_write(mut shop: Shop, file: std.os.Fd, lines: Vec<str>, first: u64, 
             out.push_str("${sum.n} ${sum.crc}\n")
         } else if a[0] == "parts" {
             parts(s, hemolith.pages.EMPTY, .Some(w), tree, a, mut out)?
+        } else if a[0] == "places" {
+            places(s, hemolith.pages.EMPTY, .Some(w), tree, a, mut out)?
         } else { fail std.Malformed { at: at } }
     }
     at
@@ -178,6 +180,43 @@ priv fn parts(s: hemolith.pages.Uncached, root: hemolith.pages.Root, w: Option<v
     out.push_str("${first.n} ${first.crc} ${all.n} ${all.crc}\n")
 }
 
+/// Reads everything from a key on, a page at a time into a buffer. Only for a tree whose keys are all 8 bytes long.
+priv fn places(s: hemolith.pages.Uncached, root: hemolith.pages.Root, w: Option<view hemolith.pages.Write<hemolith.pages.Uncached>>, tree: u64, a: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hemolith.pages.Error, std.Malformed, std.Overflow } {
+    let from = from_hex(a[2])?
+    let most = std.num.parse_u64(a[3])?
+    let full = std.num.parse_u64(a[4])?
+    let into: Vec<u8> = []
+    let got = hemolith.pages.Places.new()
+    let val: Vec<u8> = []
+    let sum = Sum { n: 0, crc: 0 }
+    let more = true
+    while more {
+        into.clear()
+        more = match w {
+            .Some(x) => x.part_onto(tree, from, most, full, mut into, mut got)?,
+            .None => hemolith.pages.part_onto(s, root, from, most, full, mut into, mut got)?,
+        }
+        if got.len() == 0 { if more { out.push_str("more, but nothing came: ") }; break }
+        for i in 0u64..got.len() {
+            let .Some(number) = got.number(i) else { fail std.Malformed { at: i } }
+            from.clear()
+            from.push_u64_be(number)
+            match got.value(i) {
+                .Short { at, len } => { sum = add(sum, from, into.view_of()[at..at + len]) },
+                .Long { value } => {
+                    match w {
+                        .Some(x) => x.load(value, mut val)?,
+                        .None => hemolith.pages.load(s, value, mut val)?,
+                    }
+                    sum = add(sum, from, val)
+                },
+            }
+        }
+        from.push(0)
+    }
+    out.push_str("${sum.n} ${sum.crc}\n")
+}
+
 /// Answers a question about a state that's finished.
 priv fn ask(s: hemolith.pages.Uncached, names: hemolith.pages.Root, a: Vec<str>, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { hemolith.pages.Error, std.Malformed, std.Overflow } {
     let root = hemolith.pages.find_tree(s, names, std.num.parse_u64(a[1])?)?
@@ -201,6 +240,7 @@ priv fn ask(s: hemolith.pages.Uncached, names: hemolith.pages.Root, a: Vec<str>,
             }
         }
     } else if a[0] == "parts" { parts(s, root, .None, 0, a, mut out)?; return
+    } else if a[0] == "places" { places(s, root, .None, 0, a, mut out)?; return
     } else if a[0] == "count" { out.push_str("${root.entries} ${root.height()}\n"); return }
     out.push_str("${sum.n} ${sum.crc}\n")
 }

@@ -2,7 +2,7 @@
 
 Build the program first, from the workspace root:
     blood build hemolith.store_check.main --release -o ./store_check
-Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (one empty folder on each disk to test)
+Run: python3 hemolith/store/checks/kill.py ./store_check KILLS FOLDER...   (100 kills or more, and one empty folder on each disk to test)
 
 After each kill it works out what the database holds from the bytes of the data file and the log, and compares that with everything
 the program had told anyone, with what that many writes should have made, and with what the store itself shows afterwards. It also
@@ -32,9 +32,12 @@ PLACES = 8
 # How much higher the numbers of the roots are after each opening.
 OPENING = 2 ** 32
 KEEPS, TURNS = 300, 16
+# Trees with a number from here on have been dropped, and what's left of them goes a part at a time.
+DROPPED = 2 ** 63
 NO_TIME = -2 ** 63
 CALLERS = 6
 SIDE_BY_SIDE = 4
+FEWEST = 100
 
 # The log has a reader of its own, which isn't written in Blood either.
 sys.dont_write_bytecode = True
@@ -162,13 +165,17 @@ class DataFile:
 
 
 def read_database(folder):
-    """What the newest root leads to, the root itself, and the records after it."""
+    """What the newest root leads to, the root itself, the records after it, and how many entries are left of dropped trees."""
     data = DataFile(folder + '/data')
     root = data.newest_root()
-    there = {}
+    there, left = {}, 0
     for name, tree in data.tree(root['names']):
+        number = struct.unpack('>Q', name)[0]
         for k, v in data.tree(tree):
-            there[struct.unpack('>Q', name)[0], k] = v
+            if number < DROPPED:
+                there[number, k] = v
+            else:
+                left += 1
     # The list of pages in use doesn't have its own pages in it.
     named = set(data.used)
     listed = set()
@@ -200,7 +207,7 @@ def read_database(folder):
             at = end
     # The root only names a record once it's safe. A program that opens this after a real power cut would refuse it otherwise.
     assert number >= root['reached'] >= root['log'][1], f'the root names record {root["reached"]}, and the log ends at {number}'
-    return there, root, records
+    return there, root, records, left
 
 
 def shown(raw):
@@ -233,7 +240,7 @@ def kill_again_and_again(program, parent, seed, kills):
     db = folder + '/db'
     rnd = random.Random(seed)
     subprocess.run([program, 'cramped', db], check=True)
-    counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0)
+    counts = dict(kills=0, writes=0, roots=0, replayed=0, unheard=0, before_open=0, dropping=0)
     last, generation, copied, loads = 0, 1, 0, set()
     for run in range(1, kills + 1):
         with open(folder + '/said', 'wb') as out, open(folder + '/errors', 'wb') as errors:
@@ -258,7 +265,7 @@ def kill_again_and_again(program, parent, seed, kills):
         opened = [int(n) for what, n in lines if what == 'open']
         assert not opened or opened == [last], f'it opened with {opened} writes, and there were {last}'
 
-        there, root, records = read_database(db)
+        there, root, records, left = read_database(db)
         count = count_of(there)
         assert there == expected(count, there), 'the data file holds the wrong things'
         assert root['generation'] >= generation, 'the newest root is older than the one before the kill'
@@ -283,6 +290,7 @@ def kill_again_and_again(program, parent, seed, kills):
         counts['replayed'] += len(records)
         counts['unheard'] += count > told
         counts['before_open'] += not opened
+        counts['dropping'] += left > 0
         last, generation, copied = count, root['generation'], newest_load
     shutil.rmtree(folder)
     counts['loads'] = len(loads)
@@ -305,6 +313,8 @@ def read_from_disk(program, folder):
 
 def main():
     program, kills, folders = os.path.abspath(sys.argv[1]), int(sys.argv[2]), sys.argv[3:]
+    if kills < FEWEST:
+        sys.exit(f"{kills} kills could all miss the moments that matter, such as one while a dropped tree is still going. Ask for {FEWEST} or more.")
     bad = False
     for folder in folders:
         assert os.listdir(folder) == [], f'{folder} has to be empty'
@@ -325,11 +335,14 @@ def main():
                     bad = True
                     print(f'BAD on disk {i + 1}: {type(e).__name__}: {e}. Its files are still there.')
             # Otherwise it hardly looked at one. On a busy disk, one part of this may only get as far as a few.
-            if total.get('kills', 0) >= 100 and total['loads'] <= 2 * SIDE_BY_SIDE:
+            if total.get('kills', 0) >= FEWEST and total['loads'] <= 2 * SIDE_BY_SIDE:
                 bad = True
                 print(f'BAD on disk {i + 1}: there were hardly any loads.')
+            if total.get('kills', 0) >= FEWEST and not total['dropping']:
+                bad = True
+                print(f'BAD on disk {i + 1}: no kill came while a dropped tree was still going.')
             print(f'disk {i + 1}: {total.get("kills", 0)} kills, {total.get("before_open", 0)} of them while opening, {total.get("writes", 0)} writes, '
-                  f'{total.get("roots", 0)} new roots, {total.get("loads", 0)} different loads seen, {total.get("replayed", 0)} records after the newest root, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
+                  f'{total.get("roots", 0)} new roots, {total.get("loads", 0)} different loads seen, {total.get("replayed", 0)} records after the newest root, {total.get("dropping", 0)} roots with a dropped tree that was still going, and {total.get("unheard", 0)} times a write had landed that nobody had heard about')
     sys.exit(1 if bad else 0)
 
 

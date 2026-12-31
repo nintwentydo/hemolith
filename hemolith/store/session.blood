@@ -82,10 +82,12 @@ pub fn Snapshot.tree(n: Snapshot, name: u64) -> Tree from { n } needs { std.sys.
     Tree { reader: n.reader, root }
 }
 
-/// The name of every tree that has anything in it, lowest first.
+/// The name of every tree that has anything in it, lowest first. Those that were dropped aren't among them, even while they still have pages.
 pub fn Snapshot.trees(n: Snapshot) -> Vec<u64> needs { std.sys.Fs } fails { hemolith.pages.Error } {
     let names: Vec<u64> = []
-    let c = hemolith.pages.Cursor.open(n.reader, n.state.names, [], .None, .Forwards)
+    let end: Vec<u8> = []
+    end.push_u64_be(hemolith.pages.DROPPED)
+    let c = hemolith.pages.Cursor.open(n.reader, n.state.names, [], .Some(end.view_of()), .Forwards)
     while c.next()? {
         let key = c.key()
         // The full check reports a name that isn't one.
@@ -121,6 +123,13 @@ pub fn Tree.part(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Dire
     hemolith.pages.part(t.reader, t.root, from, to, way, most, mut out)?
 }
 
+/// Reads entries from `from` on and adds their values to the end of `into`, mostly a whole page at a time. `out` says where each one is, and
+/// true means that there are more after them. `hemolith.pages.part_onto` says when it stops.
+@inline
+pub fn Tree.part_onto(t: Tree, from: [u8], most: u64, full: u64, mut into: Vec<u8>, mut out: hemolith.pages.Places) -> bool needs { std.sys.Fs } fails { hemolith.pages.Error } {
+    hemolith.pages.part_onto(t.reader, t.root, from, most, full, mut into, mut out)?
+}
+
 /// Walks the keys from `from` on, and before `to` if there is one, forwards or backwards.
 pub fn Tree.cursor(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Direction) -> hemolith.pages.Cursor<Reader> { hemolith.pages.Cursor.open(t.reader, t.root, from, to, way) }
 
@@ -128,5 +137,5 @@ pub fn Tree.cursor(t: Tree, from: [u8], to: Option<[u8]>, way: hemolith.pages.Di
 @inline
 pub fn Tree.under(t: Tree, prefix: [u8], mut out: hemolith.pages.Entries) needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.under(t.reader, t.root, prefix, mut out)? }
 
-/// Loads a long value that `cursor`, `part` or `under` found.
+/// Loads a long value that `cursor`, `part`, `part_onto` or `under` found.
 pub fn Tree.load(t: Tree, value: hemolith.pages.LongValue, mut out: Vec<u8>) needs { std.sys.Fs } fails { hemolith.pages.Error } { hemolith.pages.load(t.reader, value, mut out)? }
