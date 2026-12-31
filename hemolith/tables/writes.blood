@@ -112,8 +112,10 @@ fn Work.note(mut w: Work, row: RowKey, bytes: [u8], end: End) {
 /// The number of the table this request wants to change. The caller only asks for ones that exist.
 fn table_for(plan: Plan, table: u32) -> u64 fails { hemolith.run.ChangeError } { plan.table_at(table) ?? fail refused("no_such_table", table.to_u64()) }
 
-/// Refuses bytes that aren't a row of the table as it is now. Whether each value fits is the caller's promise.
+/// Refuses bytes that aren't a row of the table as it is now. Whether each value fits is the caller's promise. A table that's only expected
+/// has no rows, because nobody knows its fields yet.
 priv fn check_new_row(t: TablePlan, bytes: [u8]) fails { hemolith.run.ChangeError } {
+    if t.version == 0 { fail refused("table_not_made", t.number.to_u64()) }
     if bytes.len() > hemolith.value.MAX_ROW_BYTES { fail refused("row_too_long", bytes.len()) }
     let .Some(row) = hemolith.value.Row.open(bytes) else { fail refused("bad_row", 0) }
     if row.version != t.version { fail refused("old_row_version", row.version.to_u64()) }

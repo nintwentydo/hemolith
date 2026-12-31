@@ -208,3 +208,39 @@ test "whole: a table that's pointed at and never made can't be saved" {
         check_all_is_well(mut s)?
     }
 }
+
+/// It has no fields yet, so nothing can tell whether a row fits what it's going to be. Here it gets a field that every row has to have.
+test "whole: no row can go into a table that isn't made yet" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let expects = hemolith.schema.apply(schema, [.ExpectTable("Later"), new_table("A", [ref_field("b", ["Later"], .Restrict)], [], .None)], 777)?
+            let number = number_of_table(expects.schema, "Later")
+            let made = hemolith.schema.apply(expects.schema, [new_table("Later", [hemolith.schema.NewField { name: "n", kind: .Int }], [], .None)], 777)?
+            // The shortest row there is: version 0, and no fields.
+            let empty = [0u8, 0, 0]
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                hemolith.run.Changes.restructure(expects.schema, expects.steps, hemolith.run.Cutoff {})?
+                assert (try hemolith.run.Changes.insert(number, .Some(uid(1)), empty)) == Result<hemolith.run.NewRow, hemolith.run.ChangeError>.Err(refused("table_not_made", number.to_u64()))
+                hemolith.run.Changes.undo()
+                begin_now()?
+                hemolith.run.Changes.restructure(expects.schema, expects.steps, hemolith.run.Cutoff {})?
+                assert (try hemolith.run.Changes.update(number, 1, empty)) == Result<(), hemolith.run.ChangeError>.Err(refused("table_not_made", number.to_u64()))
+                hemolith.run.Changes.undo()
+                begin_now()?
+                hemolith.run.Changes.restructure(expects.schema, expects.steps, hemolith.run.Cutoff {})?
+                hemolith.run.Changes.restructure(made.schema, made.steps, hemolith.run.Cutoff {})?
+                let _ = put_row(made.schema, "Later", 1, [("n", .Int(5))])?
+                save_it()?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
