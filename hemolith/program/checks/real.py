@@ -20,7 +20,7 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "ended_well", "uuid7", "WORKSPACE"]
+__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
@@ -31,12 +31,6 @@ LAST_NOTES = re.compile(r"^(Database \d+ stopped: |The server's own small databa
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
-
-
-def ended_well(log):
-    """Whether these are the last lines of a normal stop: "Stopped", and after that only what happened in its last moment."""
-    lines = log.split("\n")[:-1]
-    return lines.count("Stopped") == 1 and all(LAST_NOTES.match(line) for line in lines[lines.index("Stopped") + 1:])
 
 
 def uuid7(ms=None):
@@ -213,7 +207,7 @@ class Real:
         if code == 1 and said[-1:] and said[-1].startswith(NOT_CLOSED):
             named = set(said.pop()[len(NOT_CLOSED):].partition(". ")[0].split(", "))
         ended = f"it ended with {code}: {self.log()[-700:]}"
-        if (code != 0 and not named) or not ended_well("".join(f"{line}\n" for line in said)):
+        if (code != 0 and not named) or said.count("Stopped") != 1 or not all(LAST_NOTES.match(line) for line in said[said.index("Stopped") + 1:]):
             return ended
         failed = {os.path.relpath(folder, self.data): how for folder, how in plug_c.failed_flushes(self.folder / "journal").items()} if self.plug else {}
         for folder in sorted(named):
