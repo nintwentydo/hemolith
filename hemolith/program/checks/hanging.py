@@ -17,8 +17,8 @@ servers run at the same time, each with a disk that hangs until this script says
            The same on a file system that Hemolith wasn't tested on. The last line has to say what to copy before the next start, because
            another disk could have failed meanwhile, and nobody would know.
   hurried_untested
-           The same again, and a second signal comes while a long read still runs. Then the server doesn't clear the logs, and the disk only
-           holds it up once it closes the databases.
+           The same again, and a second signal comes while the server waits for the rest of a request. Then it doesn't clear the logs, and the
+           disk only holds it up once it closes the databases.
   logs     Only the server's own log is on that disk. Nobody has to wait for it, and the end only waits for a moment.
 
 Apart from `back`, each of them ends with SIGTERM while the disk still hangs. The server gives up on it after `stop_time_ms` and a little more, says in its
@@ -36,6 +36,7 @@ import http.client
 import json
 import os
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -64,8 +65,6 @@ FAILED_TO_WAIT = "Ended without waiting for "
 # What the last line says then about the files. On a file system that wasn't tested, another disk can have failed without anyone knowing.
 ALL_IS_SAVED = "Everything that was answered as saved is saved."
 COPY_FIRST = "First copy the server's whole folder to another disk. Then restart the computer if you can"
-# Goes over T far too often to end by itself.
-LONG_READ = "select count(*) as n from T as a where exists(T as b where exists(T as c where exists(T as d where exists(T as e where a.n + b.n + c.n + d.n + e.n < -1000))))"
 # How a write that waits for the disk can be refused. All of these come before it's in the log, so it isn't there.
 WHY = {"out_of_time", "too_busy", "management_busy", "stopping"}
 
@@ -368,22 +367,17 @@ def closing(h, advice=ALL_IS_SAVED, is_hurried=False):
     # These can call for upkeep, and that has to be over.
     need(until(h.is_idle), "the server never leaves its disk alone")
     h.hang(HANG_FLUSH | HANG_WRITE)
-    said = []
-
-    def read():
-        try:
-            said.append(c.ask(LONG_READ, database="one", time_limit_ms=60_000)["rows"])
-        except Refused as e:
-            said.append(e.code)
-    reader = threading.Thread(target=read, daemon=True)
     if is_hurried:
-        reader.start()
-        time.sleep(0.5)
+        # The server gives a client two seconds for this.
+        half = socket.create_connection(("127.0.0.1", h.server.port), 30)
+        half.sendall(b"POST /query HTTP/1.1\r\n")
+        time.sleep(0.2)
     took = h.stop((FAILED_TO_CLOSE, advice), CLOSE + len(h.names) * CLOSE_EACH, is_waiting=False, is_hurried=is_hurried)
     if is_hurried:
-        reader.join(30)
-        need(said == ["stopping"], f"{h.name}: the long read got {said}, so the second signal came at another moment, and this shows nothing")
-    return f"nobody {'wrote to' if is_hurried else 'used'} the database when its disk began to hang. Ended {took:.1f} s after SIGTERM"
+        with half:
+            got = half.recv(4096)
+        need(b'"stopping"' in got, f"{h.name}: the server wasn't waiting for the rest of a request, so this shows nothing. That one got {got!r}")
+    return f"nobody used the database when its disk began to hang. Ended {took:.1f} s after SIGTERM"
 
 
 def closing_untested(h):

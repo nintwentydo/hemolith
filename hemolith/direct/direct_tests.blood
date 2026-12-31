@@ -61,7 +61,7 @@ test "what can't be read says why" {
 
 test "the kinds of file system that we know have their names, and others have their number" {
     assert name_of(0xEF53) == "ext4" && name_of(0x5846_5342) == "xfs" && name_of(0x9123_683E) == "btrfs" && name_of(0x2FC1_2FC1) == "zfs"
-    assert name_of(0x9FA0) == "0x9fa0" && name_of(0) == "0x0"
+    assert name_of(0x9FA0) == "0x9fa0" && name_of(0) == "an unknown file system" && name_of(1) == "0x1"
     provide { std.os.Libc, Disk.Linux } { assert Disk.about("/proc", "version")?.kind == 0x9FA0 && Disk.about("/proc", "version")?.reads_directly != .Some(true) }
 }
 

@@ -94,9 +94,11 @@ priv fn ask(folder: str, name: str) -> About needs { std.os.Libc } fails { std.o
 pub const EXT4: u64 = 0xEF53
 pub const XFS: u64 = 0x5846_5342
 
-/// The name of a kind of file system, or its number if we don't know it. From Linux's `magic.h`, and from OpenZFS for ZFS.
+/// The name of a kind of file system, or its number if we don't know it. From Linux's `magic.h`, and from OpenZFS for ZFS. 0 is for when
+/// nobody could say which kind it is.
 pub fn name_of(kind: u64) -> str {
     match kind {
+        0 => "an unknown file system",
         EXT4 => "ext4",
         XFS => "xfs",
         0x9123_683E => "btrfs",
