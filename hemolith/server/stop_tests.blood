@@ -27,12 +27,13 @@ test "a request is told to stop once, for the first reason, and the next one in 
 test "our reason takes the place of the code and the message, and never of the mark" {
     let said = hemolith.wire.Error.new(.Busy, "stopped", "Stopped.")
     let unsure = said.clone().with_maybe_done()
-    for (why, code, status) in [(Why.ClientLeft, "client_left", 422u16), (Why.Stopping, "stopping", 503)] {
+    for (why, code, status, first) in [(Why.ClientLeft, "client_left", 422u16, "The client closed the connection."), (Why.Stopping, "stopping", 503, "The server is stopping.")] {
         let e = in_our_words(why, said)
+        assert e.message.starts_with(first)
         assert e.code == code && !e.maybe_done() && !e.settled() && status_of(e.refusal()) == status
         let e = in_our_words(why, unsure)
         assert e.code == code && e.maybe_done() && !e.settled() && status_of(e.refusal()) == 500
-        assert e.message.contains("Nobody knows") && !may_send_again(e.refusal())
+        assert e.message == "$first Nobody knows whether this request changed anything." && !may_send_again(e.refusal())
     }
 }
 

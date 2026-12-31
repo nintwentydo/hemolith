@@ -183,9 +183,11 @@ priv fn in_our_words(why: Why, e: hemolith.wire.Error) -> hemolith.wire.Error {
     let said = e.clone()
     said.kind = ours.kind
     said.code = ours.code
-    said.message = if e.maybe_done() { "The server is stopping. Nobody knows whether this request changed anything." } else { ours.message }
+    said.message = if e.maybe_done() { "${what_happened(why)} Nobody knows whether this request changed anything." } else { ours.message }
     said
 }
 
+priv fn what_happened(why: Why) -> str { match why { .ClientLeft => "The client closed the connection.", .Stopping => "The server is stopping." } }
+
 /// Nobody reads this one, but the log has its code.
-priv fn client_left() -> hemolith.wire.Error { hemolith.wire.Error.new(.Limit, "client_left", "The client closed the connection.") }
+priv fn client_left() -> hemolith.wire.Error { hemolith.wire.Error.new(.Limit, "client_left", what_happened(.ClientLeft)) }

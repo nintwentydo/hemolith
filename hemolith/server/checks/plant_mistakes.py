@@ -153,6 +153,8 @@ MISTAKES = [
     ("every request that's going counts as stuck", S + "stuck.blood", " && now >= n.stuck_from", "", BLOOD_STUCK),
     ("a line doesn't say that the machine stood still", S + "stuck.blood", "if late >= LATE_NS { late } else { 0 }", "if late >= LATE_NS { 0 } else { 0u64 }", BLOOD_STUCK),
     # 2. A partial answer looks whole
+    ("a client that left is said to be a server that stops", S + "run.blood",
+     '"${what_happened(why)} Nobody knows', '"${what_happened(.Stopping)} Nobody knows', BLOOD_SERVER),
     ("nobody tells a client that's still sending that the connection has closed", S + "socket.blood",
      "    let last = until + ms * MS / 2\n", "    let last = until\n", attack("still sending when the server closes")),
     ("a connection stays open for as long as its client sends", S + "socket.blood",
