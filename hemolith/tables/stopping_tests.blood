@@ -564,8 +564,9 @@ priv fn looks_in(m: view Moment, w: Watch, part: Long) -> (u64, u64, str) needs 
                 cut_at_look(w, 0, false)
                 delete_some(schema, "P", ids, cutoff_of(w))?
                 made = count_in(w.looks)
-                // It reads each row, follows its links, takes it out, and looks for references to clear. Then `finish` looks for rows in the way.
-                least = LONG * 5
+                // It reads each row, follows its links, takes it out, and looks for references to clear. Then `finish` notes which table each
+                // one was in, and looks for rows in its way.
+                least = LONG * 6
             },
             .Cleared => {
                 let _ = put_row(schema, "P", 2, [])?
@@ -662,9 +663,10 @@ priv fn look_past_strangers(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys
             save_it()?
         }
     }
-    // None of the references can point at what went, so it goes through the rows once, and not once for each reference.
+    // None of the references can point at what went, so it goes through the rows once, and not once for each reference. There can be
+    // hundreds of those, so it looks at each of them too.
     let few = looks_at_strangers(db, w, false)?
-    assert few >= LONG && few < LONG * 2
+    assert few >= LONG + STRANGERS && few < LONG * 2
     // Now they all can. Most of the rows are still nothing to them, and it looks at each of those as well.
     assert looks_at_strangers(db, w, true)? >= LONG * STRANGERS
     check_database(db)?

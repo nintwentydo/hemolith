@@ -25,6 +25,7 @@ FOR_READING = """    // It sees everything through its own write.
     if d.is_over { fail fault("request_over", 0) }
 """
 COVER_KEPT = "    if !d.common.is_empty() { if d.common[0].maker.newest() is .Some(id) { cover_id(m, mut d, id)? } }\n"
+TOO_FAR_AHEAD = "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n"
 CLOSED = """    w.earlier.append_copy(w.changed.keys())
     w.changed.clear()
 """
@@ -82,6 +83,15 @@ MISTAKES = [
     ("rows that are cleared don't count towards the most", ROWS, (WRITES, "if own.is_empty() && doomed.len() + slots.len() >= most", "if own.is_empty() && slots.len() >= most")),
     ("only one reference is cleared in each row", ROWS, (WRITES, "                own.push(slot)\n", "                own = [slot]\n")),
     ("a row that was cleared isn't given back", ROWS, (WRITES, "        cleared.push(hemolith.run.RowAt { table: row.table, number: row.number })\n", "")),
+    ("a delete leaves the rows it cascades to out of its count", ROWS,
+     (WRITES, "    let next: u64 = 0\n    while next < doomed.len() {", "    let own = doomed.len()\n    let next: u64 = 0\n    while next < doomed.len() {"),
+     (WRITES, "    doomed.len()\n}", "    own\n}")),
+    ("a delete counts a row once for every way that leads to it", ROWS,
+     (WRITES, "    let next: u64 = 0\n    while next < doomed.len() {", "    let again: u64 = 0\n    let next: u64 = 0\n    while next < doomed.len() {"),
+     (WRITES, "                if !doomed.contains(x) {", "                if doomed.contains(x) { again += 1 } else {"),
+     (WRITES, "    doomed.len()\n}", "    doomed.len() + again\n}")),
+    ("a delete counts the rows it cleared", ROWS, (WRITES, "    doomed.len()\n}", "    doomed.len() + cleared.len()\n}")),
+    ("a delete counts a row each time it's asked for", ROWS, (WRITES, "    doomed.len()\n}", "    std.num.max(doomed.len(), numbers.len)\n}")),
     ("a link counts for its other end too", ROWS, (WRITES, "                if across.side & points.side == 0 { continue }\n", "")),
     ("the count of rows in the way stops at how many are named", ROWS, (FINISH, "    w.count += 1\n", "    w.count = std.num.min(w.count + 1, hemolith.run.MOST_BLOCKERS_SHOWN)\n")),
     ("the rows in the way that are named aren't the lowest", ROWS, (FINISH, "    if at >= hemolith.run.MOST_BLOCKERS_SHOWN { return }\n", "    if w.count > hemolith.run.MOST_BLOCKERS_SHOWN { return }\n")),
@@ -104,6 +114,9 @@ MISTAKES = [
     ("a link's other end isn't updated when it moves", ROWS, (ENTRIES, "    for i in from..to { if p.key(i) == key && p.value(i) == value { return true } }", "    for i in from..to { if p.key(i) == key && p.value(i).len() == value.len() { return true } }")),
     ("going backwards gives the last one twice", ROWS, (READS, "            if !ends || std.bytes.cmp(place.bytes, d.to) is .Less {", "            if !ends {")),
     ("a missing row is left out", ROWS, (READS, "mut batch)? { batch.add_absent() }\n    }\n}\n\nfn read_find", "mut batch)? { continue }\n    }\n}\n\nfn read_find")),
+    ("the highest row number is the lowest one", ROWS, (READS, ".Backwards, 1) { key, _value => last", ".Forwards, 1) { key, _value => last")),
+    ("the highest row number isn't given once the request has changed the table", ROWS,
+     (READS, "    let last: Option<u64> = .None\n    let is_bad", "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad")),
     ("trees from the last moment are used again", ROWS, (OPEN, "                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
 
     # Keys and older rows
@@ -113,12 +126,16 @@ MISTAKES = [
 
     # Write IDs and replies
     ("another write with the same ID gets the first one's reply", ROWS, (REPLIES, "return if saved.view_of()[..FINGERPRINT] == write.fingerprint {", "return if saved.len() >= FINGERPRINT {")),
-    ("a write ID from far ahead is fine", ROWS, (REPLIES, " || time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }", " { fail .BadWriteId }")),
+    ("a write ID from far ahead is fine", ROWS, (REPLIES, TOO_FAR_AHEAD, "")),
     ("clearing old replies leaves no floor", ROWS, (REPLIES, "    d.trees.write[0].put(m.s.inner, META, b\"floor\", last) catch { e => fail store_refusal(e) }\n", "")),
-    ("a write at the floor is new", ROWS, (REPLIES, "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("a write at the floor is new", ROWS, (REPLIES, "        if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
+    ("a saved write is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n",
+                                                                              TOO_FAR_AHEAD + "    let saved: Vec<u8> = []\n    let key = id_key(write.id)\n")),
+    ("a write whose reply has gone is refused if the clock has gone back past its ID", ROWS, (REPLIES, "    let floor: Vec<u8> = []\n", TOO_FAR_AHEAD + "    let floor: Vec<u8> = []\n")),
     ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
     ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
-    ("finish keeps a second reply for one write", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),
+    ("finish doesn't look at the reply before it keeps it", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),
+    ("finish keeps a second reply for one write", ROWS, (REPLIES, "        .Same(_) | .Different => fail refused(\"write_id_used\", 0),\n", "        .Same(_) | .Different => {},\n")),
     ("the reply isn't in the log", SAVING, (FINISH, "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n")),
     ("the floor isn't in the log", SAVING, (RECORD, "    if floor is .Some(id) {\n", "    if floor is .Some(id) && id == saved.write.id {\n")),
     ("a kept refusal isn't in the log", SAVING, (REPLIES, "    push_reply(mut record, r, floor)\n", "    let _ = floor\n")),
@@ -158,6 +175,9 @@ MISTAKES = [
 
     # Calls in the wrong order
     ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
+    ("half of a change that failed can be read", ROWS, (LAYER, "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", "")),
     ("reads after a save come from before it", ROWS, (LAYER, "    if d.is_over { fail fault(\"request_over\", 0) }\n", "")),
-    ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    check_undone(d)?\n", ""))),
+    ("reads after a save that failed come from before it", SAVING,
+     (LAYER, "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", "    if d.phase is .Failed && d.trees.is_writing() { fail fault(\"must_undo\", 0) }\n"),
+     (LAYER, FOR_READING, FOR_READING.replace("    check_undone(d)?\n", ""))),
 ]

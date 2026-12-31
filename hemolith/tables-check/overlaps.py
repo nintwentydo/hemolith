@@ -3,7 +3,7 @@
 The program answers one line at a time, so two requests take turns: the second one starts, does its work and ends between two calls of
 the first. A script gets a `Script`, which talks to whichever moment started last.
 """
-from runner import DAY, START, Wrong, make_id
+from runner import DAY, START, Wrong, make_id, one_of_each
 from stories import field, index, ref, table
 
 SCRIPTS = {}
@@ -204,6 +204,35 @@ def a_refusal_that_took_a_day(s):
     s.begin()
     s.earlier(key, "new")
     s.ask("Undo")
+    s.ask("Settle")
+    s.ask("End")
+
+
+@script
+def a_second_reply_on_a_clock_that_went_back(s):
+    """The clock is more than a day before the write's ID now. It still has one reply, or had one."""
+    simple(s)
+    key, other = s.key("w"), s.key("w", 2)
+    s.start()
+    s.keep(key, "no", "new")
+    for word, why, theirs in (("same", "write_id_used", "different"), ("expired", "write_id_expired", "expired")):
+        if word == "expired":
+            s.move_clock(2 * DAY)
+            s.keep(s.key("later", at=2 * DAY), "no", "new")
+            s.move_clock(-2 * DAY)
+        s.move_clock(-DAY - 1)
+        s.keep(key, "again", word, "no" if word == "same" else None)
+        s.keep(other, "again", theirs)
+        s.begin()
+        s.earlier(key, word, "no" if word == "same" else None)
+        s.finish(key, "again", refused=why)
+        s.ask("Undo")
+        s.begin()
+        s.finish(other, "again", refused=why)
+        s.ask("Undo")
+        s.move_clock(DAY + 1)
+    s.move_clock(-DAY - 1)
+    s.ask("KeepRefusal", key=s.key("ahead", at=1), reply="no", refused="bad_write_id")
     s.ask("Settle")
     s.ask("End")
 
@@ -476,6 +505,7 @@ def a_begin_that_waits_can_give_up(s):
 @script
 def calls_in_the_wrong_order(s):
     simple(s)
+    s.request(insert=[("A", "r9", "9", None)])
     s.start()
     key = s.key("w")
     calls = {"Insert": {"table": 1, "id": None, "values": ["1", None]}, "Update": {"table": 1, "number": 1, "values": ["1", None]},
@@ -496,14 +526,20 @@ def calls_in_the_wrong_order(s):
     for what, said in calls.items():
         s.ask(what, refused="must_undo", **said)
     s.begin(refused="already_begun")
-    s.expect(set(s.rows("A")) >= {"r1", "r2"}, True, "reads still work after a refusal")
+    # What's there now could be half of a change. The services leave it open if that can be read, and stored tables say that it can't.
+    a = s.tables["A"]
+    for look in one_of_each([(a["number"], [x["number"] for x in a["uniques"] + a["indexes"]], [f["index"] for f in a["fields"] if f["index"]])]):
+        s.ask("Look", look=look, refused="must_undo")
     s.ask("Undo")
-    s.expect(s.rows("A"), {}, "after the undo")
+    s.expect(s.rows("A"), {"r9": ["9", None]}, "after the undo")
     s.begin()
     s.insert("A", "r1", "1", None)
     s.finish()
     for what, said in calls.items():
         s.ask(what, refused="not_begun", **said)
+    s.ask("End")
+    s.start()
+    s.expect(s.rows("A"), {"r9": ["9", None], "r1": ["1", None]}, "rows")
     s.ask("End")
 
 
