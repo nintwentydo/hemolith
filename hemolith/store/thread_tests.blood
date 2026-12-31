@@ -83,6 +83,7 @@ priv fn begin_by_asking(s: Session) -> Write fails { Error } {
 
 /// The same, and maybe without the log, as a slow structure change does.
 priv fn save_either(s: Session, keeps: u64, logged: bool) -> u64 needs { std.sys.Fs } fails { Error } {
+    spoil(s, keeps)
     let w = if logged { s.begin()? } else { begin_by_asking(s)? }
     let made: Result<u64, Error> = try { if !logged { copy_rows(mut w, s, keeps)? }; add_next(mut w, s, keeps)? }
     match move made {
@@ -162,6 +163,7 @@ priv fn writes(db: Store, who: u64, count: u64, keeps: u64, h: Heard) needs { st
             .Err(e) => { heard_error(h, e); return },
         }
         raise(h.log_most, db.log.used())
+        if !keeps_little(db.core) { let _ = dbg("too much memory is waiting"); let _ = h.wrong.fetch_add(1, .Relaxed) }
     }
 }
 
@@ -705,14 +707,14 @@ test "threads: a page's number can be used again while somebody writes out" {
                 let Write { inner, base, .. } = move w
                 made?
                 s.ready_for(inner.pages(), .Ordinary)?
-                let sealed = seal(s.store, s.reader(), move inner)?
+                let hemolith.pages.SealedBytes { sealed, bytes, .. } = seal_bytes(s.store, s.reader(), move inner)?
                 for p in sealed.pages { if s.store.with_desk({ mut d => try d.unwritten.get(p.at.page) }) is .Ok(u) && u.at != p.at { used_again += 1 } }
-                let put = try put_pages_with(s, sealed) { => other.write_out() ?? {} }
+                let put = try put_pages_with(s, sealed, bytes) { => other.write_out() ?? {} }
                 assert !s.store.is_stopped()
                 put?
                 let .Some(log) = s.log else { assert false; return }
                 let logged = append(s, log, 0, change(1, key, "x").view_of(), .Ordinary)?
-                s.store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
+                s.store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed, move bytes)
                 s.store.turn.release(1)
                 s.wait_for(logged)?
                 // Nothing has been written out since, so the pages that this one replaced can still be on the list next time.

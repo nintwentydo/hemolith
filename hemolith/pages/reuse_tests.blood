@@ -1,0 +1,194 @@
+/// Making pages in memory that an earlier write has finished with. Whatever was in it, nothing may be different.
+namespace hemolith.pages
+
+/// Memory with all sorts in it: nothing, a few bytes, a whole page of them, or more than a page.
+priv fn rubbish(mut t: std.rand.Rng) -> Vec<u8> {
+    let len = match t.below(5) { 0 => 0, 1 => t.below(PAGE), 2 => PAGE + 1 + t.below(PAGE), _ => PAGE }
+    let b = if t.below(3) == 0 { Vec.filled<u8>(len, 0xA5) } else { std.rand.stream_bytes(t.next(), len) }
+    if t.below(2) == 0 { b.reserve(PAGE) }
+    b
+}
+
+test "a whole page is copied, whatever was in the memory it goes to" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    for _ in 0u64..40 {
+        let page = std.rand.stream_bytes(t.next(), PAGE)
+        // Pages are mostly zeros in places, and that's where old bytes would show.
+        let from = t.below(PAGE)
+        for i in from..std.num.min(PAGE, from + t.below(5000)) { page[i] = 0 }
+        let .Some(words) = PageWords.from_bytes(page) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+        let out = rubbish(mut t)
+        assert words.as_view().copy_page(mut out)
+        assert out == page
+        // The way it was done before.
+        let old: Vec<u8> = []
+        assert words.as_view().copy_out(0, PAGE, mut old)
+        assert out == old
+        let .Some(bytes) = PageBytes.over(page) else { std.test.fail_msg("a whole page wasn't accepted"); return }
+        for i in 0u64..WORDS + 2 { assert PageSource.word(bytes, i) == words.as_view().word(i) }
+    }
+}
+
+test "part of a page isn't copied, and leaves nothing behind" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    for n in [0u64, 1, WORDS - 1, WORDS + 1] {
+        let words = [std.sync.Atomic.new<u64>(7) for _ in 0u64..n]
+        let out = rubbish(mut t)
+        assert !(PageView { words: words.view_of() }).copy_page(mut out)
+        assert out.len() == 0
+        assert PageBytes.over(Vec.filled<u8>(n * 8, 7)).is_none()
+    }
+    assert PageBytes.over(Vec.filled<u8>(PAGE - 1, 7)).is_none()
+    assert PageBytes.over(Vec.filled<u8>(PAGE + 1, 7)).is_none()
+}
+
+/// One change to a write. The same `x` always makes the same one.
+priv fn change_from<S: PageReader + std.Copy>(mut w: Write<S>, x: u64) needs { std.sys.Fs } fails { Error } {
+    let t = std.rand.seeded(x)
+    let tree = 1 + t.below(3)
+    let key = key_of(mut t, tree - 1)
+    let what = t.below(20)
+    if what < 5 { let _ = w.delete(tree, key)? }
+    else if what == 5 && t.below(6) == 0 { w.clear(tree)? }
+    // Some of these take several pages, and some of those are let go of again in the same write.
+    else if what < 8 { w.put(tree, key, std.rand.stream_bytes(t.next(), t.below(40_000)))? }
+    else { w.put(tree, key, val_of(mut t, t.below(4)))? }
+}
+
+/// The pages that a write made, each with where it goes.
+priv fn made_by(s: Sealed) -> Vec<(PageRef, Vec<u8>)> {
+    let all: Vec<(PageRef, Vec<u8>)> = []
+    for p in s.pages { let b: Vec<u8> = []; let _ = p.words.as_view().copy_out(0, PAGE, mut b); all.push((p.at, move b)) }
+    all
+}
+
+test "a write in used memory makes the same pages as one in new memory" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let plain = Toy.new()
+        let used = Toy.new()
+        let memory: Vec<Vec<u8>> = []
+        let again: u64 = 0
+        let left: u64 = 0
+        for round in 0u64..30 {
+            let a = Write.begin(OnShelf { shelf: plain.shelf, file }, plain.names, plain.number + 1)
+            // Whatever is in the memory changes between any two writes.
+            let given = memory.len()
+            memory = [rubbish(mut t) for _ in 0u64..given]
+            let b = Write.begin_with(OnShelf { shelf: used.shelf, file }, used.names, used.number + 1, std.mem.take(mut memory))
+            for _ in 0u64..1 + t.below(if round % 3 == 0 { 60 } else { 4 }) {
+                let x = t.next()
+                change_from(mut a, x)?
+                change_from(mut b, x)?
+                if t.below(4) == 0 {
+                    let p = b.put_down()
+                    // It never holds more than it was given or than it says, whichever is more.
+                    assert p.pages() == in_memory(p) && p.pages() + p.memory.len() <= std.num.max(given, p.pages())
+                    b = p.pick_up(OnShelf { shelf: used.shelf, file })
+                }
+            }
+            let one = a.seal(mut plain.space)?
+            let two = b.seal_bytes(mut used.space)?
+            assert one.names == two.sealed.names && one.number == two.sealed.number
+            let old = made_by(one)
+            assert old.len() == two.sealed.pages.len() && old.len() == two.bytes.len()
+            for i in 0u64..old.len() {
+                let (at, bytes) = old[i]
+                assert two.sealed.pages[i].at == at
+                assert two.bytes[i] == bytes
+                assert checksum(two.bytes[i]) == at.sum
+            }
+            assert one.replaced.len() == two.sealed.replaced.len()
+            for i in 0u64..one.replaced.len() { assert one.replaced[i].page == two.sealed.replaced[i].page && one.replaced[i].born == two.sealed.replaced[i].born }
+            again += given - two.unused.len()
+            left += two.unused.len()
+            // A store keeps the pages somewhere else, and the memory they were made in goes to the next write.
+            for b in two.bytes { memory.push(b.clone()) }
+            memory.append_move(std.mem.take(mut two.unused))
+            // More than any of these writes needs, so that some of it is left over.
+            memory.truncate(12 + round % 9)
+            plain.accept(move one)
+            used.accept(two.into_sealed())
+        }
+        // Both have to have happened, or this shows nothing.
+        assert again > 20 && left > 20
+        no_problems(check_space(OnShelf { shelf: used.shelf, file }, used.space, used.names, []))
+    }
+}
+
+test "a write that fails in used memory changes nothing, and the next one is right" (seed: u64) {
+    let t = std.rand.seeded(seed)
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = stocked(mut t, file, 600)?
+        let before = pages_on(toy)
+        let looks = [std.sync.Atomic.new<u64>(0)]
+        let failed: u64 = 0
+        for _ in 0u64..30 {
+            looks[0].store(0, .Relaxed)
+            // From some page on there's nothing in memory, and the file is empty.
+            let s = Careless { shelf: toy.shelf, file, looks, fail_at: 1 + t.below(40) }
+            let w = Write.begin_with(s, toy.names, toy.number + 1, [rubbish(mut t) for _ in 0u64..8])
+            let done = try { for _ in 0u64..12 { let i = t.below(600); w.put(1 + t.below(2), if t.below(2) == 0 { even_key(i) } else { odd_key(i) }, odd_val(t.below(600)))? } }
+            if done.is_ok() { continue }
+            failed += 1
+            let p = w.put_down()
+            assert p.pages() == in_memory(p)
+            let w = p.pick_up(s)
+            assert (try w.put(1, even_key(1), [1u8])) == .Err(Error.WriteStopped)
+            assert (try { let _ = w.seal_bytes(mut toy.space)? }) == .Err(Error.WriteStopped)
+        }
+        assert failed > 10
+        let after = pages_on(toy)
+        assert before.len() == after.len()
+        for i in 0u64..before.len() { assert before[i] == after[i] }
+        no_problems(check_space(OnShelf { shelf: toy.shelf, file }, toy.space, toy.names, []))
+    }
+}
+
+/// Every page on the shelf, by number. One that isn't there is empty.
+priv fn pages_on(toy: Toy) -> Vec<Vec<u8>> {
+    let all: Vec<Vec<u8>> = []
+    for p in toy.shelf { let b: Vec<u8> = []; if p is .Some(q) { let _ = q.words.as_view().copy_out(0, PAGE, mut b) }; all.push(move b) }
+    all
+}
+
+test "a page that makes no sense is found when it's copied, and again when it's finished" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, toy.names, 1)
+        for i in 0u64..5 { w.put(1, even_key(i), [1u8, 2, 3, 4, 5, 6, 7, 8])? }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let s = OnShelf { shelf: toy.shelf, file }
+        let page = find_tree(s, toy.names, 1)?.at.page
+        let .Some(leaf) = toy.shelf[page.to_u64()] else { std.test.fail_msg("no page"); return }
+        let first = leaf.words.words[0].load(.Relaxed)
+        // Not a tree's page at all, and then one from a later write than this.
+        for (at, wrong) in [(0u64, 0u64), (1, 1000)] {
+            let was = leaf.words.words[at].load(.Relaxed)
+            leaf.words.words[at].store(wrong, .Relaxed)
+            let w = Write.begin_with(s, toy.names, 2, [Vec.filled<u8>(PAGE, 0xA5)])
+            assert (try w.put(1, even_key(9), [1u8, 2, 3, 4, 5, 6, 7, 8])) == .Err(damaged(page))
+            leaf.words.words[at].store(was, .Relaxed)
+        }
+        assert leaf.words.words[0].load(.Relaxed) == first
+        // Two keys in the wrong order. Nothing looks at them on the way down, so it's `seal` that has to notice, and give back every number.
+        let .Some(h) = head_of(leaf.words.as_view()) else { std.test.fail_msg("not a page"); return }
+        let k = h.keys / 8
+        let (x, y) = (leaf.words.words[k].load(.Relaxed), leaf.words.words[k + 1].load(.Relaxed))
+        leaf.words.words[k].store(y, .Relaxed)
+        leaf.words.words[k + 1].store(x, .Relaxed)
+        let free = toy.space.free()
+        let w = Write.begin_with(s, toy.names, 2, [Vec.filled<u8>(PAGE, 0xA5)])
+        w.put(1, even_key(4), [8u8, 7, 6, 5, 4, 3, 2, 1])?
+        let pages = toy.space.pages()
+        assert (try { let _ = w.seal_bytes(mut toy.space)? }) == .Err(damaged(page))
+        assert toy.space.pages() - toy.space.free() == pages - free
+    }
+}

@@ -70,7 +70,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
-            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
+            space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(), memory: [],
             saved: Saved { number: root.number, generation: root.generation, names: root.names, map: root.map, pages: root.pages }, unsure,
             // `save_first` says which log file it is.
             known, log_sizes: known.sizes, log_file: 0, first: 0, promised: 0, unflushed: 0, tidied: 0, written: 0,
@@ -255,10 +255,11 @@ priv fn replay_next<E>(s: Session, mut opening: hemolith.log.Opening, apply: (mu
     let .Some(record) = next else { return false }
     let base = s.store.with_desk { mut d => d.newest }
     let Write { inner, .. } = apply_one<E>(s, record, base, apply)?
-    let sealed = seal(s.store, s.reader(), move inner)?
+    let hemolith.pages.SealedBytes { sealed, bytes, unused } = seal_bytes(s.store, s.reader(), move inner)?
     s.store.make_room(highest(sealed), s.store.spare_after(.Frees))?
-    put_pages(s, sealed)?
-    s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed)
+    put_pages(s, sealed, bytes)?
+    unused.append_move(move bytes)
+    s.store.add(State { number: base.number + 1, logged: record.number, names: sealed.names }, move sealed, move unused)
     s.store.publish(record.number)
     true
 }

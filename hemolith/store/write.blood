@@ -51,7 +51,8 @@ fn Session.begin_in_turn(s: Session) -> Write {
 
 fn Session.start(s: Session, base: State, most: u64) -> Write {
     let reader = s.reader()
-    let begun = hemolith.pages.Write.begin(reader, base.names, base.number + 1)
+    let memory = s.store.with_desk { mut d => std.mem.take(mut d.memory) }
+    let begun = hemolith.pages.Write.begin_with(reader, base.names, base.number + 1, move memory)
     let inner = begun.put_down()
     Write { store: s.store.id, inner, base, most }
 }
@@ -217,8 +218,8 @@ pub fn Write.finish_without_log(move w: Write, s: Session) needs { std.sys.Fs } 
     if id != s.store.id { fail Error.OtherDatabase }
     defer s.store.turn.release(1)
     if (try s.ready_for(inner.pages(), .Ordinary)) is .Err(e) { s.drop_pages(move inner); s.count_refusal(e); fail e }
-    let sealed = seal(s.store, s.reader(), move inner)?
-    let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed)? }
+    let hemolith.pages.SealedBytes { sealed, bytes, .. } = seal_bytes(s.store, s.reader(), move inner)?
+    let placed = try { s.store.make_room(highest(sealed), s.store.spare_after(.Ordinary))?; put_pages(s, sealed, bytes)? }
     if placed is .Err(e) { undo(s.store, sealed); s.count_refusal(e); fail e }
     s.save_now(base, move sealed)?
 }
@@ -280,15 +281,17 @@ fn hand_in(s: Session, move inner: hemolith.pages.Parked, base: State, time: i64
     defer store.turn.release(1)
     if (try s.ready_for(inner.pages(), room)) is .Err(e) { s.drop_pages(move inner); fail e }
     let .Some(log) = s.log else { s.drop_pages(move inner); fail Error.Stopped }
-    let sealed = seal(store, s.reader(), move inner)?
+    let hemolith.pages.SealedBytes { sealed, bytes, unused } = seal_bytes(store, s.reader(), move inner)?
     let logged = try {
         store.make_room(highest(sealed), store.spare_after(room))?
-        put_pages(s, sealed)?
+        put_pages(s, sealed, bytes)?
         append(s, log, time, record, room)?
     } catch { e => { undo(store, sealed); if e == Error.Stopped { store.stop() }; fail e } }
     // Nobody can move the log on to its other file while this write has the turn, so this looks at the right one.
     let looked = try store.look_at_sizes(log.used())
-    store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed)
+    // The cache has its own copy of every page now, so the next write can have their memory.
+    unused.append_move(move bytes)
+    store.add(State { number: base.number + 1, logged, names: sealed.names }, move sealed, move unused)
     if looked.is_err() { store.stop(); fail Error.Stopped }
     logged
 }
@@ -316,29 +319,37 @@ fn highest(sealed: hemolith.pages.Sealed) -> u64 {
     top
 }
 
+/// `seal_bytes`, for pages that don't go in memory but straight to the file.
+fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move parked: hemolith.pages.Parked) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { Error } {
+    seal_bytes(store, reader, move parked)?.into_sealed()
+}
+
 /// Gives a write's new pages their numbers. This can read a page of the tree of names from the disk, so everyone else who needs
 /// the list of pages waits, apart from readers.
-fn seal<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move parked: hemolith.pages.Parked) -> hemolith.pages.Sealed needs { std.sys.Fs } fails { Error } {
+fn seal_bytes<S: hemolith.pages.PageReader + std.Copy>(store: Core, reader: S, move parked: hemolith.pages.Parked) -> hemolith.pages.SealedBytes needs { std.sys.Fs } fails { Error } {
     let w = parked.pick_up(reader)
     store.desk_turn.acquire(1)
     // Blood 0.0.27 won't let a block that's given to a `Mutex` use this reader, so the list comes out and goes back.
     let space = store.desk.with { mut d => std.mem.replace(mut d.space, hemolith.pages.Space.new()) }
-    let done = try w.seal(mut space)
+    let done = try w.seal_bytes(mut space)
     store.desk.with { mut d => d.space = move space }
     store.desk_turn.release(1)
     match done { .Ok(sealed) => sealed, .Err(e) => fail page_error(e) }
 }
 
 /// Puts new pages in memory, where they stay until a tidy-up has written them to the data file.
-fn put_pages(s: Session, sealed: hemolith.pages.Sealed) needs { std.sys.Fs } fails { Error } { put_pages_with(s, sealed, { => })? }
+///
+/// `bytes` is what's on each of them. Nothing in memory uses it afterwards.
+fn put_pages(s: Session, sealed: hemolith.pages.Sealed, bytes: Vec<Vec<u8>>) needs { std.sys.Fs } fails { Error } { put_pages_with(s, sealed, bytes, { => })? }
 
 /// `put_pages`, for a test that does something at the worst moment: a page is in memory, and nothing says yet that it has to be written.
-fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, between: () -> ()) needs { std.sys.Fs } fails { Error } {
+fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, bytes: Vec<Vec<u8>>, between: () -> ()) needs { std.sys.Fs } fails { Error } {
     // An older page with the same number may still be waiting to be written, though nobody needs it. It has to go first. Otherwise a
     // tidy-up could look for it just after the new one took its place.
     s.store.with_desk { mut d => for p in sealed.pages { forget_page(s.store, mut d, p.at.page) } }
-    for p in sealed.pages {
-        let ticket = put_page(s, p)?
+    for i in 0u64..sealed.pages.len() {
+        let p = sealed.pages[i]
+        let ticket = put_page(s, p.at, bytes[i])?
         between()
         s.store.with_desk { mut d => d.unwritten.insert(p.at.page, Unwritten { at: p.at, ticket }) }
     }
@@ -347,10 +358,12 @@ fn put_pages_with(s: Session, sealed: hemolith.pages.Sealed, between: () -> ()) 
 /// How many times to try again when every page that could make room is being looked at. Looks are short.
 priv const TRIES: u64 = 10_000
 
-priv fn put_page(s: Session, p: hemolith.pages.NewPage) -> hemolith.cache.Ticket needs { std.sys.Fs } fails { Error } {
+priv fn put_page(s: Session, at: hemolith.pages.PageRef, bytes: [u8]) -> hemolith.cache.Ticket needs { std.sys.Fs } fails { Error } {
+    // It's always a whole page, because `seal_bytes` checks that.
+    let .Some(page) = hemolith.pages.PageBytes.over(bytes) else { fail page_error(hemolith.pages.Error.Damaged { page: at.page, what: .Contents }) }
     let last = hemolith.cache.Error.Busy
     for _ in 0u64..TRIES {
-        match (try s.store.cache.put(p.at, p.words.as_view())) {
+        match (try s.store.cache.put(at, page)) {
             .Ok(ticket) => return ticket,
             .Err(.Busy) => {},
             .Err(.Full) => s.write_out()?,

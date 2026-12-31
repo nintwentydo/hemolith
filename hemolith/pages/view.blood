@@ -117,6 +117,50 @@ pub fn PageView.copy_out(p: PageView, at: u64, len: u64, mut out: Vec<u8>) -> bo
     true
 }
 
+/// Copies the whole page, so that `out` holds its `PAGE` bytes and nothing else. False if this isn't a whole page, and then
+/// `out` is empty.
+///
+/// `out` can be memory that held something else, because all of it is cleared before the page goes in.
+pub fn PageView.copy_page(p: PageView, mut out: Vec<u8>) -> bool {
+    out.clear()
+    if p.words.len() != WORDS { return false }
+    out.resize_u8(PAGE, 0)
+    store_words(p.words, mut out.view_of_mut())
+    true
+}
+
+/// Putting each word in its place takes about half as long as adding it to the end of a list.
+priv fn store_words(words: [std.sync.Atomic<u64>], mut to: [u8]) {
+    for i in 0u64..WORDS { std.bytes.store_u64_le_slice(mut to, i * 8, words[i].load(.Relaxed)) }
+}
+
+/// A whole page that nobody can change any more, held as plain bytes.
+@derive(Copy)
+pub struct PageBytes { priv bytes: [u8] }
+
+/// `.None` unless there are exactly `PAGE` of them.
+@inline
+pub fn PageBytes.over(bytes: [u8]) -> Option<PageBytes> {
+    if bytes.len() != PAGE { return .None }
+    .Some(PageBytes { bytes })
+}
+
+/// Something that a page can be copied from, a word at a time.
+pub trait PageSource {
+    /// Word number `i`, or `.None` past the end.
+    fn word(p: Self, i: u64) -> Option<u64>
+}
+
+impl PageSource for PageView {
+    @inline(always)
+    fn word(p: Self, i: u64) -> Option<u64> { PageView.word(p, i) }
+}
+
+impl PageSource for PageBytes {
+    @inline(always)
+    fn word(p: Self, i: u64) -> Option<u64> { if i < WORDS { .Some(std.bytes.load_u64_le(p.bytes, i * 8)) } else { .None } }
+}
+
 /// A page's own words, for a page that isn't in a cache.
 pub struct PageWords { priv words: Vec<std.sync.Atomic<u64>> }
 
