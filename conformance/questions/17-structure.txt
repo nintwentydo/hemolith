@@ -3447,6 +3447,196 @@ alter table Item alter column a drop optional, alter column b type int
 misfits Item 1 @x
 
 
+=== The change that took a choice away is the one to blame
+why: The rename comes first, but it spoils nothing. In the first list m has to be there before b goes, so it's about x. In the second b goes first, so it's about y.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, s enum('a', 'b'), m int optional)
+--- rows
+table Item n s m
+x [1, "a", null]
+y [2, "b", 5]
+--- ask
+alter table Item alter column s rename value 'b' to 'z', alter column m drop optional, alter column s drop value 'z'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s rename value 'b' to 'z', alter column s drop value 'z', alter column m drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+
+=== Two dropped choices are two problems
+why: Each list has two or three changes that spoil a row. The earliest one is to blame, and only its own rows count. Nobody has d, so dropping it spoils nothing.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, s enum('a', 'b', 'c', 'd'), m int optional)
+--- rows
+table Item n s m
+x [1, "a", 5]
+y [2, "b", 5]
+z [3, "c", null]
+--- ask
+alter table Item alter column s drop value 'a', alter column m drop optional, alter column s drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @x
+--- ask
+alter table Item alter column s drop value 'd', alter column m drop optional, alter column s drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @z
+--- ask
+alter table Item alter column s drop value 'b', alter column s drop value 'a'
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column s type enum('a', 'c'), alter column m drop optional, alter column s type enum('c')
+--- refuse does_not_fit
+misfits Item 1 @y
+
+=== A field that's written again takes the blame for all of its rows
+why: In the first list y was made before x, but x is written again by the first change, and y only loses b in the second. Without that, y comes first. In the third, s is written again by the last change, so both its choices are that change's, and m comes first. Then there's no m, and both rows count.
+reading: blamed-change, first-problem
+--- schema
+create type Status as enum ('a', 'b');
+create table Item (n int, y Status, x enum('a', 'b'), s enum('a', 'b', 'c'), m int optional)
+--- rows
+table Item n y x s m
+i1 [1, "a", "b", "a", 5]
+i2 [2, "b", "a", "b", 5]
+i3 [3, "a", "a", "c", null]
+--- ask
+alter table Item alter column x type Status;
+alter type Status drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @i1
+--- ask
+alter type Status drop value 'b'
+--- refuse does_not_fit
+misfits Item 1 @i2
+--- ask
+alter table Item alter column s drop value 'a', alter column m drop optional, alter column s type enum('z', 'c')
+--- refuse does_not_fit
+misfits Item 1 @i3
+--- ask
+alter table Item alter column s drop value 'a', alter column s type enum('z', 'c'), alter column m drop optional
+--- refuse does_not_fit
+misfits Item 2 @i1 @i2
+
+=== The last change that made a field required is the one to blame
+why: a is required, then b, then a isn't, then a is again. The first change was undone, so b comes first. In the second list a is already required when it's asked for again, so that changes nothing, and a comes first.
+reading: blamed-change, first-problem
+--- schema
+create table Item (n int, a int optional, b int optional)
+--- rows
+table Item n a b
+x [1, null, 5]
+y [2, 5, null]
+--- ask
+alter table Item alter column a drop optional, alter column b drop optional, alter column a set optional, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @y
+--- ask
+alter table Item alter column a drop optional, alter column b drop optional, alter column a drop optional
+--- refuse does_not_fit
+misfits Item 1 @x
+
+=== A reference can lose a table and get it back
+why: x points at a shop. Shop goes from the list and comes back, so nothing is wrong when the list ends. The same goes for a new name in between.
+reading: table-back, one-rewrite
+--- schema
+create table Shop (n int);
+create table Item (n int);
+create table Trip (n int);
+create table Link (n int, r references Shop | Item | Trip)
+--- rows
+table Shop n
+s [1]
+table Link n r
+x [1, "@s"]
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Shop | Item
+--- changed 0
+--- after
+~ table Link (n int, r references Shop | Item)
+--- ask
+alter table Link alter column r type references Item | Trip;
+alter table Shop rename to Store;
+alter table Link alter column r type references Store | Item
+--- changed 0
+--- after
+~ table Shop to Store
+~ table Link (n int, r references Store | Item)
+~ x {"r": "@s"}
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Store
+--- changed 0
+--- after
+~ table Link (n int, r references Store)
+~ x {"r": "@s"}
+
+=== A table that goes for good doesn't come back
+why: In the first list Shop goes twice, and the second time is after m has to be there, so it's about y. In the second a new table has Shop's name, but x never pointed at that one.
+reading: table-back, blamed-change, dropped-table-ids
+--- schema
+create table Shop (n int);
+create table Item (n int);
+create table Trip (n int);
+create table Link (m int optional, r references Shop | Item | Trip)
+--- rows
+table Shop n
+s [1]
+table Item n
+i [1]
+table Link m r
+x [1, "@s"]
+y [null, "@i"]
+--- ask
+alter table Link alter column r type references Item | Trip, alter column r type references Shop | Item, alter column m drop optional, alter column r type references Item | Trip
+--- refuse does_not_fit
+misfits Link 1 @y
+--- ask
+alter table Link alter column r type references Item | Trip;
+drop table Shop with data;
+create table Shop (n int);
+alter table Link alter column r type references Shop | Item
+--- refuse does_not_fit
+misfits Link 1 @x
+
+=== A check that the list drops again doesn't count
+why: Both tables break a check. Shop has one first, but the same list drops it. Its next one comes after Item's, even if it says the same thing, so the refusal is about Item. In the last list, Shop had no check to ask when a changed its type.
+reading: first-problem
+--- schema
+create table Shop (n int, a int);
+create table Item (n int, a int)
+--- rows
+table Shop n a
+p [1, 5]
+table Item n a
+x [1, 7]
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop drop check (a > 5), add check (a > 6)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop add constraint big check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop drop constraint big, add check (a > 5)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop alter column a type decimal(2);
+alter table Item add check (a > 7);
+alter table Shop add check (a > 5)
+--- refuse check_failed
+misfits Item 1 @x
+--- ask
+alter table Shop add check (a > 5);
+alter table Item add check (a > 7);
+alter table Shop add check (a > 6)
+--- refuse check_failed
+misfits Shop 1 @p
+
 === The kind of problem decides which one a refusal is about
 why: In each request, both changes fail. A table that isn't empty comes first, then a value that doesn't fit, then a clash, then a check. That holds even if the other change is written first, or is about a table that was made first.
 reading: first-problem

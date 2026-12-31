@@ -41,10 +41,10 @@ class Owing:
     def __init__(self):
         self.change = 0         # which change is running, counted from 1
         self.added = {}         # each new field, to the change that added it
-        self.converted = {}     # each field that lost a choice or got another type, to the first change that did it
-        self.required = {}      # each field that stopped being optional, to the first change that did it
+        self.rewritten = {}     # each field that has to be written again in every row, to the change that needs it
+        self.required = {}      # each field that stopped being optional, to the last change that did it
         self.uniques = set()    # the unique rules that are new, or had to be built again
-        self.checks = []        # (a table, the text of a check to ask, or None for all of them)
+        self.checks = []        # (a table, the text of a check to ask), in the order of the request
 
 
 def settle(work):
@@ -62,10 +62,9 @@ def settle(work):
     for names, table in sorted(rules, key=lambda rule: rule[0].made):
         ask_unique(work, table, names)
     asked = {}
-    for made, wanted in owing.checks:
-        found = [said for _, said in tables[made].checks if wanted in (None, said)] if made in tables else []
-        if found:
-            asked.setdefault(made, set()).update(found)
+    for made, said in owing.checks:
+        if made in tables:
+            asked.setdefault(made, set()).add(said)
     for made, wanted in asked.items():
         for rule, said in tables[made].checks:
             if said in wanted:
@@ -83,15 +82,17 @@ def ask_new_fields(work, tables, owing):
 
 
 def ask_values(work, table, owing):
-    """Every value has to fit its field, and a required field needs one. The earliest change comes first, then the field that was
-    made first."""
+    """Every value has to fit its field, and a required field needs one. The rows that one change spoils in one field go together.
+    The earliest change comes first, then the field that was made first."""
     wrong = []
     for f in table.fields.values():
-        rows = work.state.rows[table.name].items()
-        unfit = [id for id, row in rows if row[f.name] is UNFIT]
+        rows, unfit = work.state.rows[table.name].items(), {}
+        for id, row in rows:
+            if isinstance(row[f.name], Unfit):
+                unfit.setdefault(owing.rewritten.get(f.made, row[f.name].change), []).append(id)
         missing = [id for id, row in rows if row[f.name] is None and not f.optional]
-        if unfit:
-            wrong.append((owing.converted[f.made], f.made, unfit, f"{len(unfit)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
+        for change, found in unfit.items():
+            wrong.append((change, f.made, found, f"{len(found)} rows of {table.name} have a {f.name!r} that wouldn't fit."))
         if missing:
             wrong.append((owing.required[f.made], f.made, missing, f"{f.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet."))
     if wrong:
@@ -110,12 +111,12 @@ def refuse_rows(why, table, found):
     raise why
 
 
+@dataclass(frozen=True)
 class Unfit:
-    """Stands for a value its field can't hold any more, until the list ends. A choice that's gone doesn't come back, even if the
-    same list adds one with the same text."""
-
-
-UNFIT = Unfit()
+    """Stands for a value its field can't hold any more, until the list ends. `change` is the one that took it away. A choice
+    that's gone doesn't come back, even if the same list adds one with the same text. A table can, so `was` keeps the row."""
+    change: int
+    was: Ref | None = None
 
 
 def rewrites(old, new, named):
@@ -130,19 +131,21 @@ def rewrites(old, new, named):
     return True
 
 
-def convert(value, old, new):
+def convert(value, old, new, change=0):
     """A saved value in another type. Nothing is ever rounded, and a missing value stays missing."""
-    if value is None or value is UNFIT or new == old:
+    if isinstance(value, Unfit):
+        return value.was if value.was and value.was.table in new.tables else value
+    if value is None or new == old:
         return value
     if new.name == "enum":
-        return Choice(new.choices.index(value.text), value.text) if value.text in new.choices else UNFIT
+        return Choice(new.choices.index(value.text), value.text) if value.text in new.choices else Unfit(change)
     if new.name == "row":
-        return value if value.table in new.tables else UNFIT
+        return value if value.table in new.tables else Unfit(change, value)
     if new.name == "float":
-        return float(value) if int(float(value)) == value else UNFIT
+        return float(value) if int(float(value)) == value else Unfit(change)
     if new.name == "decimal":
-        return Fraction(value) if fits_decimal(value, new.places) else UNFIT
-    return int(value) if value.denominator == 1 and INT_LEAST <= value <= INT_MOST else UNFIT
+        return Fraction(value) if fits_decimal(value, new.places) else Unfit(change)
+    return int(value) if value.denominator == 1 and INT_LEAST <= value <= INT_MOST else Unfit(change)
 
 
 class Changer:
@@ -321,6 +324,8 @@ class Changer:
 
         def act(work):
             def moved(value):
+                if isinstance(value, Unfit) and value.was:
+                    return replace(value, was=moved(value.was))
                 return Ref(now(value.table), value.id) if isinstance(value, Ref) else value
             state = work.state
             state.used = {now(name): ids for name, ids in state.used.items()}
@@ -369,13 +374,14 @@ class Changer:
                           "should end up with straight away.", e.at)
         if old == new and f.enum == named:
             return self.done(e.what)
-        if rewrites(old, new, f.enum or named):
+        again = rewrites(old, new, f.enum or named)
+        if again:
             self.fresh.add((table.name, name))
         default = f.default if f.default is NOW else convert(f.default, old, new)
-        if default is UNFIT and new.name == "enum":
+        if isinstance(default, Unfit) and new.name == "enum":
             raise Refused("choice_in_use", f"{f.default.text!r} is the starting value of {table.name}.{name}, and the new choices "
                           "leave it out.", e.at)
-        if default is UNFIT:
+        if isinstance(default, Unfit):
             raise Refused("does_not_fit", f"The starting value of {name!r} doesn't fit {self.checker.a(new)}. Change or drop it "
                           "first.", e.at)
         back = self.back_name(table.name, name)
@@ -390,9 +396,10 @@ class Changer:
         def act(work):
             work.owing.uniques |= built
             for row in work.state.rows[table.name].values():
-                row[name] = convert(row[name], old, new)
-            work.owing.converted.setdefault(f.made, work.owing.change)
-            work.owing.checks.append((table.made, None))
+                row[name] = convert(row[name], old, new, work.owing.change)
+            if again:
+                work.owing.rewritten[f.made] = work.owing.change
+            work.owing.checks += [(table.made, said) for _, said in table.checks]
         return self.done(e.what, act)
 
     def ends_still_fit(self, table, at):
@@ -408,11 +415,13 @@ class Changer:
         return self.done(e.what)
 
     def drop_optional(self, table, e):
-        table.fields[e.name] = f = replace(self.field(table, e.name, e.at), optional=False)
+        was = self.field(table, e.name, e.at)
+        table.fields[e.name] = f = replace(was, optional=False)
         self.fits_delete_rule(f, e.at)
 
         def act(work):
-            work.owing.required.setdefault(f.made, work.owing.change)
+            if was.optional:
+                work.owing.required[f.made] = work.owing.change
         return self.done(e.what, act)
 
     def fits_delete_rule(self, f, at):
@@ -503,13 +512,16 @@ class Changer:
         if e.name not in table.rule_names:
             raise Refused("unknown_rule", f"{table.name} has no rule called {e.name!r}. "
                           + self.checker.suggest(e.name, table.rule_names), e.at)
-        self.drop_rule(table, table.rule_names[e.name])
-        return self.done(e.what)
+        return self.drop_rule(table, table.rule_names[e.name], e)
 
-    def drop_rule(self, table, rule):
+    def drop_rule(self, table, rule, e):
         table.uniques = [names for names in table.uniques if names != rule]
         table.checks = [(node, said) for node, said in table.checks if said != rule]
         table.rule_names = {name: found for name, found in table.rule_names.items() if found != rule}
+
+        def act(work):
+            work.owing.checks = [found for found in work.owing.checks if found != (table.made, rule)]
+        return self.done(e.what, act)
 
     def drop_unique(self, table, e):
         for name in e.names:
@@ -517,16 +529,14 @@ class Changer:
         found = next((names for names in table.uniques if set(names) == set(e.names) and len(names) == len(e.names)), None)
         if found is None:
             raise Refused("unknown_rule", f"{table.name} has no unique ({', '.join(e.names)}).", e.at)
-        self.drop_rule(table, found)
-        return self.done(e.what)
+        return self.drop_rule(table, found, e)
 
     def drop_check(self, table, e):
         rule = self.checker.rule(table, e.value, e.at)
         found = next((said for node, said in table.checks if node == rule[0]), None)
         if found is None:
             raise Refused("unknown_rule", f"{table.name} has no check ({rule[1]}).", e.at)
-        self.drop_rule(table, found)
-        return self.done(e.what)
+        return self.drop_rule(table, found, e)
 
     def add_ends(self, table, e):
         new = e.value
@@ -603,13 +613,10 @@ class Changer:
         for table, f in fields:
             table.fields[f.name] = replace(f, type=replace(f.type, choices=new), default=f.default and places[now(f.default.text)])
 
-        def moved(value):
-            return places.get(now(value.text), UNFIT) if isinstance(value, Choice) else value
-
         def act(work, table, f):
             for row in work.state.rows[table.name].values():
-                row[f.name] = moved(row[f.name])
-            work.owing.converted.setdefault(f.made, work.owing.change)
+                if isinstance(row[f.name], Choice):
+                    row[f.name] = places.get(now(row[f.name].text), Unfit(work.owing.change))
         return self.done(e.what, *(partial(act, table=table, f=f) for table, f in fields))
 
     def good_choices(self, choices):
@@ -671,6 +678,9 @@ class Changer:
             if rows and not tree.sure:
                 raise Refused("loses_data", f"{name} has {len(rows)} rows. Say drop table {name} with data if you want to lose them.")
             del work.state.rows[name], work.state.used[name]
+            for left in work.state.rows.values():
+                for row in left.values():       # Another table with this name wouldn't be the same one.
+                    row.update({f: Unfit(v.change) for f, v in row.items() if isinstance(v, Unfit) and v.was and v.was.table == name})
             work.gone = {ref for ref in work.gone if ref.table != name}
         return self.done("drop table", act)
 

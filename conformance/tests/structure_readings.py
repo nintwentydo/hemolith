@@ -228,6 +228,31 @@ class StructureReadings:
             asks = ROW, ROW, f"alter table Item {change}"
             self.assertEqual(self.misfits(self.refusal(*asks), *asks)["table"], "Thing")
 
+    def test_blamed_change(self):
+        """The first row has no reference and choice a. The second has a reference and choice b."""
+        ids = [f"019b0000-0000-7000-8000-00000000000{n}" for n in (1, 2)]
+        first, second = (ROW.replace("set n = 1", f"set id = '{id}', n = 1") for id in ids)
+        start = "insert into Shop set n = 1", "insert into Bin set n = 1", first, second.replace("s = 'a'", "s = 'b', r = one(Shop where n = 1), b = one(Bin where n = 1)")
+        optional, required = "alter column r set optional", "alter column r drop optional"
+        for changes, blamed in (((required, "alter column s drop value 'b'"), 1), (("alter column s drop value 'b'", required), 2),
+                                (("alter column s rename value 'b' to 'z'", required, "alter column s drop value 'z'"), 1),
+                                (("alter column s drop value 'b'", required, "alter column s type enum('z', 'a')"), 1),
+                                ((required, "alter column b drop optional"), 1), ((required, "alter column b drop optional", optional, required), 1),
+                                ((required, "alter column s drop value 'b'", optional, required), 2), ((required, "alter column s drop value 'b'", required), 1)):
+            found = self.misfits("does_not_fit", *start, f"alter table Item {', '.join(changes)}")
+            self.assertEqual(found["first"], [ids[blamed - 1]], changes)
+        both = "alter table Item alter column s add value 'c', alter column s drop value 'a', alter column s {}"
+        self.assertEqual(self.misfits("does_not_fit", *start, both.format("drop value 'b'"))["count"], 1)
+        self.assertEqual(self.misfits("does_not_fit", *start, both.format("type enum('z', 'c')"))["count"], 2)
+
+    def test_table_back(self):
+        start = "insert into Shop set n = 1", ROW + ", r = one(Shop where n = 1)", "alter table Item alter column r type references Shop | Bin | Item"
+        lose, change = "alter table Item alter column r type references Bin | Item", "alter table Item alter column r type references "
+        self.tries("does_not_fit", *start, lose)
+        self.shows([[1]], *start, f"{lose}; {change}Item | Shop", f"{change}Shop; select r.n as n from Item")
+        self.shows([[1]], *start, f"{lose}; alter table Shop rename to Store; {change}Store | Bin", f"{change}Store; select r.n as n from Item")
+        self.tries("does_not_fit", *start, f"{lose}; {change}Shop | Bin; {lose}")
+
     def test_dropped_choice(self):
         self.item(None, "alter column s drop value 'b', alter column s add value 'b'")
         self.item("does_not_fit", "alter column s drop value 'a', alter column s add value 'a'")

@@ -476,22 +476,27 @@ class Side:
                 notes.rename(table.made, e.name, e.to)
             case "type":
                 self.convert(after, table, new, e.name, i, notes)
+                if self.written_again(table, new, e.name):
+                    notes.rewritten[key] = i
                 if table.fields[e.name] != new.fields[e.name] or table.enums.get(e.name) != new.enums.get(e.name):
-                    notes.checks.append((table.made, None))
+                    notes.checks += [(table.made, bare(check)) for check in table.checks]
                 if table.fields[e.name] != new.fields[e.name]:
                     notes.build_again(table.made, lambda names: e.name in names, i)
             case "set default":
                 self.set_default(after, new, e.name)
             case "drop default":
                 self.alter(table, f"alter column {quoted(columns_of(e.name, table.fields[e.name])[0][0])} drop default")
-            case "drop optional":
-                notes.required.setdefault(key, i)
+            case "drop optional" if e.name in table.optional:
+                notes.required[key] = i
             case "add value" | "rename value" | "drop value":
                 self.choices(table, new, e.name, e, i, notes)
             case "add unique":
                 notes.rules[table.made, e.names] = i
             case "add check":
                 notes.checks.append((table.made, bare(e.value)))
+            case "drop check" | "drop constraint":
+                rule = bare(e.value) if e.value else table.names[e.name]
+                notes.checks = [found for found in notes.checks if found != (table.made, rule)]
             case "add ends" if e.value.both_ways:
                 notes.build_again(table.made, lambda names: {e.value.a, e.value.b} <= set(names), i)
         if e.what in ("add ends", "drop ends"):
@@ -514,7 +519,8 @@ class Side:
     def replace_values(self, table, f, fits, value, type, i, notes):
         """Gives a column another type. A value that doesn't fit is noted and left out, because its field might not last."""
         column = quoted(f)
-        notes.unfit(table.made, f, i, self.column(f"select id from {quoted(table.name)} where not ({fits})"))
+        for id in self.column(f"select id from {quoted(table.name)} where not ({fits})"):
+            notes.unfits.setdefault((table.made, f), {})[id] = i, None
         self.alter(table, f"alter column {column} type {type} using case when {fits} then {value} end")
 
     def choices(self, table, new, f, e, i, notes):
@@ -530,7 +536,7 @@ class Side:
         (old, before), (to, after) = table.fields[f], new.fields[f]
         column, limit = quoted(f), f"abs({quoted(f)}::numeric) * 1{'0' * after if to == 'decimal' else ''} <= {MOST_DECIMAL}"
         if old == "row":
-            return self.point_at(table, f, before, after, i, notes)
+            return self.point_at(shape, table, f, before, after, i, notes)
         fits = {("int", "decimal"): limit, ("decimal", "decimal"): f"{column} = round({column}, {after or 0}) and {limit}" if to == "decimal" else "",
                 ("decimal", "int"): f"{column} = trunc({column}) and {column} between {-2**63} and {2**63 - 1}",
                 # A float8 becomes a numeric with only 15 digits, so it has to go back to a bigint. The largest one can't.
@@ -542,12 +548,16 @@ class Side:
         self.replace_values(table, f, f"{column} is null or {fits}", value, type, i, notes)
         self.set_default(shape, new, f)
 
-    def point_at(self, table, f, before, after, i, notes):
-        """Changes which tables a reference can point at. With several, its table is in a column of its own."""
+    def point_at(self, shape, table, f, before, after, i, notes):
+        """Changes which tables a reference can point at. With several, its table is in a column of its own. A link that an earlier
+        change took away comes back if its table does. Tables go by their numbers there, so a new name doesn't matter."""
         (*_, (id, _)), name = columns_of(f, ("row", before)), quoted(table.name)
         id, column, where = quoted(id), quoted(f"{f}_table"), f"{quoted(f'{f}_table')}" if len(before) > 1 else f"'{before[0]}'"
         fits = f"({where} in ({', '.join(f"'{x}'" for x in after)}))"
-        notes.unfit(table.made, f, i, self.column(f"select id from {name} where {id} is not null and not {fits}"))
+        number, lost = {x.name: x.made for x in shape.tables.values()}, notes.unfits.setdefault((table.made, f), {})
+        back = {row: (x, target) for x in after for row, (_, was) in lost.items() if was and was[0] == number.get(x) for target in was[1:]}
+        for row, x, target in self.send(f"select id, {where}, {id} from {name} where {id} is not null and not {fits}"):
+            lost[row] = i, (number.get(x), target)
         text = self.engine.types["text"]
         if len(before) == 1 and len(after) > 1:
             self.alter(table, f"add column {column} {text}")
@@ -560,6 +570,20 @@ class Side:
         now = quoted(columns_of(f, ("row", after))[-1][0])
         if now != id:
             self.alter(table, f"rename column {id} to {now}")
+        for row, (x, target) in back.items():
+            del lost[row]
+            self.send(f"update {name} set {now} = '{target}'{f", {column} = '{x}'" if len(after) > 1 else ''} where id = '{row}'")
+
+    @staticmethod
+    def written_again(table, new, f):
+        """Whether a change of type means writing the field again in every row, as `one-rewrite` says in readings.md."""
+        (old, before), (to, after), names = table.fields[f], new.fields[f], (table.enums.get(f), new.enums.get(f))
+        if old == to == "row":
+            return before != after and 1 in (len(before), len(after))
+        if old == to == "enum" and names == (None, None):
+            kept = [c for c in before if c in after]
+            return kept != list(after)[:len(kept)]
+        return (old, before) != (to, after) or names[0] != names[1]
 
     # The end of a list
 
@@ -573,8 +597,10 @@ class Side:
         for table in sorted(tables, key=lambda table: table.made):
             wrong = []
             for n, f in enumerate(table.fields):
-                i, ids = notes.unfits.get((table.made, f), (0, []))
-                wrong += [(i, n, ids)] if ids else []
+                lost = {}
+                for id, (i, _) in notes.unfits.get((table.made, f), {}).items():
+                    lost.setdefault(notes.rewritten.get((table.made, f), i), []).append(id)
+                wrong += [(i, n, ids) for i, ids in lost.items()]
                 lost = [] if f in table.optional else self.missing(table, f, notes)
                 wrong += [(notes.required[table.made, f], n, lost)] if lost else []
             if wrong:
@@ -585,7 +611,7 @@ class Side:
             self.look_unique(table, names)
         asked = {}
         for number, wanted in notes.checks:
-            found = [check for check in made[number].checks if wanted in (None, bare(check))] if number in made else []
+            found = [check for check in made[number].checks if wanted == bare(check)] if number in made else []
             if found:
                 asked.setdefault(number, []).extend(found)
         for number, wanted in asked.items():
@@ -595,7 +621,7 @@ class Side:
 
     def missing(self, table, f, notes):
         column = quoted(columns_of(f, table.fields[f])[-1][0])
-        _, unfit = notes.unfits.get((table.made, f), (0, []))
+        unfit = notes.unfits.get((table.made, f), {})
         return [id for id in self.column(f"select id from {quoted(table.name)} where {column} is null") if id not in unfit]
 
     def look_unique(self, table, names):
@@ -627,25 +653,24 @@ class Notes:
     """What a list has to show about the rows once it ends. A field goes by its table's number and its own name."""
 
     def __init__(self):
-        self.added, self.required, self.unfits = {}, {}, {}     # field to the change that did it, and for the last one the rows too
+        self.added, self.required, self.rewritten = {}, {}, {}      # field to the change that did it
+        self.unfits = {}        # field to the rows it lost a value in, each with the change that took it, and what a link pointed at
         self.rules = {}         # unique rule to the change that made it, or 0 if it was there
-        self.checks = []        # (table's number, a check or None for all of them)
+        self.checks = []        # (table's number, a check)
 
     def start(self, table, i):
         for names in table.uniques:
             self.rules[table.made, names] = i
 
-    def unfit(self, made, f, i, ids):
-        if ids:
-            first, old = self.unfits.get((made, f), (i, []))
-            self.unfits[made, f] = first, old + ids
+    def parts(self):
+        return self.added, self.required, self.rewritten, self.unfits
 
     def forget(self, key):
-        for part in (self.added, self.required, self.unfits):
+        for part in self.parts():
             part.pop(key, None)
 
     def rename(self, made, old, new):
-        for part in (self.added, self.required, self.unfits):
+        for part in self.parts():
             if (made, old) in part:
                 part[made, new] = part.pop((made, old))
         self.rules = {(number, tuple(new if f == old and number == made else f for f in names)): i for (number, names), i in self.rules.items()}
