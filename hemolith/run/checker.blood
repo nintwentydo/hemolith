@@ -34,7 +34,15 @@ priv struct Checker {
     /// Whether an earlier statement of this request changed any rows. If so, a reference can point at a
     /// row that's gone, or that isn't there yet.
     priv changed: bool,
+    /// How many ways in from the other side are being planned, one inside another. See [[from_afar]].
+    priv leads: u32,
+    /// How many there have been so far.
+    priv leads_tried: u32,
+    /// How much planning they've taken. See [[take_lead]].
+    priv lead_effort: u64,
     priv needs: Vec<Need>,
+    /// The tables whose rows the login can read, in order of their numbers. A plan can only start from another table if it's one of these. See `lead.blood`.
+    priv readable: Vec<u32>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
     /// The same ones, to find one quickly.
@@ -141,7 +149,11 @@ priv fn new_checker(shortcuts: bool, cutoff: Cutoff = Cutoff {}) -> Checker {
         sees_headings: false,
         in_rule: false,
         changed: false,
+        leads: 0,
+        leads_tried: 0,
+        lead_effort: 0,
         needs: [],
+        readable: [],
         named: [],
         is_named: std.Map.new(),
         problem: .None,

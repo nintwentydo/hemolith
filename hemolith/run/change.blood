@@ -148,8 +148,16 @@ priv fn blame_rule(mut r: Runner, table: str, rule: str) {
     r.problem = .Some(refusal(why.kind, .None, message))
 }
 
-/// What a statement matched, before anything is changed.
-priv struct Matched { priv numbers: Vec<u64>, priv ids: Vec<std.Uuid> }
+/// The rows that an update matched and what each will be, before anything is changed.
+priv struct Matched {
+    priv numbers: Vec<u64>,
+    priv ids: Vec<std.Uuid>,
+    /// The new rows one after the other, and where each stops.
+    priv bytes: Vec<u8>,
+    priv ends: Vec<u64>,
+    /// Why one of them couldn't be worked out.
+    priv why: Option<Error>,
+}
 
 /// Refuses unless `one` found just the one row.
 priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, at: hemolith.query.Span) fails { Stop } {
@@ -159,17 +167,37 @@ priv fn check_one(mut r: Runner, one: bool, count: u64, what: str, table: str, a
 priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     let t: view TablePlan = p.tables[s.table.to_u64()]
     look_up_ones(p, mut r, s.ones)?
-    let found = Matched { numbers: [], ids: [] }
-    // Every new row is worked out from the old ones before any of them changes.
-    let bytes: Vec<u8> = []
-    let ends: Vec<u64> = []
-    let why: Option<Error> = .None
+    let turns = first_turn(p, mut r, s.body)
+    let result = try new_rows(p, mut r, s, t)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try new_rows(p, mut r, s, t) }
+    let Matched { numbers, ids, bytes, ends, why } = result?
+    check_one(mut r, s.one, numbers.len(), "update", t.name, s.at)?
+    raise(mut r, move why)?
+    let from: u64 = 0
+    for i in 0..numbers.len() {
+        pay_for_bytes(mut r, ends[i] - from)?
+        r.new_row.clear()
+        r.new_row.push_bytes(bytes[from..ends[i]])
+        from = ends[i]
+        check_new_row(p, mut r, t, numbers[i], ids[i])?
+        spend(mut r, 1)?
+        check_time(mut r, 1)?
+        Changes.update(t.number, numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
+    }
+    let_go(mut r, bytes.len() + ends.len() * 32)
+    if !numbers.is_empty() { mark_changed(mut r) }
+    numbers.len()
+}
+
+/// Works out every new row from the old ones, before any of them changes.
+priv fn new_rows(p: Plan, mut r: Runner, s: UpdateStep, t: TablePlan) -> Matched needs { Rows, std.sys.Clock } fails { Stop } {
+    let found = Matched { numbers: [], ids: [], bytes: [], ends: [], why: .None }
     start(p, mut r, s.body)?
     while next(p, mut r, s.body)? {
         let spot = r.spots[0]
         found.numbers.push(spot.number)
         found.ids.push(spot.id)
-        if why.is_some() {
+        if found.why.is_some() {
             hold_other(mut r, 24)?
             continue
         }
@@ -177,29 +205,14 @@ priv fn run_update(p: Plan, mut r: Runner, s: UpdateStep, schema: hemolith.schem
         let made = try changed_row(p, mut r, s, t, spot)
         release(mut r, before)
         if made is .Err(_) {
-            why = .Some(hold_back(mut r, before)?)
+            found.why = .Some(hold_back(mut r, before)?)
             continue
         }
-        bytes.push_bytes(r.new_row)
-        ends.push(bytes.len())
+        found.bytes.push_bytes(r.new_row)
+        found.ends.push(found.bytes.len())
         hold_other(mut r, r.new_row.len() + 32)?
     }
-    check_one(mut r, s.one, found.numbers.len(), "update", t.name, s.at)?
-    raise(mut r, move why)?
-    let from: u64 = 0
-    for i in 0..found.numbers.len() {
-        pay_for_bytes(mut r, ends[i] - from)?
-        r.new_row.clear()
-        r.new_row.push_bytes(bytes[from..ends[i]])
-        from = ends[i]
-        check_new_row(p, mut r, t, found.numbers[i], found.ids[i])?
-        spend(mut r, 1)?
-        check_time(mut r, 1)?
-        Changes.update(t.number, found.numbers[i], r.new_row) catch { e => fail change_refused(mut r, e, schema, s.at) }
-    }
-    let_go(mut r, bytes.len() + ends.len() * 32)
-    if !found.numbers.is_empty() { mark_changed(mut r) }
-    found.numbers.len()
+    move found
 }
 
 /// Puts what a row will be into `new_row`.
@@ -237,12 +250,10 @@ priv fn old_value(r: Runner, t: TablePlan, spot: Spot, slot: u64) -> hemolith.va
 
 priv fn run_delete(p: Plan, mut r: Runner, s: DeleteStep, schema: hemolith.schema.Schema) -> u64 needs { Rows, Changes, std.sys.Clock } fails { Stop } {
     look_up_ones(p, mut r, s.ones)?
-    let numbers: Vec<u64> = []
-    start(p, mut r, s.body)?
-    while next(p, mut r, s.body)? {
-        numbers.push(r.spots[0].number)
-        hold_other(mut r, 8)?
-    }
+    let turns = first_turn(p, mut r, s.body)
+    let result = try numbers_found(p, mut r, s.body)
+    while another_turn(p, mut r, mut turns, result.is_err()) { result = try numbers_found(p, mut r, s.body) }
+    let numbers = result?
     check_one(mut r, s.one, numbers.len(), "delete", table_name(schema, s.table), s.at)?
     if numbers.is_empty() { return 0 }
     let cleared: Vec<RowAt> = []

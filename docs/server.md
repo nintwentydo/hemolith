@@ -1,0 +1,161 @@
+# Running a server
+
+One program, one folder. Everything the server keeps is in the folder you give it, and one program uses that folder at a time.
+
+> There's no release yet, and a newer version doesn't have to open an older one's files. Don't keep anything in Hemolith that you can't lose.
+
+## The commands
+
+| Command | What it does |
+| --- | --- |
+| `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
+| `hemolith create-database FOLDER NAME` | Makes an empty database |
+| `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
+| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
+
+**Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
+
+Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
+
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. A long read can hold it up for longer, until its own time limit.
+
+## Settings
+
+Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. There's no settings file.
+
+| Setting | If you leave it out | What it is |
+| --- | --- | --- |
+| `port` | `7654` | Where it listens |
+| `cache_mb` | `64 MB` | Memory for each database's busy pages. See [memory](#memory). |
+| `time_limit_ms` | `30 seconds` | How long a request gets if it doesn't say |
+| `max_time_limit_ms` | `10 minutes` | The longest a request can ask for |
+| `connections` | `200` | Connections at once |
+| `running` | `64` | Requests running at once. Others wait a second for a turn, and then get `too_busy`. |
+| `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
+| `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
+| `rows` | `10000000` | The most rows in one answer |
+| `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
+| `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
+
+These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes`, `stop_time_ms` and `log_mb`. `hemolith/server/settings.blood` says what each one does.
+
+## Memory
+
+**Each database has a cache of its own, and they don't share.** So 100 databases with the 64 MB they start with can take 6,400 MB for their caches alone. Linux stops a program that takes more memory than there is.
+
+A cache usually takes its memory as it fills, but plan for all of them to be full.
+
+To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
+
+If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
+
+## Open files
+
+Each connection and each database needs a few open files, and Linux limits how many a program can have. The usual limit is too low for 20 databases or more. If there isn't room for them all, the server says how many files it needs, and doesn't start. Raise the limit with `ulimit -n`, or with `LimitNOFILE` in a systemd service. Or allow fewer connections.
+
+## Disk space
+
+A new database takes about 50 MB, even when it's empty. Most of that is two log files and a data file, which start at 16 MB each. They all grow in steps of 16 MB when they need to.
+
+When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
+
+Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well, and so can dropping a table.
+
+Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
+
+## The log
+
+The server writes its log to standard error. This keeps it in a file:
+
+<!-- not run: it would go on for ever -->
+```sh
+./hemolith serve data 2>> hemolith.log
+```
+
+There's a line for each request, with the time, the status, how long it took and who sent it:
+
+<!-- not run: the times are different every time -->
+```text
+2026-12-31T02:31:22.367Z request=2 status=200 code=ok ms=127.874 rows=0 bytes=29 user="ann"
+```
+
+It never has a password, a value or the text of a query in it. If the log can't be written fast enough, lines are left out, and a line says how many.
+
+`GET /health` says whether the server is up. It needs no login.
+
+## After a crash
+
+**If the disk gave errors, [copy the folder](#backups) to another disk before you start the server again.** Keep your last good copy as well.
+
+Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
+
+- **A change that was answered is still there.** The server only answers once the change is on the disk.
+- A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
+
+## Backups
+
+**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, make a folder with a database in it:
+
+```sh
+cd "$(mktemp -d)" &&
+PASSWORD=$(hemolith setup data ann) &&
+hemolith create-database data shipping
+```
+
+This copies the folder, waits until the copy is on its disk, and lists what's in it:
+
+```sh
+cp -aL data copy &&
+find copy -exec sync {} + &&
+hemolith databases copy
+```
+
+```text
+shipping
+```
+
+- **Stop the server first.** The files change while it runs, and a copy made then may be no good.
+- **Don't leave out `sync`.** Until it's finished, a power cut can still take the copy. If any of the three commands fails, don't trust the copy.
+- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
+- **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
+- **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
+- **Check the copy by starting a server on it,** on another port, and asking it something you know the answer to. `hemolith databases` only shows that the files open.
+- **Keep it as private as the server.** It has every row, and a hash of everybody's password.
+- Keep it on another computer or disk. A copy can only be opened by a version that uses the same files.
+
+## Other computers
+
+**The server only listens to programs on its own computer until you say otherwise.** The password goes with every request, and Hemolith doesn't encrypt anything itself. So put something in front that does.
+
+### With Caddy
+
+[Caddy](https://caddyserver.com) takes HTTPS from other computers and passes requests on. This is the whole `Caddyfile`:
+
+<!-- not run: it needs a name and a certificate. It was tried by hand. -->
+```text
+db.example.com {
+    reverse_proxy 127.0.0.1:7654
+}
+```
+
+Tell Hemolith the name, or it refuses requests that use it:
+
+<!-- not run: it would go on for ever -->
+```sh
+./hemolith serve data host_name=db.example.com
+```
+
+Without that, you get `unknown_host`. The check is there so that a web page can't reach your database through a name that points at your computer.
+
+### On a private network
+
+`unprotected_address=10.0.0.5` makes the server listen on that address. **Passwords and data then travel in the open.** Only do this on a network where you trust every computer, or one that encrypts everything, such as a VPN.
+
+## If something goes wrong with a database
+
+One database in trouble doesn't stop the others.
+
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
+- **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
+- **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.

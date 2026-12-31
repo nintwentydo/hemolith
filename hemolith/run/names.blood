@@ -171,9 +171,19 @@ priv fn way_back(mut c: Checker, q: Asked, target: u32, way: hemolith.schema.Inv
             let rows = end_table(c.plan, one)
             need(mut c, .Read, table)
             need(mut c, .Read, rows)
-            SmallTable { source: .Pair { target, table, a: one, b: two, index, rows }, tables: [rows], at }
+            SmallTable { source: .Pair { target, table, a: one, b: two, index, rows, rule: pair_rule(q, table, a, b) }, tables: [rows], at }
         },
     }
+}
+
+/// The unique rule on the two ends of a link and nothing else, or [[NOTHING]].
+priv fn pair_rule(q: Asked, table: u32, a: u16, b: u16) -> u32 {
+    let .Some(t) = seen_table(q, table) else { return NOTHING }
+    for i in 0..t.uniques.len() {
+        let fields: view Vec<u16> = t.uniques[i].fields
+        if fields.len() == 2 && (fields[0] == a && fields[1] == b || fields[0] == b && fields[1] == a) { return t.uniques[i].number }
+    }
+    NOTHING
 }
 
 /// A reference field and the number of its index.

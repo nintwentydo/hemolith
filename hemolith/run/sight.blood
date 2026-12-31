@@ -131,16 +131,18 @@ priv fn out_of_sight(mut c: Checker, q: Asked, at: hemolith.query.Span) -> Stop 
 
 // --- Who may do what ---
 
-/// The tables that a login can't use at all, for one that can't change the structure. Someone who can do that can
-/// see all of it.
-priv fn hidden_tables(s: hemolith.schema.Schema, may: Need -> bool) -> Vec<u32> {
+/// The tables that a login can't use at all. Someone who can change the structure can see all of it, so nothing is hidden from them. The ones
+/// whose rows it can read go in `readable`.
+priv fn hidden_tables(s: hemolith.schema.Schema, may_restructure: bool, may: Need -> bool, mut readable: Vec<u32>) -> Vec<u32> {
     let hidden: Vec<u32> = []
-    for t in s.tables() { if !sees(t.number, may) { hidden.push(t.number) } }
+    for t in s.tables() {
+        if may(Need { action: .Read, table: t.number }) { readable.push(t.number) } else if !may_restructure && !writes(t.number, may) { hidden.push(t.number) }
+    }
     hidden
 }
 
-priv fn sees(table: u32, may: Need -> bool) -> bool {
-    for action in [Action.Read, .Add, .Change, .Delete] { if may(Need { action, table }) { return true } }
+priv fn writes(table: u32, may: Need -> bool) -> bool {
+    for action in [Action.Add, .Change, .Delete] { if may(Need { action, table }) { return true } }
     false
 }
 
