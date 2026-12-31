@@ -35,6 +35,10 @@ test "shortcuts: a change that leaves every row in place keeps the ones after it
             ("insert into Post set author = $hub, at = 250", 1),
             ("insert into Person set id = NEW, name = NEW, boss = $quiet; insert into Post set author = NEW, at = 250", 2),
             ("update Post set author = $quiet where author = $quiet", 1),
+            // Nothing points at any of these by the time it goes. The second deletes two people, and one of them points at the other.
+            ("insert into Person set id = NEW, name = NEW; delete from Person where id = NEW", 0),
+            ("insert into Person set id = NEW, name = NEW, boss = NEW; insert into Person set name = 'x', boss = NEW; delete from Person where id = NEW or name = 'x'", 3),
+            ("insert into Person set id = NEW, name = NEW; insert into Post set author = NEW, at = 250; delete from Post where author = NEW; delete from Person where id = NEW", 3),
             // Nothing can point at a post, so no link can be left behind.
             ("insert into Post set id = NEW, at = 1; delete from Post where id = NEW", 0),
             // This deletes a member and clears a reference too.
@@ -73,6 +77,7 @@ test "shortcuts: a step that may leave something pointing at a missing row ends 
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let gone = crowd_id(9)
         let comes = "insert into Person set id = $gone, name = 'late'"
+        let brief = "insert into Person set id = ${crowd_id(7)}, name = 'brief'"
         let setup = left_setup()
         for (change, repair) in [
             ("insert into Post set author = $gone, at = 0", comes.clone()),
@@ -88,6 +93,11 @@ test "shortcuts: a step that may leave something pointing at a missing row ends 
             ("delete from Person where name = 'nobody'; delete from Person where name = 'p1'", "delete from Post where at = 1"),
             // It deletes the person too, and nothing deletes the post.
             ("delete from Team where name = 't'", "delete from Post where at = 1"),
+            // Two go, and something only points at the first.
+            ("$brief; delete from Person where id = ${crowd_id(1)} or name = 'brief'", "delete from Post where at = 1"),
+            // Nothing points at the row when it goes, but something does later.
+            ("$brief; delete from Person where name = 'brief'; insert into Post set author = ${crowd_id(7)}, at = 0", "delete from Post where at = 0"),
+            ("$brief; delete from Person where name = 'brief'; update Post set author = ${crowd_id(7)} where at = 1", "delete from Post where at = 1"),
         ] {
             // Without anything between them, the request goes through. So only the step that reads can refuse it.
             let through = both_say_afresh(setup, "$change; $repair; select count(*) as n from Post", Params.new())?
@@ -532,5 +542,38 @@ test "shortcuts: a login hears no sooner about a hidden row that's missing than 
         // Someone who can read the table gets the shortcut if the row is there, so this could tell.
         if least[2] >= least[3] { dbg("With the right to read it, it takes ${least[2]} and ${least[3]}.") }
         assert least[2] < least[3]
+    }
+}
+
+test "shortcuts: a delete takes the same work whether a hidden row still points at what it took or not" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Topic (name text unique); create table Payroll (salary int, topic references Topic); create table Post (topic references Topic, at int); create index on Post (at desc)",
+            "insert into Topic set id = ${crowd_id(1)}, name = 'x'; insert into Topic set id = ${crowd_id(2)}, name = 'y'; insert into Topic set id = ${crowd_id(3)}, name = 'z'",
+            "insert into Payroll set salary = 5, topic = ${crowd_id(2)}"]
+        for i in 1..=30u64 { parts.push("insert into Post set topic = ${crowd_id(1)}, at = $i") }
+        let setup = std.text.join(parts, "; ")
+        let least: Vec<u64> = []
+        for (topic, sees, wanted) in [(2u64, false, "delete_blocked"), (3, false, "changed 1"), (2, true, "delete_blocked"), (3, true, "changed 1")] {
+            let ask = "delete from Topic where id = ${crowd_id(topic)}; select at, topic.name as t from Post order by at desc limit 1"
+            let work: u64 = 0
+            loop {
+                let store = store_with(setup)?
+                defer MemoryStore.release(move store)
+                let payroll = number_of_table(store.schema(), "Payroll")
+                let said = limited_end(store, ask, Params.new(), .Work, work, { need => sees && !(need.action is .Structure) || sees_all_but(payroll, need) })
+                if !said.starts_with("work_limit") {
+                    if !said.starts_with(wanted) { dbg("$topic, $sees: $said") }
+                    assert said.starts_with(wanted)
+                    break
+                }
+                work += 1
+            }
+            least.push(work)
+        }
+        if least[0] != least[1] { dbg("It takes ${least[0]} if a hidden row points at it, and ${least[1]} if none does.") }
+        assert least[0] == least[1]
+        // Someone who can read the table loses the shortcut if a row still points there, so this could tell.
+        if least[2] <= least[3] { dbg("With the right to read it, it takes ${least[2]} and ${least[3]}.") }
+        assert least[2] > least[3]
     }
 }

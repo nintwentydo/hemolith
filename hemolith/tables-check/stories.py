@@ -197,6 +197,37 @@ def rules_that_meet():
     return events + request(delete("t2"), delete(*[f"w{i}" for i in range(7)]))
 
 
+@story("a delete that something still points at", "a target deleted, then pointed at", "a deleted row that was pointed at, and let go by the end")
+def what_points_at_a_row_that_went():
+    """A delete looks for what still points at the rows that it took, and `finish` only looks again at the ones where it found something. So each
+    way that a row can come to point at one has a request here."""
+    events = restructure(table("Top", field("n", "int"), ref("up", "Top"), ref("over", "Top", delete="cascade")),
+                         table("Side", ref("top", "Top", delete="cascade")),
+                         table("Low", ref("top", "Top"), ref("also", "Top"), ref("side", "Side"), field("n", "int")))
+    low = lambda name, top, **more: put(name, "Low", top=to(top, "Top"), **more)
+    events += request(*[put(f"t{i}", "Top", n=str(i)) for i in range(16)], low("a", "t1"), low("b", "t2"), low("c", "t3"), low("d", "t4", also=to("t5", "Top")),
+                      put("own", "Top", up=to("own", "Top")), put("s1", "Side", top=to("t6", "Top")), put("e", "Low", side=to("s1", "Side")),
+                      put("t20", "Top", over=to("t7", "Top")), low("f", "t20"), low("g", "t8"), low("h", "t8"))
+    # Nothing points at it: nobody ever did, a new row does later, an old row does later, and one does and stops.
+    events += request(delete("t0")) + request(delete("t9"), low("n1", "t9")) + request(delete("t9"), change("a", top=to("t9", "Top")))
+    events += request(delete("t9"), change("a", top=to("t9", "Top")), change("a", top=to("t1", "Top")))
+    # Something points at it: to the end, until it changes, until it goes, and until it only seems to have changed.
+    events += request(delete("t1")) + request(delete("t2"), change("b", top=None)) + request(delete("t3"), delete("c")) + request(delete("t1"), change("a", n="5"))
+    events += request(delete("t1"), change("a", top=to("t10", "Top")), change("a", top=to("t1", "Top"))) + request(delete("t4", "t5"), change("d", top=None))
+    # Two do, and one stops. A delete that finds nothing comes after one that did, and before one that does.
+    events += request(delete("t8"), change("g", top=None)) + request(delete("t11"), delete("t8"), delete("t12"))
+    # It points at itself, and a cascade gets there from another side.
+    events += request(delete("own")) + request(delete("t6")) + request(delete("t7")) + request(delete("t6"), change("e", side=None)) + request(delete("f"), delete("t7"))
+    # The row that points at it isn't saved yet, or waited for it.
+    events += request(put("t30", "Top"), low("i", "t30"), delete("t30")) + request(low("j", "t31"), put("t31", "Top"), delete("t31")) + request(low("k", "t32"), put("t32", "Top"), delete("t32"), delete("k"))
+    # An undo forgets all of it.
+    events += request(delete("t8"), end="undo") + request(delete("t13")) + request(low("m", "t13", n="1")) + request(low("m", "t14")) + request(delete("t14"))
+    # The rule changes after the delete.
+    drop = lambda name: {"DropField": {"table": "Low", "field": name}}
+    events += request(delete("t8"), ["restructure", {"changes": [drop("top")]}])
+    return events + request(delete("t15"), ["restructure", {"changes": [index("Low", "also")]}], put("o", "Low", also=to("t15", "Top")))
+
+
 @story("a delete that cleared something")
 def several_references_to_clear():
     """One row has two or three to clear at once, to one row that goes or to several."""

@@ -676,11 +676,11 @@ test "rules: a deleted row isn't a target any more, and a delete counts every ro
             assert whole_targets(stays, p)? == [1u64, 3]
             // Row 4 and the two that go with it. The three that are only cleared don't count.
             let cleared: Vec<hemolith.run.RowAt> = []
-            assert hemolith.run.Changes.delete(p, [4], 6, hemolith.run.Cutoff {}, mut cleared)? == 3
+            assert hemolith.run.Changes.delete(p, [4], 6, hemolith.run.Cutoff {}, mut cleared, mut [])? == 3
             assert [x.number for x in cleared] == [6u64, 7, 8]
             // Asking for a row twice, or for one that's gone already, doesn't count either.
             let alone = put_row(schema, "P", 5, [])?
-            assert hemolith.run.Changes.delete(p, [alone, 4, alone, 2], 6, hemolith.run.Cutoff {}, mut cleared)? == 1
+            assert hemolith.run.Changes.delete(p, [alone, 4, alone, 2], 6, hemolith.run.Cutoff {}, mut cleared, mut [])? == 1
             assert (try save_it()) is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].count == 1 && b[0].first == [uid(12)]
             hemolith.run.Changes.undo()
         }

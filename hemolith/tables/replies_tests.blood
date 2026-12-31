@@ -220,7 +220,7 @@ priv fn refuse_too_early(db: Database) -> Vec<Result<hemolith.run.Earlier, hemol
     provide { Tables.Stored(m) } {
         begin_now()?
         let while_open = try hemolith.run.Changes.keep_refusal(refusal)
-        assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [])).is_err()
+        assert (try hemolith.run.Changes.delete(99, [1], 9, hemolith.run.Cutoff {}, mut [], mut [])).is_err()
         [while_open, try hemolith.run.Changes.keep_refusal(refusal)]
     }
 }

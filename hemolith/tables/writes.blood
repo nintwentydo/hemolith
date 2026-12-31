@@ -45,8 +45,9 @@ struct Work {
     bytes: Vec<u8>,
     /// Every row changed since `begin`. It's empty until the structure changes, and `changed` has them all until then.
     earlier: Vec<RowKey>,
-    /// Rows this request deleted, by number and by ID.
-    gone: std.SecureMap<RowKey, std.Uuid>,
+    /// Rows this request deleted, and whether something still pointed at one right after. See [[note_users]].
+    gone: std.SecureMap<RowKey, bool>,
+    /// The same rows by ID, with their numbers.
     gone_ids: std.SecureMap<IdKeyIn, u64>,
     /// References whose target isn't there, by target. One can be out of date, because the row may have changed or gone since. One can
     /// also be there more than once, if its row changed more than once.
@@ -315,8 +316,8 @@ fn update_row(m: Here, plan: Plan, mut d: Desk, table: u32, number: u64, row: [u
 }
 
 /// It finds every row that has to go before it touches one, so a delete that reaches too far stops early and never holds more than
-/// `most` rows in memory. Gives how many went.
-fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+/// `most` rows in memory. Gives how many went. `pointed_from` gets the tables of [[note_users]].
+fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], most: u64, cutoff: hemolith.run.Cutoff, mut cleared: Vec<hemolith.run.RowAt>, mut pointed_from: Vec<u32>) -> u64 needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     let t = table_for(plan, table)?
     let doomed: std.SecureMap<RowKey, ()> = std.SecureMap.with_key(d.work.key)
     for number in numbers {
@@ -352,7 +353,47 @@ fn delete_rows(m: Here, plan: Plan, mut d: Desk, table: u32, numbers: [u64], mos
         remove_row(m, plan, mut d, row)?
     }
     clear_references(m, plan, mut d, doomed, most, cutoff, mut cleared)?
+    note_users(m, plan, mut d, doomed, cutoff, mut pointed_from)?
     doomed.len()
+}
+
+/// Notes in `Work.gone` which of these rows something still points at, through a reference that refuses the delete. `pointed_from` gets the
+/// tables that point at them, each once. Rows with any other rule have gone or been cleared by now.
+///
+/// **If nothing points at a row now, nothing will for the rest of the request,** except a row that's in `Work.pending`. So
+/// [[check_references]] only looks again at the ones that are noted here. This is why:
+///
+/// - A new row, and one that starts to point at something else, looks for its target. It doesn't find one that's gone, so it waits in `pending`.
+/// - A changed row that points at the same as before had its entry already, so this has found it.
+/// - A row that was waiting gets its entry when its target arrives. An ID can't be used twice, so one that's gone never arrives again.
+/// - A cascade or a cleared reference only takes entries away. Each row that a cascade takes is in `doomed`, and is looked for here itself.
+/// - A row that points at itself lost its entries when it went.
+/// - Nobody can undo a part of a request. An undo drops all of `Work`.
+///
+/// A change to the structure can change the delete rules, so after one [[check_references]] looks at every row again.
+priv fn note_users(m: Here, plan: Plan, mut d: Desk, doomed: std.SecureMap<RowKey, ()>, cutoff: hemolith.run.Cutoff, mut pointed_from: Vec<u32>) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+    let lost: Vec<u32> = []
+    for row in doomed.keys_view() { if !lost.contains(row.table) { lost.push(row.table) } }
+    for table in lost {
+        let at = table_for(plan, table)?
+        for i in plan.tables[at].users {
+            if !has_rule(plan, i, .Restrict) || !has_entries(m, plan, mut d, i)? { continue }
+            let from = plan.tables[plan.indexes[i].table].number
+            for row in doomed.keys_view() {
+                cutoff.check()?
+                if row.table != table { continue }
+                let is_used = find_users(m, plan, mut d, i, row, cutoff) { _ => false }?
+                if !is_used { continue }
+                d.work.gone.insert(row, true)
+                if !pointed_from.contains(from) { pointed_from.push(from) }
+            }
+        }
+    }
+}
+
+fn has_entries(m: Here, plan: Plan, mut d: Desk, i: u64) -> bool needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    let entries = d.trees.entries(m, plan.indexes[i].tree, plan.index_spot(i)) catch { e => fail .Failed(e) }
+    entries != 0
 }
 
 priv fn has_rule(plan: Plan, i: u64, rule: hemolith.schema.OnDelete) -> bool { if plan.indexes[i].job is .Points(points) { points.on_delete == rule } else { false } }
@@ -396,7 +437,7 @@ priv fn remove_row(m: Here, plan: Plan, mut d: Desk, row: RowKey) needs { std.sy
     let is_used = !is_ours(m.s.db.keys, row.table, id)
     if is_used { d.trees.write[0].put(m.s.inner, used_tree(row.table), key, []) catch { e => fail store_refusal(e) } }
     d.work.note(row, key, if is_used { .GoneUsed } else { .Gone })
-    d.work.gone.insert(row, id)
+    d.work.gone.insert(row, false)
     d.work.gone_ids.insert(IdKeyIn { table: row.table, id }, row.number)
     d.work.has_deletes = true
 }
