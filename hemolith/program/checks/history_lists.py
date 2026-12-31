@@ -349,6 +349,7 @@ class Reads:
         """Finds the longest good read of each list. Every other one has to be a beginning of it. Gives back the good ones."""
         good = {}
         for key, reads in self.of_list.items():
+            last = {e[0] for e in max(reads, key=lambda r: r[0].sent)[1]}
             reads.sort(key=lambda r: -len(r[1]))
             longest, kept, last_wrong = None, [], None
             for unit, entries in reads:
@@ -367,9 +368,10 @@ class Reads:
                     kept.append((unit, entries))
                 else:
                     i = next(i for i, (x, y) in enumerate(zip(longest, entries)) if x != y)
-                    # If nobody who read more of this list has it anywhere, it's gone, and something else took its place.
-                    is_gone, is_final = all(e[0] != entries[i][0] for e in longest), self.sent[entries[i][0]][0].is_final
-                    kind = f"{'a saved write' if is_final else 'something that was seen'} is gone, and another took its place" if is_gone else "two reads of a list don't agree on what came first"
+                    # Whichever of the two isn't in the last read of this list has gone, and the other one took its place.
+                    gone = [self.sent[value][0] for value in (longest[i][0], entries[i][0]) if value not in last]
+                    who = "a saved write" if any(writer.is_final for writer in gone) else "something that was seen"
+                    kind = f"{who} is gone, and another took its place" if gone else "two reads of a list don't agree on what came first"
                     self.wrong(unit, kind,
                                f"At place {i + 1} of list {key[0]} ({key[1]}) it saw {entries[i]}, and {self.history.about(longest_unit)} saw {longest[i]}.", NO_ORDER)
             if longest is not None:

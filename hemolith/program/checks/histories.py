@@ -111,9 +111,9 @@ class Recorder:
         except OSError as e:
             print(f"PROBLEM  {text}\n         It isn't in the history: {e}", flush=True)
 
-    def finish(self, extra=0):
+    def finish(self, extra=0, waited_for=()):
         """The last line. Without it, or with fewer lines before it, a history has lost its end. `extra` is how many seconds longer it took."""
-        self.write(what="finished", at=time.monotonic_ns(), lines=self.lines, extra=extra)
+        self.write(what="finished", at=time.monotonic_ns(), lines=self.lines, extra=extra, waited_for=waited_for)
 
     def close(self):
         try:
@@ -466,7 +466,7 @@ def record(program, name, path, given, seed):
                     recorder.problem(f"The last look at {wants} got no whole answer.")
             first.drop(0)
             place.end("stopped", rng)
-            recorder.finish(extra)
+            recorder.finish(*extra)
     except (Exception, SystemExit):
         recorder.problem(f"The run broke: {traceback.format_exc()}")
     finally:
@@ -485,12 +485,17 @@ def set_up(program, given):
 
 def break_now_and_then(place, recorder, rng, given, kills, needs):
     """Ends the server at random moments, and starts it again, until the time is up and the run has what it needs, as far as that can be
-    counted on the way. Gives back how many seconds longer that took."""
+    counted on the way. Gives back how many seconds longer that took, and what for."""
     server, began, since = place.server, time.monotonic(), 0
     until, longest, now = began + given.seconds, began + given.seconds * LONGEST, began
     moments = sorted(began + rng.uniform(0.3, given.seconds) for _ in range(kills))
-    can_wait_for = needs.keys() - NOT_COUNTED
-    while now < until or now < longest and any(recorder.tally[what] < needs[what] for what in can_wait_for):
+    waited_for = set()
+    while True:
+        if now >= until:
+            missing = {what for what in needs.keys() - NOT_COUNTED if recorder.tally[what] < needs[what]}
+            if not missing or now >= longest:
+                break
+            waited_for |= missing
         time.sleep(0.01)
         now = time.monotonic()
         if not server.alive():
@@ -514,7 +519,7 @@ def break_now_and_then(place, recorder, rng, given, kills, needs):
             time.sleep(rng.random() * 0.25)
             place.end(hard, rng)
         place.start()
-    return max(0, now - until)
+    return (now - until, sorted(waited_for)) if waited_for else (0, [])
 
 
 def judge(history):
@@ -582,7 +587,8 @@ def say(history, found, took):
     s, c = history.settings, found.counts
     print(f"{s['workload']}, seed {s['seed']}: {c['units']} transactions from {c['clients']} clients, in {c['tries']} tries. Checked in {took:.1f} s.")
     if extra := (history.finish or {}).get("extra"):
-        print(f"  It took {s['seconds']:g} s and {extra:.0f} s more, because it didn't have what it needs by then. Was the disk busy?")
+        waited_for = ", ".join(history.finish.get("waited_for", ["not written down"]))
+        print(f"  The clients went on for {extra:.0f} s after their {s['seconds']:g} s, until the run had enough of these: {waited_for}. Was the disk busy?")
     print("  " + ", ".join(f"{k}: {n}" for k, n in sorted(c.items()) if k not in ("units", "clients", "tries", "ends")), flush=True)
     found.show()
 

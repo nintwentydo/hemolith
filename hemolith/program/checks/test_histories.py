@@ -327,6 +327,21 @@ class HandWritten(unittest.TestCase):
                     s.unit({"read": {"every_name": True}}, sent, 7, whole([]))
                     self.expect(s, wanted)
 
+    def test_which_of_two_has_gone(self):
+        """Two reads disagree about place 1. Whichever isn't in the last read has gone, even if a longer read had it."""
+        saved, seen = ("a saved write is gone, and another took its place", "something that was seen is gone, and another took its place")
+        for last, wanted in (([3], {seen}), ([1, 2], {saved}), ([4], {saved, seen}), ([3, 1], set())):
+            with self.subTest(last=last):
+                s = Story()
+                for value in (1, 2, 4):
+                    s.write(value, 12, 13, 1, None, None)
+                s.read(2, 2.5, {12: ([1, 2], [])})
+                s.ended(1, 3)
+                s.write(3, 12, 13, 4, 5, {12: ([3], [])}, server=2)
+                s.read(8, 9, {12: (last, [])}, server=2)
+                self.assertEqual({kind for _, kind in s.found().kinds() if "gone" in kind}, wanted)
+                self.assertEqual((NO_ORDER, "two reads of a list don't agree on what came first") in s.found().kinds(), not wanted)
+
     def test_inside_one_answer(self):
         for saw, kind in (({12: ([9], [])}, "a value that nobody sent"), ({12: ([[1, 1, 6]], [[1, 1, 5]])}, "a value isn't as it was sent"), ({13: ([1], [])}, "a value isn't as it was sent"),
                           ({12: ([1, 1], [1])}, "a write happened twice"), ({12: ([[1, 2, 5]], [1])}, "a list has a gap")):
@@ -1592,7 +1607,7 @@ class Recording(unittest.TestCase):
         self.place.end = lambda how, _: ends.append((clock.now, self.place.moves)) if up_since[0] is not None else None
         self.place.server.alive, self.place.server.process, self.place.server.log = lambda: not died, types.SimpleNamespace(returncode=1), lambda: ""
         with unittest.mock.patch.object(histories, "time", clock):
-            extra = histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
+            extra, self.waited_for = histories.break_now_and_then(self.place, self.recorder, random.Random(3), types.SimpleNamespace(seconds=20, plug=False), kills, {histories.MOVES: 1} if needs is None else needs)
         return clock.now, extra, ends
 
     def test_a_slow_disk_makes_a_run_longer(self):
@@ -1600,6 +1615,7 @@ class Recording(unittest.TestCase):
             took, extra, _ = self.pace(fills=fills)
             self.assertAlmostEqual(took, wanted, delta=0.05)
             self.assertAlmostEqual(extra, wanted - 20, delta=0.05)
+            self.assertEqual((extra > 0, self.waited_for), (wanted > 20, [histories.MOVES] if wanted > 20 else []))
         # What can't be counted on the way is nothing to wait for. Neither is a server that has gone.
         self.assertAlmostEqual(self.pace(needs={"units that overlapped an earlier one": 5})[0], 20, delta=0.05)
         self.assertAlmostEqual(self.pace(needs={"units that happened": 5})[0], 60, delta=0.05)
@@ -1723,7 +1739,7 @@ class Mistakes(unittest.TestCase):
                 self.assertIn(verdict, (NO_ORDER, NOT_IN_TIME, WRONG))
                 start, _, rest = words.partition(", in ")
                 gone = [w for w in ("a saved write", "something that was seen") if start.startswith(w + " is gone")]
-                self.assertTrue(f'"{start}"' in code or rest in history_ledger.ENDS_OF_ONE and start in code or gone and f"{gone[0]}'" in code, kind)
+                self.assertTrue(f'"{start}"' in code or rest in history_ledger.ENDS_OF_ONE and start in code or gone and f'"{gone[0]}"' in code and start.removeprefix(gone[0]) in code, kind)
 
     def test_the_code_is_there_once(self):
         for m in history_mistakes.MISTAKES:
