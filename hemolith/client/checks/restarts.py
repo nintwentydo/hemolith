@@ -22,7 +22,7 @@ from pathlib import Path
 
 import typed
 from programs import STUB, WORKSPACE, Driver, build_driver
-from proxy import Fault, Proxy, managed_by
+from proxy import Fault, Proxy, length_of, managed_by
 
 sys.path.insert(0, str(WORKSPACE / "hemolith/program/checks"))
 from real import Real, build as build_server  # noqa: E402
@@ -86,9 +86,12 @@ class Bench:
         restarting.result()
         copies = self.proxy.copies_of(tag)
         self.copies[min(3, sum(c.reached for c in copies))] += 1
-        # If the client heard nothing back, that one may have happened, and a change has no ID to say that the next is the same one.
-        if do == "manage" and any(not c.given for c in copies[:-1]):
+        # Without a whole reply, that one may have happened, and a change has no ID to say that the next is the same one.
+        unclear = [length_of(c.given) is None for c in copies]
+        if do == "manage" and any(unclear[:-1]):
             self.problems.append(f"It sent a change {len(copies)} times, and nobody knew what became of an earlier one: {said}")
+        if do == "manage" and unclear and unclear[-1] and said.outcome != "unknown":
+            self.problems.append(f"No whole reply came for a change, so nobody can know what became of it, and the client said {said}")
         return said
 
     def judge(self, said, times):

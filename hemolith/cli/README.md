@@ -285,7 +285,7 @@ hemolith-cli: Removed the database 'farm'.
 These changes have no ID, so the tool never sends one again once it may have happened. It ends with 4, and shows the command to run to find out. Mostly that's one of the lists.
 
 - **If nobody else changes the same names, you can run the same command again.** If someone else might, look at the list first.
-- **`name_taken` after `user add`:** the user may be yours from the first time. It shows the command that gets you a password that works.
+- **`name_taken` after `user add`:** the user may be yours from the first time. It shows the command that gets you a password that works, unless it's the name you log in with. That user was there before.
 - **`user password` for someone else:** run it again. The first request can still arrive after the second one, and then the password you were shown stops working. So log in with it before you hand it out, and if it ever stops working, run the command again.
 - **Your own password:** keep both until you know which one works. It shows the steps.
 

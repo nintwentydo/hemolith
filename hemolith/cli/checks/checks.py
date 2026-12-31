@@ -581,7 +581,8 @@ def a_try_that_never_goes_out_settles_nothing(b):
         assert int(server.client().value("total")) == 1
         # The same with an ID on the command line. This one only happened if the server says so.
         limited = subprocess.run(["bash", "-c", 'ulimit -n 5; exec "$@"', "bash", b.tool, "run", "add 1 ;", "--write-id", first], env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
-        assert limited.returncode == 4 and limited.stdout == "" and "run exactly the same command again" in limited.stderr and first in limited.stderr, limited
+        assert limited.returncode == 4 and limited.stdout == "" and first in limited.stderr, limited
+        assert "as unclear as before" in limited.stderr and "run exactly the same command again" in limited.stderr, limited
         assert len(relay.seen) == sent + 1, "it was sent"
 
 
