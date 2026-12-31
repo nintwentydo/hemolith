@@ -135,7 +135,7 @@ priv const START_NS: u64 = 5_000_000_000
 
 /// Whether this runs on a thread of its own. If Blood can't start one for a task, it runs the task right where it was started, and one that
 /// waits for whoever started it would wait for ever. They say `go` straight afterwards, so if that doesn't come, this is such a task and it
-/// has to give up.
+/// has to give up. Then nothing watches how long closing takes, which only matters if a disk hangs on the same day.
 priv fn is_on_its_own(go: std.sync.Semaphore) -> bool needs { std.sys.Clock } { go.acquire_timeout(1, std.time.nanos(START_NS)) }
 
 /// Ends the program if closing isn't done by then. The server does the same for requests.
