@@ -120,8 +120,9 @@ python3 bench/bench.py all --size tiny --preset try --work WORK --data DATA    #
 python3 bench/trouble.py --base WORK --data DATA --work FOLDER
 ```
 
-`--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Don't time writes in two runs at once. One would be
-flushing to the disk while the other was being timed.
+`--port-shift 1000` puts the servers on other ports, so a check can run beside a timed run. Stay under 4,600. From port
+32768 on, Linux can give a client that waits for its server the very port that it's knocking on. The client is then connected to itself, and the server
+can't start. Don't time writes in two runs at once. One would be flushing to the disk while the other was being timed.
 
 **How long it takes:** about 9.5 hours for `final` on both sizes, or 4 hours for small alone. For `first` it's about 6 hours, or 2 for small alone.
 Those are worked out from how long each step took on the machine in the results, which was busy. Two parts are guesses, because we haven't done
