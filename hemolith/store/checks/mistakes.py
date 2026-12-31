@@ -251,6 +251,11 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("a root is written after the database has stopped", 'threads: nothing', '', [(TIDY, STOPPED_IN_ROOT, '')]),
     ("a note is written after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    log.note()', '    log.note()')]),
     ("a structure change writes to the log after the database has stopped", 'threads: nothing', '', [(TIDY, '    if store.is_stopped() { fail Error.Stopped }\n    let number = log', '    let number = log')]),
+    ("a tidy-up skips its flush because somebody else is flushing", "threads: a tidy-up doesn't count", '', [(TIDY, PAGES_FLUSH, PAGES_LENGTH + '''    let busy = !store.flush_turn.try_acquire(1)
+    if busy { store.flush_turn.acquire(1) }
+    defer store.flush_turn.release(1)
+    if !busy { store.flush()? }
+''')]),
     ("a tidy-up flushes a burst while somebody else is flushing", 'threads: nobody', '', [
         (TIDY, '    if due {\n        s.flush_turn.acquire(1)\n        defer s.flush_turn.release(1)\n', '    if due {\n')]),
     ("says a save is safe without knowing how long the log's file is", 'errors: a save', '', [(WRITE, '    if looked.is_err() { store.stop(); fail Error.Stopped }\n', '    let _ = looked\n')]),
