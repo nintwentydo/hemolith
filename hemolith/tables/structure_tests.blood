@@ -209,7 +209,10 @@ test "structure: a text index is refused, because nothing would keep it in step 
         let before = fingerprint(mut s)?
         let words: hemolith.schema.Change = .CreateTextIndex { table: "A", name: .None, field: "t" }
         let quick: hemolith.schema.Change = .DropIndex(.On { table: "A", fields: [hemolith.schema.NewIndexField { name: "n" }] })
-        let tries: Vec<Vec<hemolith.schema.Change>> = [[words.clone()], [quick, words]]
+        let table = hemolith.schema.Change.CreateTable(hemolith.schema.NewTable { name: "New", fields: [hemolith.schema.NewField { name: "t", kind: .Text }] })
+        // A new table has no rows to build an index from, so then no step says that there's one.
+        let on_new: hemolith.schema.Change = .CreateTextIndex { table: "New", name: .None, field: "t" }
+        let tries: Vec<Vec<hemolith.schema.Change>> = [[words.clone()], [quick, words], [table, on_new]]
         for changes in tries {
             let m = s.start()?
             defer m.close()
