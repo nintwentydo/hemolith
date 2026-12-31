@@ -375,7 +375,7 @@ class Shapes:
                 id = self.pick(*new, *gone)
                 wanted.add(id)
                 return f"'{id}'"
-            return f"'{self.pick(*added)}'" if added and self.chance(0.3) else self.pick(f"'{self.pick(*self.people)}'", f"'{self.pick(*self.people)}'", self.param(self.pick(*self.people)))
+            return f"'{self.pick(*sorted(added))}'" if added and self.chance(0.3) else self.pick(f"'{self.pick(*self.people)}'", f"'{self.pick(*self.people)}'", self.param(self.pick(*self.people)))
 
         def fresh():
             nonlocal n
@@ -395,7 +395,7 @@ class Shapes:
             return f"insert into Post set id = '{fresh()}', author = {who()}, at = {self.pick(1, 2, 3, 99)}, kind = 'x'{self.pick('', f', about = {who()}')}"
 
         def delete_person():
-            id = self.pick(*(self.people or new), *added)
+            id = self.pick(*(self.people or new), *sorted(added))      # Python orders a set differently each time it runs.
             gone.append(id)
             added.discard(id)
             return f"delete from Person where id = '{id}'"
@@ -703,13 +703,28 @@ class Two(Checks):
             return self.check(case)
         return "same, refused" if said[0][0][1] else "same"
 
+    def agree(self, case):
+        """Compares the four ways with each other, for when the reference can't say what's right."""
+        codes, saved = {}, {}
+        for how, checks in self.ways.items():
+            if checks.program.open(case.schema, case.rows):
+                return
+            codes[how] = code_of(checks.program.ask(case.text, case.params))
+            saved[how] = checks.program.dump()
+        # Which refusal comes first can depend on the order it reads rows in, but not whether there is one.
+        if len({code is None for code in codes.values()}) > 1:
+            raise Different(f"They don't agree, and it's too much for the reference. {codes}")
+        if any(x != saved["With shortcuts"] for x in saved.values()):
+            raise Different("They don't agree about what to save, and it's too much for the reference.")
+
     def check(self, case):
         case = with_fitting_indexes(case)
         asked = self.ask(case)
-        if asked.code == "work_limit":
-            return "too much for the reference"
         for checks in self.ways.values():
             checks.program.reads = only_reads(case)
+        if asked.code == "work_limit":
+            self.agree(case)
+            return "too much for the reference"
         found = {how: self.compare_one(how, checks, case, asked) for how, checks in self.ways.items()}
         # A request can break two rules at once, and which one it meets first depends on the order it reads rows in. Either will do, as
         # `any-one-error` in `conformance/readings.md` says. Each has already been held against the reference.
@@ -776,7 +791,7 @@ def main():
     if checks.troubles:
         print(f"{len(checks.troubles)} were asked twice, because the program broke the first time: {collections.Counter(checks.troubles)}")
     print(f"Of every tenth one, {filled} gave rows. Refusals: {dict(codes)}")
-    return 1 if found else 0
+    return 1 if found or checks.troubles else 0
 
 
 if __name__ == "__main__":

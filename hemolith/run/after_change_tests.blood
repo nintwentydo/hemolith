@@ -161,23 +161,31 @@ test "shortcuts: a small table doesn't need a higher limit with them" {
         let compared: u64 = 0
         for posts in 0..5u64 {
             let rows = std.text.join(["; insert into Post set author = ${crowd_id(1)}, at = $i" for i in 0..posts], "")
-            let setup = "create table Person (name text); create table Post (author references Person, at int); insert into Person set id = ${crowd_id(1)}, name = 'p'$rows"
-            for look in ["select at from Post where author.id = ${crowd_id(1)}", "select at from Post where author.name = 'p'", "select name from Person where exists(Post as x where x.author.name = 'p')"] {
-                let text = "insert into Person set name = 'x'; $look"
+            let setup = "create table Person (name text, boss references Person optional); create table Post (author references Person, at int);
+                create table Link (a references Person, b references Person, from a to b);
+                insert into Person set id = ${crowd_id(1)}, name = 'p'; insert into Person set id = ${crowd_id(2)}, name = 'q', boss = ${crowd_id(1)}$rows"
+            let looks = ["select at from Post where author.id = ${crowd_id(1)}", "select at from Post where author.name = 'p'",
+                "select name from Person where exists(Post as x where x.author.name = 'p')", "select at from Post where author = one(Person where name = 'q').boss",
+                "select at, one(Person where name = 'q').name as who from Post order by at limit 1", "select count(*) as n from paths(Link, 1) where start.name = 'p'"]
+            // The last two change nothing, so the look comes after a step that leaves no trace.
+            let changes = ["insert into Person set name = 'x'", "update Person set name = 'x' where false", "delete from Person where false"]
+            let texts: Vec<str> = []
+            for look in looks { for change in changes { texts.push("$change; $look") } }
+            for text in texts {
                 for i in 0..60u64 {
                     for limits in [Limits { work: i, ..PLENTY }, Limits { memory: i * 40, ..PLENTY }] {
                         let plain = with_limits(setup, text, limits, true)?
                         if plain.ends_with("_limit") { continue }
                         compared += 1
                         let fast = with_limits(setup, text, limits, false)?
-                        if fast != plain { dbg("$posts posts, work ${limits.work}, memory ${limits.memory}: $look says $fast, and plainly $plain") }
+                        if fast != plain { dbg("$posts posts, work ${limits.work}, memory ${limits.memory}: $text says $fast, and plainly $plain") }
                         assert fast == plain
                     }
                 }
             }
         }
         // Otherwise this proves nothing.
-        assert compared > 500
+        assert compared > 5_000
     }
 }
 
@@ -233,14 +241,46 @@ test "shortcuts: what's read while a rule is broken is right" {
             if !said.ends_with(" n | $wanted") { dbg("$breaks; $read: $said, not $wanted") }
             assert said.ends_with(" n | $wanted")
         }
-        // Nothing can save what a walk finds, but it could be refused.
-        for look in ["select count(*) as n from paths(Link, 2) where start.id = $one", "select count(*) as n from reachable(Link) where end.id = $two", "select hops from shortest(Link) where start.id = $one and end.id = $three"] {
+        // Nothing can save what a walk finds, so this looks at it before the request ends. The numbers are from the Python reference.
+        for (look, wanted) in [
+            ("select count(*) as n from paths(Link, 1) where start.id = $one", ["n | 1", "n | 1", "n | 2"]),
+            ("select count(*) as n from paths(Link, 2) where start.id = $one", ["n | 1", "n | 0", "n | 4"]),
+            ("select count(*) as n from paths(Follow, 2) where end.id = $three", ["n | 1", "n | 0", "n | 3"]),
+            ("select count(*) as n from paths(Follow, 1) where start.name = 'p1'", ["n | 1", "n | 1", "n | 3"]),
+            ("select count(*) as n from reachable(Link) where end.id = $two", ["n | 2", "n | 1", "n | 3"]),
+            ("select count(*) as n from reachable(Follow) where start.id = $one and hops <= 1", ["n | 1", "n | 1", "n | 1"]),
+            ("select hops as n from shortest(Link) where start.id = $one and end.id = $three", ["n | 2", "n", "n | 2 | 2"]),
+        ] {
+            let i: u64 = 0
             for (breaks, mends) in [(link.clone(), comes.clone()), (leaves.clone(), moves.clone()), (doubled.clone(), clear.clone())] {
-                let said = both_say_afresh(setup, "$breaks; $look; $mends; select count(*) as n from Seen", Params.new())?
-                if !said.ends_with(" n | 0") { dbg("$breaks; $look: $said") }
-                assert said.ends_with(" n | 0")
+                for plainly in [true, false] {
+                    let said = said_so_far(setup, "$breaks; $look", plainly)?
+                    if said != wanted[i] { dbg("$breaks; $look: $said, not ${wanted[i]}") }
+                    assert said == wanted[i]
+                }
+                assert both_say_afresh(setup, "$breaks; $look; $mends; select count(*) as n from Seen", Params.new())?.ends_with(" n | 0")
+                i += 1
             }
         }
+    }
+}
+
+/// What the last statement of a request gives, though the request hasn't ended and couldn't be saved.
+priv fn said_so_far(setup: str, text: str, plainly: bool) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, Error } {
+    let store = store_with(setup)?
+    defer MemoryStore.release(move store)
+    let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known) catch { e => fail storage_error(e) }
+        let ready = if plainly { check_plainly(request, text, known, Params.new(), 0, anything)? } else { check(request, text, known, Params.new(), 0, anything)? }
+        Changes.begin(ready.known.id, Cutoff {}) catch { _ => fail refusal(.Unsupported, .None, "It couldn't begin.") }
+        let ran_out = false
+        let ran = try run_to_end(ready, PLENTY, .None, ready.allowed, mut ran_out)
+        give_up(false)?
+        let (done, _) = ran?
+        let .Some(answer) = done.answer else { return "nothing" }
+        answer_text(answer)
     }
 }
 
@@ -257,6 +297,29 @@ test "shortcuts: a pair that's linked many times for a while is counted in full"
             assert both_say_afresh(setup, "update Link set a = $p, b = $q where true; $count", Params.new())? == "changed ${links * 2 + 1} n | $links"
             let more = std.text.join(["insert into Link set a = $q, b = $p" for _ in 0..links], "; ")
             assert both_say_afresh(setup, "$more; $count", Params.new())? == "changed ${links * 3 + 1} n | $links"
+        }
+    }
+}
+
+/// Links are read a batch at a time, and a batch takes memory like anything else.
+test "shortcuts: the links between two rows are counted as memory while they're read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (p, q) = (crowd_id(1), crowd_id(2))
+        let people = "insert into Person set id = $p, n = 0; insert into Person set id = $q, n = 0"
+        // With a unique rule, it reads the rule. That can only find so many while the rule is broken.
+        let ruled = "create table Person (n int); create table Link (a references Person, b references Person, between a and b inverse friends, unique (a, b)); $people"
+        let links = std.text.join(["insert into Link set a = $p, b = $q" for _ in 0..340u64], "; ")
+        let broken = "$links; update Person set n = count(friends where id = $q) where id = $p; delete from Link where true; select n from Person where id = $p"
+        // Without one, it reads the links of both. They have one in common.
+        let free = "create table Person (n int); create table Link (a references Person, b references Person, between a and b inverse friends); $people"
+        let others = std.text.join(["; insert into Person set id = ${crowd_id(100 + i)}, n = 0; insert into Link set a = $p, b = ${crowd_id(100 + i)}; insert into Link set a = ${crowd_id(100 + i)}, b = $q" for i in 0..340u64], "")
+        let look = "insert into Person set n = 5; select count(friends where id = $q) as n from Person where id = $p"
+        // A batch has up to 256 links, and each takes a number of 8 bytes at the very least.
+        for (setup, text, wanted) in [(ruled.clone(), broken.clone(), "changed 681"), ("$free; insert into Link set a = $p, b = $q$others", look.clone(), "changed 1")] {
+            assert with_limits(setup, text, Limits { memory: 256 * 8, ..PLENTY }, false)? == "memory_limit"
+            let said = with_limits(setup, text, Limits { memory: 256 * 1_024, ..PLENTY }, false)?
+            if said != wanted { dbg("$text: $said") }
+            assert said == wanted
         }
     }
 }

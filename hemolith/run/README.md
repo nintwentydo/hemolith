@@ -78,8 +78,8 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
 - **A walk of up to three steps** (`where hops <= 3`) never takes a fourth.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
-so a shortcut can find a row too many without harm, but never one too few. Five rules
-are easy to break:
+so a shortcut can find a row too many without harm, but never one too few. These are easy
+to get wrong:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for
   example. So nothing stops early unless no later row could refuse.
@@ -101,9 +101,13 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So a shortcut can never get a request
-  refused, and it never makes one do more than twice the work it's allowed. `turns.blood`
-  has the details.
+  The start of an order is given up like that too, and so is a second plan. So none of these
+  can get a request refused, and none makes one do more than twice the work it's allowed.
+  `turns.blood` has the details.
+- **An index isn't given up.** Finding the rows that point at one person costs a lookup and
+  two units for each row, where looking at the whole table costs one for each. If nearly
+  every row is wanted, a request can need up to about twice the limit that `check_plainly`
+  needs.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.

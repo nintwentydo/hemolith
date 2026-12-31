@@ -327,9 +327,12 @@ priv fn add_over(mut c: Checker, op: Op, at: hemolith.query.Span, value: u32, ca
 }
 
 /// Whether the row that `node` gives could be missing. If so, reading it can be refused, and that costs shortcuts.
+///
+/// A row that was found can't be missing, but this plan is the one that has to do if the other takes too much. So it doesn't count on that
+/// either, and whatever goes without something because of it makes the note: see [[safe_here]] and [[runs_slower]].
 priv fn could_miss(mut c: Checker, node: u32) -> bool {
-    if !c.may_miss || is_found(c.plan, node) { return false }
-    c.lost_shortcut = true
+    if !c.may_miss || c.plan.nodes[node.to_u64()].op is .Row(_) { return false }
+    if !is_found(c.plan, node) { c.lost_shortcut = true }
     true
 }
 

@@ -59,13 +59,13 @@ priv fn wanted_order(p: Plan, order: [SortKey], columns: [u32], level: u32, can_
 
 /// Whether it's safe to leave a row out before all of its columns are worked out: only the first few rows are wanted, and nothing that's
 /// left out could have been refused.
-priv fn can_be_lazy(p: Plan, order: [SortKey], columns: [u32], limited: bool, may_miss: bool) -> bool {
+priv fn can_be_lazy(mut c: Checker, order: [SortKey], columns: [u32], limited: bool) -> bool {
     if !limited || order.is_empty() { return false }
-    for i in 0..columns.len() { if !is_safe(p, columns[i], may_miss) { return false } }
+    for i in 0..columns.len() { if !safe_here(mut c, columns[i]) { return false } }
     for i in 0..order.len() {
         let node = order[i].value
-        if p.nodes[node.to_u64()].op is .Heading(_) { continue }
-        if !is_safe(p, node, may_miss) || has_heading(p, node) { return false }
+        if c.plan.nodes[node.to_u64()].op is .Heading(_) { continue }
+        if has_heading(c.plan, node) || !safe_here(mut c, node) { return false }
     }
     true
 }
@@ -104,9 +104,12 @@ priv fn count_indexes(mut c: Checker, q: Asked, source: Source) needs { std.sys.
 /// row of the source passes anyway.
 priv fn add_loop(mut c: Checker, q: Asked, level: u32, move source: Source, move filters: Vec<u32>, settled: [u32], wanted: Order, reads_rows: bool) -> u32 needs { std.sys.Clock } fails { Stop } {
     count_indexes(mut c, q, source)?
-    let safe: Vec<bool> = [is_safe(c.plan, f, c.may_miss) for f in filters]
+    let safe: Vec<bool> = Vec.with_capacity(filters.len())
     let all_safe = true
-    for ok in safe { if !ok { all_safe = false } }
+    for f in filters {
+        safe.push(safe_here(mut c, f))
+        if !safe[safe.len() - 1] { all_safe = false }
+    }
     let way: Way = .All
     let written = filters.clone()
     if c.shortcuts {
@@ -147,13 +150,20 @@ priv fn is_safe(p: Plan, id: u32, may_miss: bool) -> bool {
     match node.op {
         .Small(s) => return node.reads == NOTHING && p.smalls[s.to_u64()].work is .One,
         .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } | .WithTable(_) => {},
-        .Through { base, .. } | .ThroughId(base) => if may_miss && !is_found(p, base) { return false },
+        .Through { .. } | .ThroughId(_) => if may_miss { return false },
         _ => return false,
     }
     let inside: Vec<u32> = []
     parts(p, id, mut inside)
     for i in 0..inside.len() { if !is_safe(p, inside[i], may_miss) { return false } }
     true
+}
+
+/// [[is_safe]] for the statement that's being planned. If it would be safe with every row there, a second plan can have what this one can't.
+priv fn safe_here(mut c: Checker, id: u32) -> bool {
+    if is_safe(c.plan, id, c.may_miss) { return true }
+    if c.may_miss && is_safe(c.plan, id, false) { c.lost_shortcut = true }
+    false
 }
 
 /// Moves filters that only look at the row itself ahead of ones that follow a reference, and those

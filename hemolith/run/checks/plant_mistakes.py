@@ -52,7 +52,7 @@ MISTAKES = [
     ("the best row so far is taken for the worst", "keeper.blood",
      "if o is .Greater { worst", "if o is .Less { worst"),
     ("a column that can be refused is left for later", "choose.blood",
-     "    for i in 0..columns.len() { if !is_safe(p, columns[i], may_miss) { return false } }\n    for i in 0..order.len() {\n        let node = order[i].value\n",
+     "    for i in 0..columns.len() { if !safe_here(mut c, columns[i]) { return false } }\n    for i in 0..order.len() {\n        let node = order[i].value\n",
      "    for i in 0..order.len() {\n        let node = order[i].value\n"),
     ("an index is trusted for one key more than it gives", "choose.blood",
      "            way.leading = leading\n            way.backwards = backwards\n            score += ONE_FIELD / 8", "            way.leading = leading + 1\n            way.backwards = backwards\n            score += ONE_FIELD / 8"),
@@ -73,7 +73,9 @@ MISTAKES = [
     ("links between two rows cost nothing", "between.blood",
      "        r.states[i].numbers.reset(0)\n        pay_for(mut r, got)?\n", "        r.states[i].numbers.reset(0)\n"),
     ("the links that are kept cost nothing", "between.blood",
-     "            count_buffers(mut r, n)?\n            pay_for(mut r, got)?\n", "            count_buffers(mut r, n)?\n"),
+     "            r.states[n.to_u64()].numbers.reset(0)\n            pay_for(mut r, got)?\n", "            r.states[n.to_u64()].numbers.reset(0)\n"),
+    ("the links of two rows aren't counted as memory", "between.blood",
+     "        count_buffers(mut r, n)?\n        r.states[i].numbers.reset(0)\n", "        r.states[i].numbers.reset(0)\n"),
     ("a limit of 0 ends it though a later row can refuse", "keeper.blood",
      "    if k.most == 0 { return .Unwanted }", "    if k.most == 0 { return .Past }"),
     ("an order is planned though a later row can refuse", "choose.blood",
@@ -99,9 +101,9 @@ MISTAKES = [
     ("a second delete from the same table forgets that it leaves links", "writes.blood",
      "return (c.reached[i].cleared.clone(), c.reached[i].leaves_links)", "return (c.reached[i].cleared.clone(), false)"),
     ("a step runs as if every row was there, though one may not be", "change.blood",
-     "match step_at(ready, i, r.may_miss) {", "match step_at(ready, i, false) {"),
+     "match step_at(ready, i, careful) {", "match step_at(ready, i, r.allowed is .OnlyPlainly) {"),
     ("a later step that's fine takes the note back", "change.blood",
-     "    if !all_there { r.may_miss = true }\n", "    r.may_miss = !all_there\n"),
+     "        let careful = r.may_miss ||", "        if ready.steps[i] is .Insert(_) { r.may_miss = false }\n        let careful = r.may_miss ||"),
     ("only the last row that a step points at counts", "change.blood",
      "if !t.all_there || t.last == Option.Some(to) { return }", "if t.last == Option.Some(to) { return }"),
     ("whether a hidden row is there shows in the work", "change.blood",
@@ -111,7 +113,9 @@ MISTAKES = [
     ("looking for a row isn't counted as work", "change.blood",
      "    r.took_a_chance = true\n    pay_for(mut r, 1)?\n    let number", "    r.took_a_chance = true\n    let number"),
     ("a request that starts over looks for rows again", "change.blood",
-     "let look = !r.may_miss && !(r.allowed is .OnlyPlainly) && !ready", "let look = !r.may_miss && !ready"),
+     "let look = !careful && !ready", "let look = !r.may_miss && !ready"),
+    ("a request that starts over takes the same chance again", "change.blood",
+     "let careful = r.may_miss || r.allowed is .OnlyPlainly\n", "let careful = r.may_miss\n"),
     ("the last change before a read doesn't look for its rows", "change.blood",
      "&& i < ready.quicker[ready.quicker.len() - 1].at", "&& i + 1 < ready.quicker[ready.quicker.len() - 1].at"),
     ("a second plan that takes too much gets the request refused", "ready.blood",
@@ -125,7 +129,9 @@ MISTAKES = [
     ("a reference counts as a row that was found", "checker.blood",
      "        .Small(s) => p.smalls[s.to_u64()].work is .One,\n", "        .Small(s) => p.smalls[s.to_u64()].work is .One,\n        .Own { .. } => true,\n"),
     ("a row that was found counts as one that could be missing", "checker.blood",
-     "if !c.may_miss || is_found(c.plan, node) { return false }", "if !c.may_miss { return false }"),
+     "    if !is_found(c.plan, node) { c.lost_shortcut = true }\n", "    c.lost_shortcut = true\n"),
+    ("the plan that's left if the other takes too much counts on a row that was found", "checker.blood",
+     "if !c.may_miss || c.plan.nodes[node.to_u64()].op is .Row(_) { return false }", "if !c.may_miss || is_found(c.plan, node) { return false }"),
     ("nothing notes that an exists could have been a way in", "lead.blood",
      "if asks_exists(c.plan, filters[i]) { c.lost_shortcut = true }", "if asks_exists(c.plan, filters[i]) { c.lost_shortcut = c.lost_shortcut }"),
     ("a pair with a unique rule between them is only counted up to the first few", "between.blood",
@@ -138,10 +144,12 @@ MISTAKES = [
      "quicker_for(ready, i).is_some() { r.took_a_chance = true }", "quicker_for(ready, i).is_some() { r.took_a_chance = r.took_a_chance }"),
     ("nothing notes that a loop runs slower after a change", "choose.blood",
      "if c.may_miss && runs_slower(c.plan, source, way) {", "if false && runs_slower(c.plan, source, way) {"),
-    ("reading from a row that was found counts as a risk", "choose.blood",
-     "if may_miss && !is_found(p, base) { return false }", "if may_miss { return false }"),
+    ("nothing notes what a row that was found would have allowed", "choose.blood",
+     "    if c.may_miss && is_safe(c.plan, id, false) { c.lost_shortcut = true }\n", ""),
+    ("a batch from a unique rule isn't counted as memory", "between.blood",
+     "        count_buffers(mut r, n)?\n        r.states[n.to_u64()].numbers.reset(0)\n", "        r.states[n.to_u64()].numbers.reset(0)\n"),
     ("a step looks for rows though the shortcuts have ended", "change.blood",
-     "let look = !r.may_miss && !(r.allowed", "let look = !(r.allowed"),
+     "let look = !careful && !ready", "let look = !(r.allowed is .OnlyPlainly) && !ready"),
     ("a read that starts over tries both ways again", "run.blood",
      "    read_once(ready, limits, stop, .OnlyPlainly, mut is_short)?", "    read_once(ready, limits, stop, ready.allowed, mut is_short)?"),
     ("a change that starts over tries both ways again", "run.blood",
@@ -215,6 +223,19 @@ def fresh_copy(folder):
     shutil.copytree(WORKSPACE, folder, dirs_exist_ok=True, ignore=shutil.ignore_patterns(".git", ".blood", "__pycache__", ".planning"))
 
 
+def ask_at_random(folder):
+    """Whether random requests differ from the reference, and what went wrong if they couldn't be asked. They're the same ones each time."""
+    code, said = run(folder, 240, "blood", "build", "hemolith.conform.main", "--release", "-o", "./planted")
+    if code != 0:
+        return False, "it doesn't build"
+    code, said = run(folder, 100, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", "--seconds", "50",
+                     "--quick", "--stop-after", "1", "--seed", "7")
+    # Only a difference counts. If the check itself broke or never ended, that proves nothing.
+    if code == 1 and "\nFirst: " in "\n" + said:
+        return True, ""
+    return False, "" if code == 0 else "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
+
+
 def try_one(folder, mistake, always_random):
     what, name, now, broken = mistake
     path = folder / PACKAGE / name
@@ -233,16 +254,16 @@ def try_one(folder, mistake, always_random):
             failed = [line.split(" (depth")[0].split("shortcuts: ")[-1] for line, after in zip(said.splitlines(), said.splitlines()[1:]) if after.startswith("  fail")]
             by.append("the test “" + "” and “".join(failed) + "”" if failed else "a test")
         if not by or always_random:
-            code, said = run(folder, 240, "blood", "build", "hemolith.conform.main", "--release", "-o", "./planted")
-            if code != 0:
-                return False, "it doesn't build"
-            code, said = run(folder, 100, sys.executable, str(folder / PACKAGE / "checks/shortcuts.py"), "./planted", "--count", "1000000", "--seconds", "50",
-                             "--quick", "--stop-after", "1", "--seed", "7")
-            # Only a difference counts. If the check itself broke or never ended, that proves nothing.
-            if code == 1 and "\nFirst: " in "\n" + said:
+            differs, why = ask_at_random(folder)
+            if why:
+                return False, why
+            if differs:
+                # If the same requests differ without the mistake, they didn't notice it.
+                path.write_text(text)
+                differs, why = ask_at_random(folder)
+                if differs or why:
+                    return False, why or "the random requests differ without the mistake too"
                 by.append("the random requests")
-            elif code != 0:
-                return False, "the random requests " + ("never ended" if code is None else f"broke: {said[-300:]}")
         return bool(by), " and ".join(by) or "nothing noticed"
     finally:
         path.write_text(text)

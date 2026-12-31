@@ -107,6 +107,7 @@ priv fn shared_links(mut r: Runner, n: u32, index: u32, table: u32, kept: u64, a
         }
         if gone { fail damaged(mut r) }
         if more { after = .Some(r.states[i].numbers.numbers()[got - 1]) }
+        count_buffers(mut r, n)?
         r.states[i].numbers.reset(0)
         pay_for(mut r, got)?
         if !more { return .Some(count) }
@@ -122,6 +123,7 @@ priv fn read_near(mut r: Runner, n: u32, index: u32, table: u32) needs { Rows, s
     match read {
         .Fine(got) => {
             count_buffers(mut r, n)?
+            r.states[n.to_u64()].numbers.reset(0)
             pay_for(mut r, got)?
         },
         .NoOtherEnd => fail damaged(mut r),
@@ -146,7 +148,6 @@ priv fn add_near(mut s: LoopState, index: u32, table: u32) -> NearRead needs { R
     }
     if got > 0 { s.near.after = .Some(s.numbers.numbers()[got - 1]) }
     s.near.more = more
-    s.numbers.reset(0)
     if !more { s.near.others.sort_unstable() }
     .Fine(got)
 }
@@ -187,8 +188,9 @@ priv fn links_by_rule(p: Plan, mut r: Runner, n: u32, rule: u32, field: u32, a: 
         r.states[n.to_u64()].numbers.reset(room)
         more = Rows.range(rule, keys, false, mut place, mut r.states[n.to_u64()].numbers) catch { e => fail read_failed(mut r, e) }
         let got = r.states[n.to_u64()].numbers.len()
-        r.states[n.to_u64()].numbers.reset(0)
         if more && got == 0 { fail broken_storage(mut r) }
+        count_buffers(mut r, n)?
+        r.states[n.to_u64()].numbers.reset(0)
         pay_for(mut r, got)?
         count += got
         room = std.num.min(room * 4, MOST_ROWS)
