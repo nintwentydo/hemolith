@@ -6,21 +6,26 @@
 
 ## Build it
 
-From the top folder of the repository:
+The examples on this page use a server of their own. From the top folder of the repository, this builds both programs in a new folder:
 
 ```sh
 TRIAL=$(realpath "$(mktemp -d)") &&
-blood build --release hemolith/cli -o "$TRIAL/hemolith-cli"
+blood build --release hemolith/cli -o "$TRIAL/hemolith-cli" &&
+blood build hemolith.program.main --release -o "$TRIAL/hemolith"
 ```
 
-The examples on this page use a server of their own, in the same new folder. This starts it, and keeps the admin's password in a file that only you can read:
+This makes a database, and keeps the admin's password in a file that only you can read:
 
 ```sh
 cd "$TRIAL" &&
-umask 077 &&
-hemolith setup data ann > password.txt &&
-hemolith create-database data shop
-hemolith serve data &
+(umask 077 && ./hemolith setup data ann > password.txt) &&
+./hemolith create-database data shop
+```
+
+Start the server:
+
+```sh
+./hemolith serve data &
 curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/health && echo
 ```
 
@@ -30,10 +35,10 @@ curl -s --retry 30 --retry-delay 1 --retry-connrefused http://127.0.0.1:7654/hea
 
 ## Send a request
 
-Say who you are once, for every command after it:
+Say who you are and where the server is once, for every command after it:
 
 ```sh
-export HEMOLITH_USER=ann HEMOLITH_DATABASE=shop
+export HEMOLITH_SERVER=127.0.0.1:7654 HEMOLITH_USER=ann HEMOLITH_DATABASE=shop
 ./hemolith-cli run "create table Product (name text unique, price decimal(2), stock int optional)" --password-file password.txt
 ```
 
@@ -71,7 +76,7 @@ Put `$name` where a value goes, and send the value beside it. Use single quotes,
 | `--password-file PATH` | | A file with only your password in it |
 | | `HEMOLITH_PASSWORD` | The password itself |
 
-If you give no password, it asks for one and doesn't show what you type. **A password can't be an option,** because everyone on the computer could see it.
+If you give no password, it asks for one in your terminal and doesn't show what you type. If you pipe a request into it, it can't ask, so use the file or the variable. **A password can't be an option,** because everyone on the computer could see it.
 
 ## For a script
 
@@ -86,7 +91,7 @@ name,price,stock
 "Tea, green",4.50,
 ```
 
-The exit code says what became of the request:
+The exit code of `run` says what became of the request:
 
 | Exit code | What it means |
 | --- | --- |
@@ -105,25 +110,46 @@ The exit code says what became of the request:
 It ended with 1.
 ```
 
-What went wrong goes to standard error, and so does [the error's code](errors.md).
+What went wrong goes to standard error, and so does [the error's code](errors.md), if there is one.
 
 **If it ends with anything but 0, don't use the rows that came out.** They aren't the whole answer.
 
 ## When nobody knows about a change
 
-The tool gives every change a [`write_id`](changes.md#if-you-dont-hear-back), and tries again by itself for up to a minute. The change still happens only once. If it never hears back, it ends with 4 and shows the ID.
+The tool gives every change a [`write_id`](changes.md#if-you-dont-hear-back), and tries again by itself. It does that for up to a minute, or for one whole try if `--time-limit` is longer. The change still happens only once.
 
-**To find out, run the same command again with `--write-id` and that ID, within a day.** Either it's done already, or it happens now. The request has to be exactly the same, down to the last space.
+**If it ends with 4, read what it says.** Usually that's to run the same command again with `--write-id` and the ID that it shows:
 
-Ctrl+C while a change is on its way ends with 4 as well. The change can still happen after that.
+- Run exactly the same command, down to the last space, within a day. If it had `--write-id` already, run it just as it was.
+- You get the first answer, whether the change worked or was refused. If it never happened, it happens now.
+- **Keep to the same server and database.** In another one, or in one that was made again or put back from a copy, the change happens there too.
+- **If it shows an ID and doesn't say to run the command again, that wouldn't help.** Look up [what the code means](changes.md#what-an-error-tells-you), and look at the data.
 
-If the computer stops, or something kills the tool, nobody can tell you the ID. If that would matter, make a UUIDv7 yourself, save it, and give it with `--write-id` the first time.
+Ctrl+C while a change is on its way ends with 4 as well, and the change can still happen after that. If its answer had come already, it ends with 5.
+
+The tool can't always show you the ID, such as when the computer stops or something kills it. **For a change that matters, make a UUIDv7 yourself, save it, and give it with `--write-id` the first time.**
 
 ## Several requests by hand
 
 `./hemolith-cli shell` takes one request after another. End each with `;` at the end of a line. `help` lists what else it knows, and `exit` leaves.
 
-It never saves what you type. For a script, `run` is better, because it stops where something goes wrong.
+**It goes on after a mistake.** So if something went wrong, don't send the whole session again: the changes before and after that can have happened. `again`, on a line of its own, finds out about the last change that nobody knows about. For a script, use `run`.
+
+It never saves what you type.
+
+## Stop the server
+
+```sh
+kill $!
+wait $!
+```
+
+To remove the example too:
+
+```sh
+cd
+rm -r -- "$TRIAL"
+```
 
 ## Another computer
 
@@ -131,8 +157,10 @@ Passwords and data would travel where anyone on the way can read them. So go thr
 
 <!-- not run: it needs another computer -->
 ```sh
-ssh -N -L 7654:127.0.0.1:7654 the-server
+ssh -N -o ExitOnForwardFailure=yes -L 7700:127.0.0.1:7654 the-server
 ```
+
+Leave that running. In another terminal, give the tool `--server 127.0.0.1:7700`.
 
 On a private network that you trust, `--allow-unprotected` connects directly. [With Caddy](server.md#with-caddy) shows how an app can use HTTPS.
 

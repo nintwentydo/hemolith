@@ -8,19 +8,23 @@ Hemolith is made for everyday reading and writing in apps, and for following lin
 
 ## Known faults
 
-These are wrong or untried in Hemolith today. The first three are about losing data, so keep a copy of everything somewhere else.
+These are wrong or untried in Hemolith today. The first four are about losing data, so keep a copy of everything somewhere else.
 
 | What can go wrong | What to do |
 | --- | --- |
-| **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, copy the folder somewhere else before you start the server again. |
-| **If the server is killed, and then the end of a database's log file is wiped or cut off, its last changes are gone and nothing says so.** | Never change the files in the data folder. |
+| **A database can be lost for good if its disk keeps failing.** One can also refuse to open ever again if the server is killed again and again while it opens it. | After a disk error, [copy the folder](server.md#backups) to another disk before you start the server again. Keep your last good copy as well. |
+| **If the server is killed, and then the end of a database's log files is overwritten, the last changes can be gone and nothing says so.** After a normal stop, the server notices. | Never change the files in the data folder. |
+| **`hemolith setup` can replace files of yours,** if they're in a folder called `users` and have the names `data.new`, `log0` or `log1`. | Give it a new folder. If the first setup is stopped partway, start again with another new one. |
 | **Nobody has cut the power to a real computer yet.** Power cuts have only been tried with a pretend disk. | Don't count on it. |
 | If a disk stops answering and gives no error, changes wait until it's back, whatever their time limit. | Check the disk. Then [find out what became of them](changes.md#if-you-dont-hear-back). |
 | While a lot is being saved, other changes can wait for minutes. | [Give each request more time](changes.md#adding-a-lot-of-rows). |
-| A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if you can. |
-| After a crash, no database can be used until the slowest one has opened. | Wait. The log says when the server is listening. |
-| Stopping the server waits for the longest read. | Wait for it, or for its time limit. |
-| A few refusals have the wrong code. A list more than 32 deep gets `broken_answer`. A row that's only just too big gets `row_too_long`, with a 503. | Make the list less deep, or the row smaller. Trying again doesn't help. |
+| If the server's clock was far ahead and is put right, new changes can get `write_id_too_old` until it catches up. | Check the clocks. Never leave out the `write_id` to get around it. |
+| Checking a very big request can take hundreds of MB that `memory_mb` doesn't count. | [Leave room for it](server.md#memory). |
+| A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
+| The server only listens once it has tried to open every database. After a crash or a busy time, that can take a while. | Wait. The log says when it's listening. |
+| A long read goes on after its client has left, and stopping the server can wait for it. | Wait for it, or for its time limit. |
+| A few refusals have the wrong code. With more than 32 lists inside each other, you get `broken_answer`, or `reply_too_big` for a change with a `write_id`. A row that's only just too big gets `row_too_long`, with a 503. | Use fewer lists, or a smaller row. Trying again doesn't help. |
+| Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 
 ## Not there yet
 

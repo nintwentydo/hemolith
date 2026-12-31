@@ -1,6 +1,7 @@
 """One bash for one page, with a home folder of its own. Its blocks run in it one after the other, as someone would paste them."""
 
 import os
+import random
 import re
 import select
 import shlex
@@ -11,11 +12,12 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-BUILD = re.compile(r"^blood build hemolith\.program\.main --release -o (\S+)$", re.M)
-BUILD_TOOL = re.compile(r"^blood build --release hemolith/cli -o (\S+)$", re.M)
+BUILD = re.compile(r"^blood build hemolith\.program\.main --release -o (\S+)(?= &&$|$)", re.M)
+BUILD_TOOL = re.compile(r"^blood build --release hemolith/cli -o (\S+)(?= &&$|$)", re.M)
 SERVE = re.compile(r"\bserve +(?!.*\bport=)([^\s&;|>]+)")
 PORT = re.compile(r"(?<=\bport=)\d+|(?<=127\.0\.0\.1:)\d+|(?<=localhost:)\d+")
 USUAL_PORT = "7654"
+GIVEN = set()  # the ports that other pages have
 PATIENCE = 120  # seconds for one block
 TO_FAIL = 0.5  # seconds that something in the background gets to fail, if no server answers before that
 # All that a page gets of whoever runs the check. With their other variables, an `rm -r "$TRIAL"` could find a folder of theirs.
@@ -62,9 +64,18 @@ def runs_a_server(blocks):
 
 
 def free_port():
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return str(s.getsockname()[1])
+    """A port that nobody has, and that Linux doesn't give out by itself. Otherwise another server can get it before the page's own one
+    starts, and then that one answers the page."""
+    while True:
+        port = random.randrange(20000, 32768)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        if port not in GIVEN:
+            GIVEN.add(port)
+            return str(port)
 
 
 def is_open(port):
@@ -148,10 +159,6 @@ class Shell:
         if BUILD_TOOL.search(block) and not self.tool:
             raise RuntimeError("this block builds the command-line tool, so say --tool with one that's built already")
         block = BUILD_TOOL.sub(lambda m: f"cp {shlex.quote(str(self.tool))} {m[1]}", block)
-        if "hemolith-cli" in block:
-            # It goes to the usual port by itself, without saying so on the page.
-            self.ports[USUAL_PORT] = self.ports[USUAL_PORT] or free_port()
-            block = f"export HEMOLITH_SERVER=127.0.0.1:{USUAL_PORT}\n{block}"
         block = BUILD.sub(lambda m: f"cp {shlex.quote(str(self.program))} {m[1]}", block)
         block = SERVE.sub(rf"serve \1 port={USUAL_PORT}", block)
         for port in PORT.findall(block):

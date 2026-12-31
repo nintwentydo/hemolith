@@ -3,8 +3,8 @@
 
     python3 docs/checks/guide.py [--program HEMOLITH] [--tool HEMOLITH-CLI] [PAGE ...]
 
-Without --program it builds the server. Without a PAGE it checks all of docs/, and sends every request in codes.txt, which has one for
-each error code. codes.txt can be a PAGE too. `docs/checks/example/` shows how a page is written.
+Without --program it builds the server, and without --tool the command-line tool, if a page needs it. Without a PAGE it checks all of
+docs/, and sends every request in codes.txt, which has one for each error code. codes.txt can be a PAGE too. `docs/checks/example/` shows how a page is written.
 
 Each page gets a server and a database of its own, called shipping. Its blocks run in order, and what they change stays. If a page's
 sh blocks start a server, those blocks use that one.
@@ -648,7 +648,6 @@ def main():
     options.add_argument("--reference", type=Path, default=WORKSPACE, help="a folder with another conformance/ in it, to give the second opinion")
     options.add_argument("pages", nargs="*", type=Path, metavar="PAGE")
     given = options.parse_args()
-    shell.Shell.tool = given.tool and given.tool.resolve()
     paths = [p.resolve() for p in given.pages] or sorted(p for p in (WORKSPACE / "docs").rglob("*.md") if CHECKS not in p.parents or p.name == "backup.md")
     if not paths:
         sys.exit("PROBLEM  there are no pages to check")
@@ -658,6 +657,10 @@ def main():
     program = given.program or build()
     if not given.program:
         print(f"note     this took a while, so next time say --program {program}", flush=True)
+    if not given.tool and any(shell.BUILD_TOOL.search(p.read_text()) for p in paths):
+        given.tool = build(entry="hemolith/cli")
+        print(f"note     this took a while, so next time say --tool {given.tool}", flush=True)
+    shell.Shell.tool = given.tool and given.tool.resolve()
     parts = second.load(given.reference), json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())
     if not os.environ.get("PRIVATE_WORDS"):
         print("note     PRIVATE_WORDS isn't set, so nobody looked for private names")
