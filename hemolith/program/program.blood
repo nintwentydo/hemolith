@@ -81,7 +81,7 @@ priv fn say_trouble(e: hemolith.engine.Engine) needs { std.sys.Clock, std.sys.St
 
 priv fn open_folder(folder: str, options: hemolith.engine.Options) -> hemolith.engine.Engine needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let e = open_quietly(folder, options)?
-    say_unknown(folder, e)
+    if about_unknown(folder, e) is .Some(text) { hemolith.server.say_last(text) }
     e
 }
 
@@ -93,16 +93,14 @@ priv fn open_quietly(folder: str, options: hemolith.engine.Options) -> hemolith.
     }
 }
 
-/// Someone who put back an older copy of the list would think that the databases made since then are gone.
-priv fn say_unknown(folder: str, e: hemolith.engine.Engine) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    match (try e.unknown_folders()) {
-        .Ok(names) => if !names.is_empty() {
-            let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
-            let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
-            hemolith.server.say_last("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
-        },
-        .Err(why) => hemolith.server.say_last("Can't look for folders that don't belong to any database: $why."),
-    }
+/// What to say about folders that nobody knows. Someone who put back an older copy of the list would think that the databases made since
+/// then are gone.
+priv fn about_unknown(folder: str, e: hemolith.engine.Engine) -> Option<str> needs { std.sys.Fs } {
+    let names = e.unknown_folders() catch { why => return .Some("Can't look for folders that don't belong to any database: $why.") }
+    if names.is_empty() { return .None }
+    let more = if names.len() > MOST_NAMES { " and ${names.len() - MOST_NAMES} more" } else { "" }
+    let some = std.text.join([names[i].clone() for i in 0..std.num.min(names.len(), MOST_NAMES)], ", ")
+    .Some("These in $folder/databases don't belong to any database on the server's list: $some$more. Nothing uses or deletes them. If someone put back an older copy of $folder/users, they're the databases that were made after it.")
 }
 
 priv fn set_up(folder: str, name: str) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } fails { Failed } {
@@ -131,7 +129,7 @@ priv const START_NS: u64 = 5_000_000_000
 
 /// Whether this runs on a thread of its own. If Blood can't start one for a task, it runs the task right where it was started, and one that
 /// waits for whoever started it would wait for ever. They say `go` straight afterwards, so if that doesn't come, this is such a task and it
-/// has to give up.
+/// has to give up. Then nothing watches how long closing takes, which only matters if a disk hangs on the same day.
 priv fn is_on_its_own(go: std.sync.Semaphore) -> bool needs { std.sys.Clock } { go.acquire_timeout(1, std.time.nanos(START_NS)) }
 
 /// Ends the program if closing isn't done by then. The server does the same for requests.
@@ -160,6 +158,8 @@ priv fn serve(folder: str)
     let (settings, options) = read_settings(folder)?
     let e = open_quietly(folder, options)?
     settings.other_files = e.more_files()
+    // This looks at a disk, which might not answer. So it comes while SIGTERM still ends the program.
+    let unknown = about_unknown(folder, e)
     let shared = std.sync.Shared.new(move e)
     // This has to come before any thread starts, and so before anything is said. Otherwise SIGTERM could end the program there and then.
     let ready = try hemolith.server.get_ready(settings)
@@ -170,7 +170,7 @@ priv fn serve(folder: str)
             fail Failed { text: why.message.clone() }
         },
     }
-    shared.with { e => say_unknown(folder, e) }
+    if unknown is .Some(text) { hemolith.server.say_last(text) }
     let served: Option<str> = .None
     let (go, kept) = (std.sync.Semaphore.new(0), std.sync.Semaphore.new(0))
     let until: u64 = 0
