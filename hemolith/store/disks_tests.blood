@@ -108,3 +108,66 @@ test "disks: the words say which file system it is and what to do" {
     let words = "${Error.UnprovenDisk { kind: BTRFS, reads_directly: true }}"
     assert words.contains("btrfs") && words.contains("allow_unproven_disk")
 }
+
+/// How many flushes have to work before one fails, and what's written after that one.
+priv struct Flushes { left: std.sync.Atomic<u64>, failed: std.sync.Atomic<bool>, written: std.sync.Atomic<u64> }
+
+/// A disk where one flush fails, and everything works again after that.
+priv layer OneFails(f: Flushes): std.sys.Fs needs { std.sys.Fs } {
+    fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
+        if f.left.fetch_sub(1, .Relaxed) == 1 { f.failed.store(true, .Relaxed); fail std.sys.io(.Other { code: std.os.EIO }, "sync") }
+        std.sys.Fs.sync(fd, mode)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if f.failed.load(.Relaxed) { f.written.fetch_add(1, .Relaxed) }
+        std.sys.Fs.write_at(fd, at, bytes)?
+    }
+    ..
+}
+
+/// Opens a database with some writes in its log. The flush after `n` others fails. Gives whether a flush failed, whether the database opened
+/// all the same, and how often it wrote something after the failure.
+priv fn open_with(kind: u64, n: u64, f: Flushes) -> (bool, bool, u64) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error, hemolith.pages.Error } {
+    provide { Kind(kind, .Some(true), true) } {
+        create("/db", Options { allow_unproven_disk: true, ..small() })?
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..20 { save(s, 1, "$i", "saved")? }
+        }
+        f.left.store(n + 1, .Relaxed)
+        let opened = provide { OneFails(f) } {
+            match move (try open<Error>("/db", small(), again)) { .Ok(db) => { let (failed, written) = (f.failed.load(.Relaxed), f.written.load(.Relaxed)); db.close(); (failed, true, written) }, .Err(_) => (f.failed.load(.Relaxed), false, f.written.load(.Relaxed)) }
+        }
+        f.left.store(std.u64.MAX, .Relaxed)
+        // Whatever happened, a new start with a good disk has everything.
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for i in 0u64..20 { assert value_of(s, 1, "$i")? == .Some("saved") }
+        opened
+    }
+}
+
+/// Linux may show things then that aren't on the disk. Where that wasn't tested, nothing may build on them.
+test "disks: a flush that fails while it opens ends that at once, where nobody tested what's left then" {
+    for kind in [hemolith.direct.EXT4, BTRFS] {
+        let (failures, went_on) = (0u64, 0u64)
+        for n in 0u64..100 {
+            let (failed, opened, written) = provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+                open_with(kind, n, Flushes { left: std.sync.Atomic.new(std.u64.MAX), failed: std.sync.Atomic.new(false), written: std.sync.Atomic.new(0u64) })?
+            }
+            if !failed { break }
+            failures += 1
+            if opened { went_on += 1 }
+            if kind == BTRFS { assert !opened && written == 0 }
+        }
+        // One for each of the first round, for each slot, and for the pages and the log besides.
+        assert failures > 6 && failures < 100
+        // Elsewhere there's a second round, and another slot.
+        assert (went_on > 3) == (kind != BTRFS)
+    }
+}

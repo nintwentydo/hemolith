@@ -6,11 +6,24 @@ namespace hemolith.engine
 
 priv const BTRFS: u64 = 0x9123_683E
 
-/// While `fails` is set, the disk can't save anything that's in a file.
-priv layer Breaking(fails: std.sync.Atomic<bool>): std.sys.Fs needs { std.sys.Fs } {
+/// What a disk can do wrong: it can't flush any file, it can't write to one either, or it can't flush the names in database 1's folder.
+priv const FLUSH: u64 = 1
+priv const WRITE: u64 = 2
+priv const NAMES: u64 = 4
+
+/// A disk that does these things wrong for as long as `wrong` has them.
+priv layer Breaking(wrong: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
     fn sync(fd: std.os.Fd, mode: std.os.SyncMode) fails { std.sys.IoError } {
-        if fails.load(.Relaxed) { fail std.sys.io(.Other { code: std.os.EIO }, "sync") }
+        if wrong.load(.Relaxed) & FLUSH != 0 { fail std.sys.io(.Other { code: std.os.EIO }, "sync") }
         std.sys.Fs.sync(fd, mode)?
+    }
+    fn sync_dir_os(folder: std.path.OsPath) fails { std.sys.IoError } {
+        if wrong.load(.Relaxed) & NAMES != 0 && folder.to_str_lossy().ends_with("databases/1") { fail std.sys.io(.Other { code: std.os.EIO }, "sync") }
+        std.sys.Fs.sync_dir_os(folder)?
+    }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        if wrong.load(.Relaxed) & WRITE != 0 { fail std.sys.io(.Other { code: std.os.EIO }, "write") }
+        std.sys.Fs.write_at(fd, at, bytes)?
     }
     ..
 }
@@ -44,22 +57,22 @@ priv fn allowing() -> Options {
 
 test "shut: a database whose disk failed while it was used is only opened again on a disk where that was tested" {
     for kind in [hemolith.direct.EXT4, BTRFS] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { used(kind, std.sync.Atomic.new(false), std.sync.Atomic.new(1u64))? }
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { used(kind, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
     }
 }
 
-priv fn used(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+priv fn used(kind: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
     fails { Error, hemolith.access.Error } {
-    provide { Breaking(fails), Moving(at), Kinds(kind, kind) } {
+    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
         let (ann, allowed) = {
             let (e, ann) = with_ann(allowing())?
             errdefer e.close()
             e.create_database("shop")?
             let allowed = e.allowed(ann, "shop") ?? { e.close(); assert false; return }
             assert ask(e, ann, allowed, .Structure, "create table T (n int)", .None) == .None
-            fails.store(true, .Relaxed)
+            wrong.store(FLUSH, .Relaxed)
             assert ask(e, ann, allowed, .Query, "insert into T set n = 1", .None).is_some()
-            fails.store(false, .Relaxed)
+            wrong.store(0, .Relaxed)
             ten_minutes(e)
             let (_, why) = e.databases()[0]
             let after = ask(e, ann, allowed, .Query, "insert into T set n = 2", .None)
@@ -82,23 +95,23 @@ priv fn used(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64>) 
 }
 
 test "shut: a database that can't be opened because of its disk is only tried again on a disk where that was tested" {
-    for kind in [hemolith.direct.EXT4, BTRFS] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { opened(kind, std.sync.Atomic.new(false), std.sync.Atomic.new(1u64))? }
+    for (kind, what) in [(hemolith.direct.EXT4, FLUSH), (BTRFS, FLUSH), (hemolith.direct.EXT4, NAMES), (BTRFS, NAMES)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { opened(kind, what, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
     }
 }
 
-priv fn opened(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+priv fn opened(kind: u64, what: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
     fails { Error, hemolith.access.Error } {
-    provide { Breaking(fails), Moving(at), Kinds(kind, kind) } {
+    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
         let (first, _) = with_ann(allowing())?
         let made = try first.create_database("shop")
         first.close()
         made?
         let e = open_for_keepers("/srv", allowing())?
         defer e.close()
-        fails.store(true, .Relaxed)
+        wrong.store(what, .Relaxed)
         e.look_once(std.sys.Clock.now())
-        fails.store(false, .Relaxed)
+        wrong.store(0, .Relaxed)
         let why = e.databases()[0].1 ?? ""
         assert why.contains("the disk said: ") && has_advice(why, "databases/1") == (kind == BTRFS)
         ten_minutes(e)
@@ -108,21 +121,21 @@ priv fn opened(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64>
 
 test "shut: the small database is only opened again on a disk where that was tested, and what's in doubt until then says so" {
     for kind in [hemolith.direct.EXT4, BTRFS] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { doubted(kind, std.sync.Atomic.new(false), std.sync.Atomic.new(1u64))? }
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { doubted(kind, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
     }
 }
 
-priv fn doubted(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+priv fn doubted(kind: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
     fails { Error, hemolith.access.Error } {
-    provide { Breaking(fails), Moving(at), Kinds(kind, kind) } {
+    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
         {
             let (e, _) = with_ann(allowing())?
             errdefer e.close()
             e.prepare_database()?
-            fails.store(true, .Relaxed)
+            wrong.store(FLUSH, .Relaxed)
             // Only its name isn't saved yet.
             assert (try e.create_database("shop")) is .Err(.MaybeSaved)
-            fails.store(false, .Relaxed)
+            wrong.store(0, .Relaxed)
             if kind == BTRFS {
                 let why = match move e.places.find("shop") { .Shut { health, .. } => if health is .Broken(why) { why.clone() } else { "" }, .Open(o) => { let_go(move o); "" }, .NotThere => "" }
                 assert why.contains("nobody knows yet whether it exists") && why.contains("log")
@@ -144,12 +157,164 @@ priv fn doubted(kind: u64, fails: std.sync.Atomic<bool>, at: std.sync.Atomic<u64
     }
 }
 
-test "shut: only trouble that can come from a failed flush keeps a database shut" {
-    let eio = std.sys.IoKind.Other { code: std.os.EIO }
-    for (why, is_trouble) in [(hemolith.store.Error.Stopped, true), (.DiskFull, true), (.Disk { kind: eio }, true), (.Page { error: hemolith.pages.Error.Disk { page: 1, kind: eio } }, true),
-                              (.Log { error: hemolith.log.Error.Stopped }, true), (.Log { error: hemolith.log.Error.DiskFull }, true),
-                              (.Disk { kind: .Denied }, false), (.InUse, false), (.NotEnoughMemory { most: 1 }, false), (.BadRoot, false)] {
-        assert is_disk_trouble(why) == is_trouble
-        assert is_disk_trouble_in(hemolith.tables.Error.Store { error: why }) == is_trouble
+/// The first time that somebody opens database 1's data file, it's refused.
+priv layer Refusing(kind: std.sys.IoKind, times: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } {
+        if path.ends_with("databases/1/data") && times.fetch_add(1, .Relaxed) == 0 { fail std.sys.IoError { path: path.clone(), kind } }
+        std.sys.Fs.open(path, how)?
     }
+    ..
+}
+
+test "shut: trouble while a database is opened that isn't about saving can pass on any disk" {
+    let kinds = [std.sys.IoKind.NotPermitted, .Denied, .Other { code: std.os.ENOMEM }, .Other { code: std.os.EMFILE }, .Other { code: std.os.EIO }]
+    for kind in kinds {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { refused_once(kind, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
+    }
+}
+
+priv fn refused_once(kind: std.sys.IoKind, times: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+    fails { Error, hemolith.access.Error } {
+    provide { Moving(at), Kinds(BTRFS, BTRFS) } {
+        let (first, _) = with_ann(allowing())?
+        let made = try first.create_database("shop")
+        first.close()
+        made?
+        provide { Refusing(kind, times) } {
+            let e = open_for_keepers("/srv", allowing())?
+            defer e.close()
+            e.look_once(std.sys.Clock.now())
+            let why = e.databases()[0].1 ?? ""
+            assert why != "" && !why.contains("copy") && times.load(.Relaxed) > 0
+            ten_minutes(e)
+            assert e.databases()[0].1 == .None
+        }
+    }
+}
+
+test "shut: a removal that wasn't saved doesn't open a database that has to stay shut" {
+    // The server's own small database is on a disk that was tested, so that one is opened again, and then the removal is known to have failed.
+    for (kind, is_closed) in [(hemolith.direct.EXT4, true), (hemolith.direct.EXT4, false), (BTRFS, true), (BTRFS, false)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { not_removed(kind, is_closed, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
+    }
+}
+
+/// `is_closed` is whether a keeper has seen that the disk failed by the time somebody wants to remove the database.
+priv fn not_removed(kind: u64, is_closed: bool, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+    fails { Error, hemolith.access.Error, std.sys.IoError } {
+    provide { Breaking(wrong), Moving(at), Kinds(hemolith.direct.EXT4, kind) } {
+        let (e, ann) = with_ann(allowing())?
+        defer e.close()
+        e.create_database("shop")?
+        let allowed = e.allowed(ann, "shop") ?? { assert false; return }
+        assert ask(e, ann, allowed, .Structure, "create table T (n int)", .None) == .None
+        wrong.store(FLUSH, .Relaxed)
+        assert ask(e, ann, allowed, .Query, "insert into T set n = 1", .None).is_some()
+        wrong.store(0, .Relaxed)
+        if is_closed { ten_minutes(e) }
+        wrong.store(FLUSH | WRITE, .Relaxed)
+        assert (try e.remove_database("shop")) is .Err(.MaybeSaved)
+        wrong.store(0, .Relaxed)
+        ten_minutes(e)
+        assert e.is_whole() == (kind != BTRFS)
+        assert has_advice(e.databases()[0].1 ?? "", "databases/1") == (kind == BTRFS)
+        assert ask(e, ann, allowed, .Query, "insert into T set n = 2", .None) == (if kind == BTRFS { .Some("database_unavailable") } else { Option<str>.None })
+        // This time the disk works. It goes, whether or not it was shut.
+        e.remove_database("shop")?
+        ten_minutes(e)
+        assert e.databases().is_empty() && e.is_whole() && !std.sys.Fs.exists("/srv/databases/1")?
+    }
+}
+
+test "shut: a new database whose name can't be flushed is only opened on a disk where that was tested" {
+    for kind in [hemolith.direct.EXT4, BTRFS] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } { named(kind, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))? }
+    }
+}
+
+priv fn named(kind: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+    fails { Error, hemolith.access.Error } {
+    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
+        let (e, _) = with_ann(allowing())?
+        defer e.close()
+        e.prepare_database()?
+        wrong.store(NAMES, .Relaxed)
+        e.create_database("shop")?
+        wrong.store(0, .Relaxed)
+        for _ in 0u64..2 {
+            assert has_advice(e.databases()[0].1 ?? "", "databases/1") == (kind == BTRFS)
+            ten_minutes(e)
+        }
+        assert e.is_whole() == (kind != BTRFS)
+    }
+}
+
+/// What the disk does when the server is stopped.
+@derive(Copy, Eq, Show)
+priv enum Stop {
+    /// It failed before, and a keeper has seen that.
+    Later,
+    /// It has only just failed.
+    AtOnce,
+    /// It fails while the server stops.
+    Failing,
+}
+
+test "shut: a server that stops says what to copy before anyone starts it again, unless that was tested" {
+    for kind in [hemolith.direct.EXT4, BTRFS] {
+        for when in [Stop.Later, .AtOnce, .Failing] {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let told = last_words(kind, when, std.sync.Atomic.new(0u64), std.sync.Atomic.new(1u64))?
+                // If it fails that late, it fails for the users too. The third database has nothing left to save.
+                let which = if when == .Failing { "databases/1, databases/2, users" } else { "databases/1, databases/2" }
+                if kind == BTRFS {
+                    assert told.contains("trouble with the disk: $which. ") && told.contains("First copy $which to another disk. Then restart the computer if you can") && !told.contains("is safe")
+                } else if when == .Later { assert told == "" } else { assert told.contains("trouble with the disk: $which. Everything that was answered as saved is safe") && !told.contains("copy") }
+            }
+        }
+    }
+}
+
+/// Three databases, and the disk fails under the first two.
+priv fn last_words(kind: u64, when: Stop, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk }
+    fails { Error, hemolith.access.Error } {
+    provide { Breaking(wrong), Moving(at), Kinds(kind, kind) } {
+        let (e, ann) = with_ann(allowing())?
+        errdefer e.close()
+        for name in ["shop", "two", "three"] {
+            e.create_database(name)?
+            let allowed = e.allowed(ann, name) ?? { e.close(); assert false; return "" }
+            assert ask_in(e, name, ann, allowed, .Structure, "create table T (n int)", .None) == .None
+        }
+        if when != .Failing { wrong.store(FLUSH, .Relaxed) }
+        for name in ["shop", "two"] { 
+            let allowed = e.allowed(ann, name) ?? { e.close(); assert false; return "" }
+            assert ask_in(e, name, ann, allowed, .Query, "insert into T set n = 1", .None).is_some() == (when != .Failing)
+        }
+        wrong.store(0, .Relaxed)
+        if when == .Later {
+            ten_minutes(e)
+            let told = e.trouble() ?? ""
+            assert told.contains("because their disk failed: 1, 2. The server leaves them shut") == (kind == BTRFS)
+            assert told.contains("First copy their folders") == (kind == BTRFS)
+        }
+        if when == .Failing { wrong.store(FLUSH, .Relaxed) }
+        e.close_and_tell() ?? ""
+    }
+}
+
+test "shut: however many databases need copying, the log's line says which and has room for what to do" {
+    let all: Vec<u32> = [n + 1000 for n in 0u32..2000]
+    let few = about_copying(all[..12].to_vec(), 600)
+    for n in all[..12] { assert few.contains("$n") }
+    assert !few.contains("more")
+    let many = about_copying(all, 600)
+    assert many.len() <= 600 && many.contains(": 1000, 1001, ") && many.contains(" more. ") && many.ends_with("Then start the server again.")
+    // It always names one, and never loses count.
+    assert about_copying([7, 5, 6], 0).contains(": 5 and 2 more. ")
+}
+
+test "shut: nobody is told that a database is being opened again before that's certain" {
+    for health in [Health.Stopped, .Broken("its disk failed")] { assert !unavailable("shop", health).message.contains("being opened") }
+    for why in [just_stopped("This database").message, not_begun(.Store { error: .Stopped }).message] { assert why.contains("its disk failed. This request changed nothing") && !why.contains("open") }
 }

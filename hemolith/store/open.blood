@@ -213,6 +213,8 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let options = within_reason(options)
     if memory_here() is .Some(most) && options.cache_bytes > most { fail Error.NotEnoughMemory { most } }
     let lock = take_lock(folder)?
+    let doubt = doubt_about(folder, "data")
+    let is_proven = doubt.is_none()
     let (data, file_id, layout, found, cache) = {
         errdefer std.sys.Fs.close_quiet(move lock)
         let data = std.sys.Fs.open("$folder/data", .ReadWrite) catch { std.sys.IoError { kind: .NotFound, .. } => fail Error.NotThere, e => fail disk_error(e) }
@@ -220,8 +222,8 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         // Before anything is written. Making the changes in this folder's log to another database would ruin that one.
         let (file_id, layout) = read_header(data) catch { e => fail page_error(e) }
         if options.id is .Some(own) { if own != file_id { fail Error.WrongDataFile } }
-        flush_first(folder, lock, data)?
-        let found = find_root(folder, data, layout)?
+        flush_first(folder, lock, data, is_proven)?
+        let found = find_root(folder, data, layout, is_proven)?
         check_sizes(folder, found.known.sizes)?
         let cache = hemolith.cache.Cache.new(hemolith.cache.Config { bytes: options.cache_bytes, seats: options.sessions + 1 }) catch { e => fail Error.Cache { error: e } }
         (move data, file_id, layout, move found, move cache)
@@ -230,7 +232,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
     let state = State { number: saved.number, logged: saved.mark.number, names: saved.names }
     let frames = cache.stats().frames
     let core = Core {
-        id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, layout, file_id, warning: doubt_about(folder, "data"), cache: move cache,
+        id: std.sync.next_unique_id(), options: options.clone(), folder: folder.clone(), lock: move lock, data: move data, layout, file_id, warning: doubt, cache: move cache,
         turn: std.sync.Semaphore.new(1), file_turn: std.sync.Semaphore.new(1), flush_turn: std.sync.Semaphore.new(1), growing: std.sync.Semaphore.new(1), desk_turn: std.sync.Semaphore.new(1),
         desk: std.sync.Mutex.new(Desk {
             space, room, no_room_for: std.u64.MAX, refusals: 0, unwritten: Map.new<u32, Unwritten>(), newest: state, coming: std.VecDeque.new<Coming>(),
@@ -246,7 +248,7 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
         let opening = hemolith.log.open(folder, saved.mark, options.log) catch { std.sys.IoError { path, kind } => fail disk_error(std.sys.IoError { path, kind }), e => fail log_error(e) }
         replay<E>(core, move opening, apply)?
     }
-    core.with_desk { mut d => d.roots.is_opening = false }
+    core.with_desk { mut d => d.roots.can_go_on = false }
     Store { core: move core, log: move log }
 }
 
@@ -257,8 +259,10 @@ pub fn open<E>(folder: str, options: Options, apply: (mut Write, Session, hemoli
 /// this changes something each time.
 ///
 /// If the first round fails, that can be about something from long ago, because Linux tells the next program that asks. So there's one more.
-priv fn flush_first(folder: str, lock: std.os.Fd, data: std.os.Fd) needs { std.sys.Fs } fails { Error } {
-    if flush_all(folder, lock, data) is .None { return }
+/// But if nobody has tested what this kind of disk leaves behind then, what it shows may not be there, and nothing may build on that.
+priv fn flush_first(folder: str, lock: std.os.Fd, data: std.os.Fd, is_proven: bool) needs { std.sys.Fs } fails { Error } {
+    let .Some(e) = flush_all(folder, lock, data) else { return }
+    if !is_proven { fail e }
     if flush_all(folder, lock, data) is .Some(e) { fail e }
 }
 
@@ -369,7 +373,7 @@ priv struct Found {
 
 /// Finds the newest root, and holds every page that it needs. Nothing can use any page or slot yet, because an older root may still turn out
 /// to be the only good one. `save_for_opening` ends that.
-priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout) -> Found needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout, is_proven: bool) -> Found needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let slots: Vec<Slot> = []
     let unreadable: Option<Error> = .None
     for slot in 0u64..layout.slots {
@@ -380,7 +384,7 @@ priv fn find_root(folder: str, data: std.os.Fd, layout: hemolith.pages.Layout) -
             .Err(e) => { if unreadable is .Some(_) { fail e }; unreadable = .Some(e); slots.push(.Unreadable) },
         }
     }
-    let roots = Roots { slots, is_opening: true }
+    let roots = Roots { slots, can_go_on: is_proven }
     let .Some(newest) = roots.newest_but(.None) else { fail unreadable ?? Error.BadRoot }
     let .Has { root } = roots.slots[newest] else { fail Error.BadRoot }
     let root = hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root }

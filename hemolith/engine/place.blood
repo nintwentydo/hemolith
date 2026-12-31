@@ -85,6 +85,8 @@ enum Health {
     Fine,
     /// Not yet, but in a moment.
     Opening,
+    /// Its disk has just failed. Whether it's opened again is only known once nobody is using it any more and it's closed.
+    Stopped,
     /// Opening it failed, but whatever this says can pass, so a keeper tries again.
     Waiting(str),
     /// Not until something changes on the disk. This says why.
@@ -113,6 +115,8 @@ linear struct Place {
     is_cleared: bool,
     /// It was closed after its disk failed, and hasn't been opened since. So its last saves may only be in its log.
     is_unfinished: bool,
+    /// Something couldn't be flushed, on a disk where nobody tested what's left then. So somebody has to copy it before it's opened again.
+    has_to_be_copied: bool,
     /// When it was claimed last, on the same clock as `next_look`.
     claimed_at: u64,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
@@ -121,12 +125,32 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, doubt: .None, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, claimed_at: 0, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, doubt: .None, why_it_stays: .None, is_claimed: false, is_cleared: false, is_unfinished: false, has_to_be_copied: false, claimed_at: 0, next_look: 0, tries: Tries {} }
 }
 
 fn Place.claim(mut p: Place, now: u64) {
     p.is_claimed = true
     p.claimed_at = now
+}
+
+/// Nobody opens it again until the server is started again.
+fn Place.leave_shut(mut p: Place, why: str, has_to_be_copied: bool) {
+    p.has_to_be_copied = has_to_be_copied
+    p.health = .Broken(if has_to_be_copied { stays_shut(why, "databases/${p.number}") } else { why.clone() })
+    p.next_look = 0
+}
+
+/// Why a database isn't opened again after its disk failed, and what to do about it. That's for a disk where nobody has tested what's left
+/// after a failed flush. Linux can show changes there that never reached the disk, and opening the database would build on those. `folder` is
+/// in the server's own.
+///
+/// The copy comes first, because it can have more in it than the disk. Restarting the computer makes Linux forget what it couldn't save, and
+/// then opening it is as safe as after a power cut.
+fn stays_shut(what: str, folder: str) -> str { "$what. The server leaves it shut, because on this kind of file system, opening it again now could lose everything in it. ${copy_first("the folder $folder")}" }
+
+/// What to do about it. `these` are the folders.
+fn copy_first(these: str) -> str {
+    "First copy $these to another disk. Then restart the computer if you can, because until then Linux can show what it never saved. Then start the server again"
 }
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.

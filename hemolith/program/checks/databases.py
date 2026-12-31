@@ -1249,7 +1249,7 @@ def stays_shut(program):
         c = server.client()
         for name in ("shop", "other"):
             c.ask("create table T (n int)", database=name)
-        saved, unsure = [], set()
+        saved, fresh = [], 0
 
         def is_shut(folder, probe):
             """It says so, and it stays like that though the disk works again. On ext4 it's open again within a tenth of a second."""
@@ -1271,7 +1271,7 @@ def stays_shut(program):
             shutil.copytree(server.data / folder, aside)
             code = server.stop()
             last = server.log().strip().split("\n")[-1]
-            check(code == 1 and last.startswith(NOT_CLOSED + folder), f"with {folder} shut, it ended with {code} and {last}")
+            check(code == 1 and last.startswith(NOT_CLOSED + folder) and f"First copy {folder} to another disk. Then restart the computer if you can" in last, f"with {folder} shut, it ended with {code} and {last}")
             if uses_copy:
                 shutil.rmtree(server.data / folder)
                 shutil.copytree(aside, server.data / folder)
@@ -1280,20 +1280,20 @@ def stays_shut(program):
             return server.client()
 
         for turn, where in enumerate(("log", "data", "log", "")):
-            first = 1000 * (turn + 1)
-            for n in range(first, first + 20):
+            # No number is ever used twice, so a row that's missing or there twice shows.
+            for n in range(fresh, fresh + 20):
                 c.ask("insert into T set n = $n", {"n": n}, database="shop")
             server.fail_flush(f"/databases/1/{where}")
-            more, maybe = add_until_it_fails(c, "shop", first + 20)
-            saved += [*range(first, first + 20), *more]
-            unsure |= {maybe} - {None}
+            more, maybe = add_until_it_fails(c, "shop", fresh + 20)
+            saved += [*range(fresh, fresh + 20), *more]
+            fresh = saved[-1] + 2
             code = is_shut("databases/1", lambda: refusal(c.ask, look, database="shop"))
             check(code == "database_unavailable", f"a database that stays shut gets {code}")
             check(refusal(c.ask, look, database="other") is None and refusal(c.manage, "create_role", role=f"r{turn}") is None, "the rest of the server doesn't work")
             c = after_a_copy("databases/1", uses_copy=turn % 2 == 1)
             there = [n for n, in c.ask(look, database="shop")["rows"]]
-            check(set(saved) <= set(there) <= set(saved) | unsure, f"rows are missing, or there are others: {sorted(set(saved) ^ set(there))[:20]}")
-            saved, unsure = there, set()
+            check(there in (saved, sorted([*saved, *([] if maybe is None else [maybe])])), f"rows are missing, or there are others: {sorted(((had := collections.Counter(saved)) - (has := collections.Counter(there))) + (has - had))[:20]}")
+            saved = there
 
         # It fails while the server opens it.
         server.stop()
@@ -1315,8 +1315,15 @@ def stays_shut(program):
         check(refusal(server.client().ask, look, database="shop") is None, "a login or a query doesn't work while the small database is shut")
         c = after_a_copy("users", uses_copy=True)
         check(refusal(c.manage, "create_role", role="latest") is None, "a role can't be saved after a new start")
+
+        # It fails while the server stops, so nothing was said before the last line.
+        c.ask("insert into T set n = $n", {"n": saved[-1] + 1}, database="shop")
+        saved.append(saved[-1] + 1)
+        server.fail_flush("/databases/1/data", always=100)
+        c = after_a_copy("databases/1", uses_copy=False)
+        check([n for n, in c.ask(look, database="shop")["rows"]] == saved, "rows are missing after a stop that failed")
         check(server.stop() == 0, "it didn't stop")
-        print(f"  shut after a failure while it was used, while it opened, and in the small database. {len(saved)} rows, and all were there each time")
+        print(f"  shut after a failure while it was used, while it opened and while it stopped, and in the small database. {len(saved)} rows, and all were there each time")
 
 
 def any_disk(program):
