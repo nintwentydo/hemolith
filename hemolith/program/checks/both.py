@@ -109,8 +109,8 @@ HOWS = ("all", "none", "some", "older")  # with the last, only the newest write 
 NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. `Names` finds out about the ones that are made later.
 # Where a data file has its roots. The page before that says what it is.
 ROOTS = range(8192, 8 << 20)
-# How a refusal says that something is gone or damaged.
-DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot")
+# How a refusal says that something is gone or damaged. If the data file lost its newest root, the log is from a later start than that file knows of.
+DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot|doesn't go with the one called data")
 
 SPLITS = {
     "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",)), "shop": (1, 2), "users": ()},
