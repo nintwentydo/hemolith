@@ -29,9 +29,13 @@ After each, this is what has to be true:
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, and nobody waited much longer than their time limit.
 
-Four things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true: a write that's being saved
-waits for a hanging disk without end, enough of those stop every other database, removing a database leaves a log that's on another disk, and
-a write that was still waiting for its turn when the disk failed gets `maybe_done`, though it surely wasn't saved.
+Five things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+
+  - A write that's being saved waits for a hanging disk without end.
+  - Enough of those stop every other database.
+  - Removing a database leaves a log that's on another disk.
+  - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
+  - A server that was killed seven times in a row at one moment of opening refuses to start, and blames the disk.
 
 `--every 1` tries every step. Without it this takes about a minute. `--one` runs one case again, with the number that a problem came with.
 """
@@ -266,6 +270,7 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
             sizes = [size[2] for size in u.sizes]
             with open(u.path, "r+b") as f:
                 now = os.fstat(f.fileno()).st_size
+                put = []  # what goes back in the file, with where. Pieces that follow each other are written together, or this takes most of the time.
                 for changes in u.pages.values():
                     sectors = collections.defaultdict(list)
                     for _, _, start, end, data in changes:
@@ -277,13 +282,15 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
                         first = 0 if how == "all" else rng.choice([len(versions), rng.randrange(len(versions))])
                         gone[disk] += first < len(versions)
                         for a, b, data in reversed(versions[first:]):
-                            f.seek(a)
-                            if data is None:
-                                f.write(bytes(b - a))
-                            else:
+                            if data is not None:
                                 j.seek(data)
-                                f.write(j.read(b - a))
-                f.flush()
+                            piece = bytes(b - a) if data is None else j.read(b - a)
+                            if put and put[-1][0] + len(put[-1][1]) == a:
+                                put[-1][1].extend(piece)
+                            else:
+                                put.append((a, bytearray(piece)))
+                for at, pieces in put:
+                    os.pwrite(f.fileno(), pieces, at)
                 size = max(sizes[0] if how == "all" and sizes else rng.choice([now, *sizes]), u.at_least)
                 f.truncate(size)
                 gone[disk] += size != now
@@ -459,10 +466,11 @@ class Case:
         self.kit, self.split, self.kind, self.rng, self.number = kit, split, kind, rng, number
         self.folder = Path(tempfile.mkdtemp(prefix=f"{kind}-{number}-", dir=kit.base))
         self.root, self.journal = self.folder / "disks", self.folder / "journal"
-        template, passwords, self.roles = kit.templates[split]
+        template, passwords, self.roles = kit.templates["young" if kind == "full" and split == "users | databases" else split]
         copy_files(template, self.root)
         self.disks = Disks(self.folder / "control", split)
         self.server = Real(kit.program, there=(self.root, passwords), cache_mb=8, log_mb=log_mb)
+        self.is_young = len(self.roles) == 200
         self.server.env = kit.env(self.folder)
         self.server.folder = self.folder  # for what it says, which isn't on any of the disks
         self.counts = collections.Counter()  # what the answers were
@@ -521,8 +529,9 @@ class Case:
             elif not disks.struck():
                 self.problem(f"nothing had failed yet, and it said {error}")
             elif disks[1].log_writes + disks[2].log_writes == before:
-                # A write that was still waiting for its turn when the disk failed gets this too, though it surely wasn't saved. That's known.
-                if max(disks[1].last_hit, disks[2].last_hit) < started - 0.2:
+                # A write that was still waiting for its turn when the disk failed or hung gets this too, though it surely wasn't saved.
+                # That's known.
+                if max(disks[1].last_hit, disks[2].last_hit) < started - 0.2 and not disks[1].hanging and not disks[2].hanging:
                     self.problem(f"nothing failed during this write, and nothing of it had reached the log, and it said {error}")
                 self.cautious += 1
         return ("maybe" if error["maybe_done"] else "no"), error["code"]
@@ -596,6 +605,8 @@ class Case:
             for action, name in ((("create_role", f"role {i}"), ("create_database", f"new {i}"), ("remove_role", f"role {i}"), ("remove_database", f"new {i - 1}"))):
                 if name == "new -1" or not self.is_going():
                     continue
+                for n in range(10 if self.is_young else 0):
+                    self.names.change(client, self.judge, "remove_role" if n % 2 else "create_role", "short")
                 went = self.names.change(client, self.judge, action, name)
                 if went == "yes" and action == "create_database":
                     rows = self.names.rows[name] = Writer(name, 3, random.Random(i))
@@ -775,6 +786,12 @@ class Case:
         self.check_files(unknown[1].split(", ") if unknown else [])
         return f"quietly without {' and '.join(sorted(set(missing)))}" if missing else "all there"
 
+    def why(self):
+        """Why the server refused, in its own words. The numbers are left out, so that the same reasons can be counted."""
+        said = self.server.log()
+        found = re.search(r"can't be opened: (.+?)(?:\. |\.?\n)", said) or re.search(r"([^\n]+)\n*$", said)
+        return ", because " + re.sub(r"\d+", "N", found[1].replace(str(self.folder), "")) if found else ", and didn't say why"
+
     def broken_files(self):
         """What's wrong with the files of the users and of `shop`, before the server has opened them. Python looks, and not Blood."""
         found = []
@@ -862,8 +879,8 @@ class Kit:
         self.reader = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(self.reader)
         self.checkers, self.lock = [], threading.Lock()
-        with ThreadPoolExecutor(2) as pool:
-            self.templates = dict(zip(SPLITS, pool.map(self.make_template, SPLITS)))
+        with ThreadPoolExecutor(3) as pool:
+            self.templates = dict(zip((*SPLITS, "young"), pool.map(self.make_template, (*SPLITS, "users | databases"), (0, 1000, 200))))
 
     def env(self, folder):
         return {"LD_PRELOAD": str(self.library), "DISKS_ROOT": str(folder / "disks"), "DISKS_JOURNAL": str(folder / "journal"), "DISKS_CONTROL": str(folder / "control"),
@@ -890,10 +907,10 @@ class Kit:
             p.process.kill()
             p.close()
 
-    def make_template(self, split):
+    def make_template(self, split, how_many):
         """A server's folder with two databases that have some rows in them. Nothing here fails, and it goes through the library so that a
         slow machine doesn't hold it up."""
-        folder = self.base / f"template of {split.split()[0]}"
+        folder = self.base / f"template of {split.split()[0]} with {how_many} roles"
         (folder / "disks").mkdir(parents=True)
         Disks(folder / "control", split)
         env, data = {**os.environ, **self.env(folder)}, folder / "disks/data"
@@ -913,11 +930,11 @@ class Kit:
             c = server.client()
             for name in ("shop", "other"):
                 c.ask(STRUCTURE, database=name)
-            if split == "users | databases":
-                # Long names make every save of the users about 140 KB, so that a few of them fill the small log.
-                for i in range(1000):
-                    roles.append(f"{i:03}" + "r" * 125)
-                    c.manage("create_role", role=roles[-1])
+            # Every save writes all of the users. With 1000 long names that's about 140 KB, so a few of them are enough for a tidy-up. But by
+            # then the log's files have all the room they'll ever need, and a full disk is no trouble. With 200 they still have to grow.
+            for i in range(how_many):
+                roles.append(f"{i:03}" + "r" * 125)
+                c.manage("create_role", role=roles[-1])
             c.close()
             need(server.stop() == 0, "the template didn't stop")
         if split == "log | data":
@@ -1032,7 +1049,7 @@ def case_lied(kit, split, number, step, rng):
                 need(not (split == "users | databases" and disk == 2 and "users" in went), f"{name} lied, and it opened {went}")
                 # The other disk can know better. Then opening has to refuse, and this reads the files without Blood to find out.
                 need(not (went.startswith("quietly") and broken), f"{name} lied, and it opened {went}, though the files say that something's gone: {broken}")
-                c.found[f"{name} lied: {went if gone[disk] else 'nothing was lost'}"] += 1
+                c.found[f"{name} lied: {went if gone[disk] else 'nothing was lost'}{c.why() if went == 'refused' else ''}"] += 1
                 if went.startswith("quietly"):
                     c.found[f"{name} lied: quiet, with {'something' if c.server.odd_lines() else 'nothing'} in the server's log"] += 1
         return c
@@ -1147,6 +1164,9 @@ def case_again(kit, split, number, step, rng):
 CASES = {"power": (case_power, 20), "flush": (case_flush, 20), "lied": (case_lied, 14), "full": (case_full, 15), "hangs": (case_hangs, 18), "again": (case_again, 24),
          "together": (case_together, 12)}
 HAS_FAULTS = {"flush", "full", "hangs", "together"}
+# What has to have happened at least once, or the run shows nothing about it.
+MUST = {"power": ("that took something from each of the two",), "full": ("there was room again", "opened while it was full"),
+        "hangs": ("then it was back", "then it was killed", "then came SIGTERM"), "again": ("killed while it opened", "and the power went"), "together": ("both struck",)}
 
 
 @contextlib.contextmanager
@@ -1239,6 +1259,27 @@ def known_links(kit):
         return went, "removing a database with its log on another disk leaves nothing there, or says so"
 
 
+def known_kills(kit):
+    """Whether being killed again and again at one moment of opening makes the server refuse and blame the disk, though nothing failed. It's
+    after a new root is safe, and before the first block of the log says so."""
+    with ready(kit, "log | data", "known", 3, random.Random(1)) as c:
+        c.start()
+        with open(c.journal, "rb") as f:
+            seen = [(n, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f)]
+        root = next(n for n, kind, path, offset in seen if kind == plug.WRITE and path == "data/users/data" and offset < 9 * 8192)
+        step = next(n for n, kind, path, _ in seen if n > root and kind == plug.WRITE and path.startswith("data/users/log"))
+        c.kill()
+        right = "being killed seven times at one moment of opening doesn't stop the server from opening"
+        for kills in range(8):
+            try:
+                need(c.start_and_stop_at(step), "it was open before it got to that moment")
+            except Bad:
+                need("changes keep failing to reach the disk" in c.server.log(), f"after {kills} kills at step {step} it said {c.server.log()[-400:]}")
+                return f"after {kills} kills in a row at one moment of opening, the server refuses to start and blames the disk, and no disk had failed", right
+        need(c.look() == "all there", "it isn't all there")
+        return None, right
+
+
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument("--program", help="the server, or it's built first")
@@ -1247,7 +1288,7 @@ def main():
     options.add_argument("--split", default="", help="only the split with this in its name")
     options.add_argument("--every", type=int, help="every Nth step of the work, for each case. 1 is all of them.")
     options.add_argument("--endings", type=int, default=2, help="how many ways the power goes at each step, up to 4")
-    options.add_argument("--at-once", type=int, default=8)
+    options.add_argument("--at-once", type=int, default=12)
     options.add_argument("--seed", type=int, default=1)
     options.add_argument("--one", type=int, help="only the case with this number, to see a problem again. It needs --only and --split too.")
     options.add_argument("--keep", help="a folder for the files of each case that finds a problem")
@@ -1276,7 +1317,7 @@ def main():
                 for number, step in enumerate(range(1 + given.seed % every, steps + 1, every)):
                     if given.one is None or number == given.one:
                         jobs.append((kind, split, number, pool.submit(one, kit, split, kind, number, step, given.seed)))
-        known = [pool.submit(check, kit) for check in (known_crowd, known_links) if (not only or "known" in only) and given.split in "log | data"]
+        known = [pool.submit(check, kit) for check in (known_crowd, known_links, known_kills) if (not only or "known" in only) and given.split in "log | data"]
         found, tried, late, cautious = collections.defaultdict(collections.Counter), collections.Counter(), [], 0
         for kind, split, number, job in jobs:
             tried[kind, split] += 1
@@ -1304,17 +1345,24 @@ def main():
                 problems += 1
                 print(f"PROBLEM  {e}", flush=True)
         kit.close()
+    is_whole = given.one is None and not problems
     for (kind, split), n in tried.items():
         counts = found[kind, split]
         print(f"{kind}, {split}: {n} cases. " + ", ".join(f"{what}: {k}" for what, k in sorted(counts.items())))
-        for name in SPLITS[split]["names"] if kind in HAS_FAULTS and given.one is None and not problems else ():
+        if not is_whole:
+            continue
+        for what in MUST.get(kind, ()):
+            if not counts[what]:
+                problems += 1
+                print(f"PROBLEM  {kind}, {split}: this never happened, so the run shows nothing about it: {what}")
+        for name in SPLITS[split]["names"] if kind in HAS_FAULTS else ():
             if not any(what.startswith(name) for what in counts):
                 problems += 1
                 print(f"PROBLEM  {kind}, {split}: nothing ever failed on {name}, so this shows nothing about it")
     if late:
         print(f"KNOWN    {len(late)} answers came more than {SLACK:.0f} s after their time limit, because a write waits for a hanging disk without end. The latest took {max(late):.1f} s.")
     if cautious:
-        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though nothing of them had reached the log when the disk failed.")
+        print(f"KNOWN    {cautious} writes heard that nobody knows whether they're saved, though nothing of them had reached the log when the disk failed or hung.")
     print(f"{sum(tried.values())} cases in {time.monotonic() - began:.0f} s, seed {given.seed}")
     if problems:
         sys.exit(f"{problems} problems")
