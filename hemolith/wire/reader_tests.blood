@@ -1,0 +1,163 @@
+// An answer that arrives in pieces has to read the same as one that's all there, wherever it's cut.
+namespace hemolith.wire
+
+/// Reads pieces that end at each of `cuts`, and puts what came of it in words, so that a test can compare. `drops` lets go of
+/// the rows after each piece, as someone who hands them on does.
+priv fn in_pieces(body: [u8], cuts: [u64], drops: bool) -> str {
+    let r = AnswerReader.new()
+    let held = std.bytes.Bytes.new()
+    let rows: Vec<str> = []
+    let from: u64 = 0
+    for to in cuts {
+        held.push_bytes(body[from..to])
+        from = to
+        let used = r.read(held.view_of()) catch { AnswerError.NotValid { .. } => return "not valid", _ => return "the wrong error" }
+        held.consume(used)
+        if drops { add_rows(mut rows, r.table()); r.drop_rows() }
+    }
+    held.push_bytes(body[from..])
+    let a = r.finish(held.view_of()) catch {
+        AnswerError.Incomplete => return "incomplete",
+        AnswerError.NotValid { .. } => return "not valid",
+        AnswerError.Refused(e) => return "refused: ${e.code}",
+        UnknownType { name, .. } => return "unknown type: $name",
+    }
+    if a.table is .Some(t) { add_rows(mut rows, t) }
+    let columns: Vec<str> = if a.table is .Some(t) { ["${c.name}: ${c.kind}" for c in t.columns()] } else { ["no table"] }
+    "whole, ${a.changed} changed, $columns, rows $rows"
+}
+
+priv fn add_rows(mut rows: Vec<str>, t: Table) {
+    let i: u64 = 0
+    while t.row(i) is .Some(cells) { rows.push("${["$c" for c in cells]}"); i += 1 }
+    assert i == t.row_count()
+}
+
+priv fn each_byte(body: [u8]) -> Vec<u64> { [i for i in 0..body.len()] }
+
+priv const GOOD: [str; 11] = [
+    r#"{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":[[1,"a"],[2,"b"],[3,null]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"n","type":"int"}],"rows":[],"changed":0,"complete":true}"#,
+    r#"{"changed":4,"complete":true}"#,
+    r#" { "columns" : [ { "name" : "n" , "type" : "int" } ] , "rows" : [ [ 1 ] , [ 2 ] ] , "changed" : 0 , "complete" : true } "#,
+    r#"{"columns":[{"name":"]","type":"text"}],"rows":[["]"],["[\"],["],["\\"],["\\\""],["{,}"]],"changed":0,"complete":true}"#,
+    r#"{"new":{"rows":[[9]],"x":"\"rows\":["},"columns":[{"name":"rows","type":"json"}],"rows":[[{"rows":[1,{"a":"]"}]}],[[]]],"changed":0,"later":[1],"complete":true}"#,
+    r#"{"\u0063olumns":[{"name":"é","type":"text"}],"\u0072ows":[["日本"],["\ud83d\ude00"]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"a","type":"list(int, text)"}],"rows":[[[[1,"x"],[2,"y"]]],[[]]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"r","type":"table_and_id"},{"name":"i","type":"id"}],"rows":[[{"table":"Post","id":"019b7e00-0000-7000-8000-000000000001"},"019b7e00-0000-7000-8000-000000000001"],[{"table":null,"id":"019b7e00-0000-7000-8000-000000000001"},null]],"changed":0,"complete":true}"#,
+    r#"{"columns":[{"name":"n","type":"int"}],"rows":[[1],[-20],[0],[-0],[123456789012345678],[1234567890123456789]],"error":{"code":"out_of_time","message":"Too slow."}}"#,
+    r#"{"columns":[{"name":"n","type":"int"},{"name":"m","type":"list(money)"}],"rows":[[1,["a"]],[2,{"x":[1]}]],"changed":0,"complete":true}"#,
+]
+
+test "an answer reads the same wherever it's cut, and one byte at a time" {
+    for text in GOOD {
+        let body: [u8] = text
+        let want = in_pieces(body, [], false)
+        assert want.starts_with("whole") || want == "refused: out_of_time" || want == "unknown type: list(money)"
+        for cut in 0..=body.len() {
+            for drops in [false, true] { std.test.assert_eq("$cut in $text", in_pieces(body, [cut], drops), want) }
+        }
+        for drops in [false, true] { std.test.assert_eq(text, in_pieces(body, each_byte(body), drops), want) }
+    }
+}
+
+@timeout(ms: 60000)
+test "a random answer reads the same wherever it's cut, and one byte at a time" (seed: u64) {
+    let p = picker(seed * 13 + 5)
+    for _ in 0..30 {
+        let made = make_answer(mut p)?
+        // That the whole reads as what was made is a test of its own.
+        let want = in_pieces(made.text, [], false)
+        let body = made.text.view_of()
+        for cut in 0..=body.len() { std.test.assert_eq("$cut in ${std.text.from_utf8_lossy(body)}", in_pieces(body, [cut], cut % 2 == 0), want) }
+        std.test.assert_eq(std.text.from_utf8_lossy(body), in_pieces(body, each_byte(body), true), want)
+    }
+}
+
+test "no part of an answer passes for all of it, however it came" {
+    for text in GOOD {
+        let end = text.trim().len() + (if text.starts_with(" ") { 1 } else { 0 })
+        for n in 0..end {
+            let body = std.bytes.of_str(text)[..n]
+            std.test.assert_eq("$n of $text", in_pieces(body, [n / 2], true), "incomplete")
+            std.test.assert_eq("$n of $text", in_pieces(body, each_byte(body), true), "incomplete")
+        }
+        // It's only the end if nothing comes after it.
+        for more in ["x", "{}", "0", ",", "]", "}", "\u{0}", text.clone()] {
+            let body = "$text$more"
+            std.test.assert_eq(body, in_pieces(body, [text.len()], true), "not valid")
+            std.test.assert_eq(body, in_pieces(body, each_byte(body), true), "not valid")
+        }
+    }
+}
+
+@timeout(ms: 60000)
+test "a damaged answer is refused in pieces just when it's refused whole" {
+    let bytes: [u8] = b"[]{},:\"\\ 01an-\n\xc3\xff"
+    let (whole, refused): (u64, u64) = (0, 0)
+    for seed in 0..60_000u64 {
+        let t = std.tape.fresh(seed)
+        let body = std.bytes.of_str(GOOD[t.pick(GOOD.len())])
+        for _ in 0..1 + t.pick(3) {
+            let at = t.pick(body.len())
+            let b = bytes[t.pick(bytes.len())]
+            match t.pick(3) {
+                0 => body[at] = b,
+                1 => body.insert(at, b)?,
+                _ => { let _ = body.remove(at)? },
+            }
+        }
+        let want = in_pieces(body, [], false)
+        if want.starts_with("whole") { whole += 1 } else { refused += 1 }
+        let cuts: Vec<u64> = [t.pick(body.len() + 1) for _ in 0..t.pick(6)]
+        cuts.sort()
+        std.test.assert_eq("${cuts} in ${std.text.from_utf8_lossy(body)}", in_pieces(body, cuts, true), want)
+    }
+    assert whole > 1000 && refused > 1000
+}
+
+test "a long row in small pieces isn't read from its start each time" {
+    let r = AnswerReader.new()
+    let held = std.bytes.Bytes.new()
+    held.push_str(r#"{"columns":[{"name":"t","type":"text"}],"rows":[["a"],[""#)
+    let piece: [u8; 64] = ['x'; 64]
+    let looks: u64 = 0
+    for _ in 0..50_000 {
+        held.push_bytes(piece)
+        if held.len() >= r.look_at { looks += 1 }
+        held.consume(r.read(held.view_of())?)
+        // Whoever holds the bytes can tell from them how long the row is so far.
+        assert r.table().row_count() == 1
+    }
+    assert looks < 30 && held.len() > 50_000 * 64
+    held.push_str("\"]],\"changed\":0,\"complete\":true}")
+    let a = r.finish(held.view_of())?
+    assert a.table is .Some(t) && t.row_count() == 2 && t.row(1) is .Some(cells) && cells[0] is .Value(.Text(x)) && x.len() == 50_000 * 64
+}
+
+test "a type that nobody knows only counts if the rest of the answer is right" {
+    let head = r#"{"columns":[{"name":"a","type":"money"}],"rows":[["#
+    let cases = [
+        ("1]],\"changed\":0,\"complete\":true}", "unknown type: money"), ("{\"any\":[\"thing\"]}],[null]],\"changed\":0,\"complete\":true}", "unknown type: money"),
+        ("1]],\"changed\":0}", "incomplete"), ("1]],\"changed\":0,\"complete\":true", "incomplete"), ("1", "incomplete"),
+        ("1]],\"changed\":0,\"complete\":false}", "not valid"), ("1]],\"complete\":true}", "not valid"), ("1,2]],\"changed\":0,\"complete\":true}", "not valid"),
+        ("nope]],\"changed\":0,\"complete\":true}", "not valid"), ("1]],\"changed\":0,\"complete\":true}]", "not valid"),
+        ("1]],\"error\":{\"code\":\"a\",\"message\":\"b\"}}", "refused: a"),
+    ]
+    for (rest, want) in cases { std.test.assert_eq(rest, in_pieces("$head$rest", [], false), want) }
+    // It's known as soon as the columns are, and read_answer has no name for it.
+    let r = AnswerReader.new()
+    let _ = r.read(head)?
+    assert r.unknown_type() == .Some("money")
+    assert (try read_answer("$head${cases[0].0}")) is .Err(.NotValid { at: 31 })
+}
+
+test "text that isn't UTF-8 is refused, wherever it is" {
+    for body in [b"{\"\xff\":1}".to_vec(), b"{\"x\":\"\xc3\",\"changed\":0,\"complete\":true}".to_vec(), b"{\"x\":{\"\xed\xa0\x80\":[1]},\"changed\":0,\"complete\":true}".to_vec(),
+        b"{\"columns\":[{\"name\":\"\x80\",\"type\":\"int\"}],\"rows\":[],\"changed\":0,\"complete\":true}".to_vec(),
+        b"{\"columns\":[{\"name\":\"a\",\"type\":\"text\"}],\"rows\":[[\"a\xf0\x9f\x9a\"]],\"changed\":0,\"complete\":true}".to_vec(),
+        b"{\"columns\":[{\"name\":\"a\",\"type\":\"json\"}],\"rows\":[[[\"\xff\"]]],\"changed\":0,\"complete\":true}".to_vec()] {
+        std.test.assert_eq(std.text.from_utf8_lossy(body), in_pieces(body, [], false), "not valid")
+        std.test.assert_eq(std.text.from_utf8_lossy(body), in_pieces(body, each_byte(body), false), "not valid")
+    }
+}
