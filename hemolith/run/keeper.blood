@@ -172,8 +172,27 @@ priv fn compare_rows(k: Keeper, p: Plan, r: Runner, order: [SortKey], a: u32, b:
 priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], place: Keep, from: Mark) needs { std.sys.Clock } fails { Stop } {
     let rows = sorted_rows(k, p, mut r, order)?
     rows.truncate(k.most)
+    // Taken out while it's packed. It goes back even if that's refused, because it also holds what came before this list, and the request can
+    // carry on another way. See `turns.blood`.
     let h = take_held(mut r, place)
     let packed = new_held(h.number)
+    let result = try pack_rows(k, p, mut r, order, rows, h, from, mut packed)
+    if result.is_ok() {
+        h.bytes.truncate(from.bytes)
+        h.bytes.push_bytes(packed.bytes)
+        h.items.truncate(from.items)
+        h.items.append_cloned(packed.items)
+    }
+    put_held(mut r, place, move h)
+    let cells = result?
+    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
+    k.count = rows.len()
+    k.cells = move cells
+    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+}
+
+/// Copies what some rows hold out of `h`, and gives their cells.
+priv fn pack_rows(k: Keeper, p: Plan, mut r: Runner, order: [SortKey], rows: Vec<u32>, h: Held, from: Mark, mut packed: Held) -> Vec<Cell> needs { std.sys.Clock } fails { Stop } {
     let cells: Vec<Cell> = Vec.with_capacity(k.cells.len())
     for row in rows {
         let at = row.to_u64() * k.stride
@@ -192,15 +211,7 @@ priv fn drop_worst(mut k: Keeper, p: Plan, mut r: Runner, order: [SortKey], plac
         // Both copies are there until the end.
         if bytes_held(r) + weight(h) + weight(packed) + cells.len() * std.mem.size_of<Cell>() > r.memory { fail out_of_memory(mut r) }
     }
-    h.bytes.truncate(from.bytes)
-    h.bytes.push_bytes(packed.bytes)
-    h.items.truncate(from.items)
-    h.items.append_cloned(packed.items)
-    put_held(mut r, place, move h)
-    let_go(mut r, (k.count - rows.len()) * k.stride * std.mem.size_of<Cell>())
-    k.count = rows.len()
-    k.cells = move cells
-    k.last = if k.count == k.most { .Some(k.count - 1) } else { .None }
+    cells
 }
 
 /// Copies a kept value to where it'll be once everything before `from` is followed by what's packed.
