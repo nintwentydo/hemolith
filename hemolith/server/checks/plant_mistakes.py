@@ -33,7 +33,7 @@ S, W, A = "hemolith/server/", "hemolith/wire/", "hemolith/access/access.blood"
 BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wire")
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
-BLOOD_SOCKET = ("blood", "hemolith/server/socket_tests.blood")
+BLOOD_SOCKET, BLOOD_LOG = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 
 
@@ -139,7 +139,15 @@ MISTAKES = [
     ("the log has a name that didn't log in", S + "connection.blood",
      "    let login = Database.log_in(", "    outcome.user = .Some(name.clone())\n    let login = Database.log_in(", answers("logs keep secrets")),
     ("a name can add a line to the log", S + "log.blood",
-     "Some(name) => \" user=\\\"${escaped(name)}\\\"\"", "Some(name) => \" user=\\\"$name\\\"\"", BLOOD_SERVER),
+     "        push_escaped(mut out, name)\n", "        out.push_str(name)\n", BLOOD_SERVER),
+    ("a character that can't be seen goes into the log as it is", S + "log.blood",
+     "if b < 0x20 || b >= 0x7f || ", "if b < 0x20 || b > 0x7f || ", BLOOD_LOG),
+    ("a line of the log starts with the one before it", S + "log.blood",
+     "    line.clear()\n    push_log_line(", "    push_log_line(", BLOOD_LOG),
+    ("a time in the log loses its first zeros", S + "log.blood",
+     "    out.push_u64(n / 100)\n    out.push_u64(n / 10 % 10)\n", "    if n >= 100 { out.push_u64(n / 100) }\n    if n >= 10 { out.push_u64(n / 10 % 10) }\n", BLOOD_LOG),
+    ("a connection keeps the memory of a long line in the log", S + "socket.blood",
+     "    if c.line.cap() > MOST_LINE_KEPT { c.line = std.bytes.Bytes.new() }\n", "", BLOOD_LOG),
     # Saving, and sending again
     ("a saved write can still run out of time", S + "run.blood",
      "let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)", "let until = s.deadline", attack("saved after its time was up")),

@@ -13,6 +13,8 @@ priv struct Conn {
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
+    /// Where a request's line for the log is made. It's here so that every request doesn't need new memory for it.
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Whether it has had an answer. See [[receive_next]].
     priv answered: bool = false,
 }
@@ -136,6 +138,9 @@ priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.
     }
 }
 
+/// The most memory that a connection keeps for its lines in the log. An ordinary line has about 120 bytes.
+priv const MOST_LINE_KEPT: u64 = 1_024
+
 /// Gives back memory that one big request or answer needed.
 priv fn shrink(mut c: Conn) {
     if c.rx.cap() > 2 * READ_BYTES {
@@ -144,4 +149,6 @@ priv fn shrink(mut c: Conn) {
         c.rx = kept
     }
     if c.tx.cap() > 2 * READ_BYTES && c.tx.is_empty() { c.tx = std.bytes.Bytes.with_capacity(4096) }
+    // A user's name can be nearly as long as the headers, and every connection has one of these.
+    if c.line.cap() > MOST_LINE_KEPT { c.line = std.bytes.Bytes.new() }
 }

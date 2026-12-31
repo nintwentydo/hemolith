@@ -50,7 +50,7 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    write_log(shared.log, number, std.sys.Clock.now() - started, outcome)
+    write_log(shared.log, mut c.line, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
     // write what's there already.
