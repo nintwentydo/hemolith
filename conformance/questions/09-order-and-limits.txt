@@ -337,6 +337,175 @@ reading: errors-before-limit
 select 100 / cost as x from Shipment where number = 1 or number = 7 limit 1
 --- refuse divide_by_zero
 
+=== A limit of 0 can't hide a failure
+why: Shipment 7 costs 0. Every row is still asked about, even though none are wanted.
+reading: errors-before-limit
+--- ask
+select number from Shipment where 0 / cost = 0 limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 order by number limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 order by number desc limit 0
+--- refuse divide_by_zero
+
+=== An index that gives the start of the order can't hide a failure
+why: The index is only in order of day, so rows with the same day still have to be sorted. The last day is the one that fails, and no request wants it.
+reading: errors-before-limit
+--- schema
+create table Visit (day int, number int);
+create index on Visit (day)
+--- rows
+table Visit day number
+a [1, 1]
+b [1, 2]
+c [2, 3]
+d [3, 4]
+e [4, 5]
+f [5, 6]
+--- ask
+select number from Visit where 0 / (day - 5) = 0 order by day, number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Visit where day < 5 and 0 / (day - 5) = 0 order by day, number limit 1
+--- answer
+{"number": "int"}
+[1]
+
+=== A limit of 0 can't hide a failure from an index
+why: The index is only in order of day, so rows with the same day still have to be sorted. The last day is the one that fails, and nothing is wanted at all.
+reading: errors-before-limit
+--- schema
+create table Visit (day int, number int);
+create index on Visit (day)
+--- rows
+table Visit day number
+a [1, 1]
+b [1, 2]
+c [2, 3]
+d [3, 4]
+e [4, 5]
+f [5, 6]
+--- ask
+select number from Visit where 0 / (day - 5) = 0 order by day, number limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Visit where 0 / (day - 1) = 0 order by day desc, number limit 0
+--- refuse divide_by_zero
+
+=== Rows that offset skips can still fail
+why: Shipment 7 costs 0, so it comes first and offset skips it. Its column is still worked out.
+reading: errors-before-limit
+--- ask
+select 100 / cost as x from Shipment where cost < 600 order by cost limit 2 offset 1
+--- refuse divide_by_zero
+
+=== where looks at every row, whatever the limit
+why: Shipment 7 costs 0, and it comes last by number. All the others match, so shipment 1 alone would fill the limit. Checking the cost first means 7 is never divided.
+reading: errors-before-limit, left-to-right
+--- ask
+select number from Shipment where 0 / cost = 0 order by number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where 0 / cost = 0 limit 1
+--- refuse divide_by_zero
+--- ask
+select count(*) as n from Shipment where 0 / cost = 0 limit 0
+--- refuse divide_by_zero
+--- ask
+select first.number as n from paths(Shipment, 1) where 0 / first.cost = 0 limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where cost > 0 and 0 / cost = 0 order by number limit 1
+--- answer
+{"number": "int"}
+[1]
+
+=== Columns, groups and sorting come before the limit
+why: Shipment 7 costs 0, and nothing wants it: the limit is 0, it comes last, or all seven are skipped. Every shipment has a number of its own, so each is a group by itself, and a second sort key never decides anything. It's still worked out.
+reading: errors-before-limit
+--- ask
+select 0 / cost as x from Shipment limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment order by 0 / cost limit 0
+--- refuse divide_by_zero
+--- ask
+select number from Shipment order by number, 0 / cost limit 1
+--- refuse divide_by_zero
+--- ask
+select 0 / cost as x from Shipment offset 7
+--- refuse divide_by_zero
+--- ask
+select distinct 0 / cost as x from Shipment limit 1
+--- refuse divide_by_zero
+--- ask
+select number, 0 / sum(cost) as x from Shipment group by number order by number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment group by number having 0 / sum(cost) = 0 order by number limit 1
+--- refuse divide_by_zero
+--- ask
+select number from Shipment group by number having 0 / sum(cost) = 0 limit 0
+--- refuse divide_by_zero
+
+=== Repeats go before offset and limit apply
+why: The seven costs are 0, 500, 500, 700, 1100, 1300 and 1700. Without the repeat, skipping two leaves 700 first. Skipping two rows and then dropping repeats would leave 500 first.
+--- ask
+select distinct cost from Shipment order by cost limit 1 offset 2
+--- answer
+{"cost": "int"}
+[700]
+--- sql
+select distinct cost from shipment order by cost limit 1 offset 2
+--- ask
+select distinct cost from Shipment order by cost limit 3
+--- answer
+{"cost": "int"}
+[0]
+[500]
+[700]
+--- sql
+select distinct cost from shipment order by cost limit 3
+--- ask
+select list(distinct cost from Shipment order by cost limit 1 offset 2) as a, list(distinct cost from Shipment order by cost limit 3) as b from Warehouse where name = 'A'
+--- answer
+{"a": "list(int)", "b": "list(int)"}
+[[700], [0, 500, 700]]
+
+=== Groups are dropped before offset and limit apply
+why: Three shipments leave A, two leave B, one leaves C and one leaves D. Only C and D have one. If offset or limit came first, they would count A and B too.
+--- ask
+select origin.name as o from Shipment group by origin.name having count(*) = 1 order by o limit 1
+--- answer
+{"o": "text"}
+["C"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having count(*) = 1 order by w.name limit 1
+--- ask
+select origin.name as o from Shipment group by origin.name having count(*) = 1 order by o limit 5 offset 1
+--- answer
+{"o": "text"}
+["D"]
+--- sql
+select w.name from shipment s join warehouse w on w.id = s.origin group by w.name having count(*) = 1 order by w.name limit 5 offset 1
+
+=== One row is still sorted
+why: Only shipment 7 is left, and it costs 0. If its sort key were skipped, the request would start to fail when a second row turned up. Shipment 1 costs 500, and 0 / 500 is 0.
+reading: errors-before-limit
+--- ask
+select number from Shipment where number = 7 order by 0 / cost
+--- refuse divide_by_zero
+--- ask
+select list(number from Shipment where number = 7 order by 0 / cost) as l from Warehouse where name = 'A'
+--- refuse divide_by_zero
+--- ask
+select number from Shipment where number = 1 order by 0 / cost
+--- answer
+{"number": "int"}
+[1]
+
 === Rows that where drops can't fail
 why: Shipment 7 is gone before the division. 1100 / 1100 is 1.
 --- ask
