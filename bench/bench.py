@@ -1546,8 +1546,18 @@ def room_on_disk(args, sizes):
     return f"this could need {need:.0f} GB more on the disk, and {free:.0f} GB is free"
 
 
+def end_children():
+    """Stop every program that we started and that's still going. One that lost its server would keep the processors busy for minutes."""
+    for path in glob.glob("/proc/self/task/*/children"):  # Linux lists them for each thread
+        with contextlib.suppress(OSError):  # that thread has ended
+            for child in text_of(path).split():
+                with contextlib.suppress(ProcessLookupError):
+                    os.kill(int(child), signal.SIGKILL)
+
+
 def clean_up():
-    """Leave no container of ours behind, however this ends."""
+    """Leave no program and no container of ours behind, however this ends."""
+    end_children()
     left = capture(["docker", "ps", "-aq", "--filter", f"label=baselines.run={os.getpid()}"], check=False).split()
     if left:
         remove_containers(*left)

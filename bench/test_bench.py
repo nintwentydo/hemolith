@@ -639,6 +639,40 @@ class Failures(unittest.TestCase):
         got = subprocess.run([sys.executable, "-u", "-c", program], cwd=os.path.dirname(os.path.abspath(bench.__file__)), capture_output=True, text=True, timeout=20)
         self.assertEqual(got.stdout, "cleared up\ntold to stop by SIGTERM True\n", got.stderr)
 
+    def test_a_run_that_is_stopped_leaves_no_program_behind(self):
+        # The one that timing starts runs in another thread, which never gets to its own clearing up
+        program = """if True:
+            import atexit, os, signal, subprocess, threading, time
+            import bench
+
+            bench.capture = lambda *_, **__: ""
+            atexit.register(bench.clean_up)
+            signal.signal(signal.SIGTERM, bench.told_to_stop)
+
+            def job():
+                p = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+                print(p.pid, flush=True)
+                p.wait()
+
+            threading.Timer(0.3, os.kill, [os.getpid(), signal.SIGTERM]).start()
+            bench.at_once([job, job])
+            """
+        got = subprocess.run([sys.executable, "-c", program], cwd=os.path.dirname(os.path.abspath(bench.__file__)), capture_output=True, text=True, timeout=20)
+        pids = got.stdout.split()
+        self.assertEqual(len(pids), 2, got.stderr)
+
+        def going(pid):
+            try:
+                return "sleep" in bench.text_of(f"/proc/{pid}/cmdline")
+            except OSError:
+                return False
+
+        time.sleep(0.2)
+        left = [p for p in pids if going(p)]
+        for p in left:
+            os.kill(int(p), 9)
+        self.assertEqual(left, [])
+
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
         b.mark("load", b.spec["databases"][1])
