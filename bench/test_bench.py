@@ -1067,7 +1067,14 @@ class Failures(unittest.TestCase):
 
         whole = steps(True)
         self.assertEqual([d for d in whole if d[0] == "time"], [("time", "small"), ("time", "large")])
-        self.assertEqual(steps(False), [d for d in whole if d[0] != "time"])
+        self.assertLess(whole.index(("plant", "tiny")), whole.index(("time", "small")))
+        prepared = steps(False)
+        self.assertCountEqual(prepared, [d for d in whole if d[0] != "time"])
+        without = [d for d in prepared if d[0] != "plant"]  # the rest is in the same order
+        self.assertEqual(without, [d for d in whole if d[0] not in ("time", "plant")])
+        # Planting comes when the first size is ready, and before the next one, which can take hours.
+        at = prepared.index(("plant", "tiny"))
+        self.assertEqual((prepared[at - 1], prepared[at + 1]), (("safety", "small"), ("gen", "large")))
 
     def test_a_command_that_never_ends_is_stopped(self):
         b = self.bench()

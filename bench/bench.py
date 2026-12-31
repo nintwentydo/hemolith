@@ -1375,6 +1375,9 @@ def do_all(args, sizes, timing=True):
         plan += [("tiny", "plant")] if size == "tiny" else []
         plan += [(size, "safety")] if size in sizes else []
         plan += [(size, "time")] if size in sizes and timing else []
+    if not timing:  # planting takes longest, and whoever only prepares wants the first size ready in time. A whole run still does it before it times anything
+        plan.remove(("tiny", "plant"))
+        plan.insert(1 + max(i for i, (size, _) in enumerate(plan) if size == sizes[0]), ("tiny", "plant"))
     useless = set()  # sizes with no data or no answers, where nothing else can be done
     with heartbeat() as beat:
         for n, (size, step) in enumerate(plan, 1):
