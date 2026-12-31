@@ -29,6 +29,7 @@ priv fn new_tally() -> Tally { Tally { found: [], slots: Vec.filled(FEWEST_SLOTS
 @overflow(wrap)
 priv fn tally_slot(row: u64, shift: u32) -> u64 { (row * 0x9E37_79B9_7F4A_7C15) >> shift }
 
+/// [[fit_more]] has to go first.
 @inline
 priv fn count_row(mut t: Tally, row: u64) {
     let last = t.slots.len() - 1
@@ -45,15 +46,26 @@ priv fn count_row(mut t: Tally, row: u64) {
     }
     t.found.push(Tallied { row, count: 1 })
     t.slots[at] = t.found.len().to_u32()
-    if t.found.len() * 2 > t.slots.len() { grow_tally(mut t) }
+}
+
+/// Makes sure that this many more rows fit. There can be millions of them already, so it can be cut short.
+@inline
+priv fn fit_more(mut t: Tally, more: u64, cutoff: Cutoff) needs { std.sys.Clock } fails { ChangeError } {
+    if (t.found.len() + more) * 2 > t.slots.len() { grow_tally(mut t, more, cutoff)? }
 }
 
 @cold
-priv fn grow_tally(mut t: Tally) {
-    let size = t.slots.len() * 2
+priv fn grow_tally(mut t: Tally, more: u64, cutoff: Cutoff) needs { std.sys.Clock } fails { ChangeError } {
+    let size = t.slots.len()
+    while (t.found.len() + more) * 2 > size {
+        size *= 2
+        t.shift -= 1
+    }
+    // The old ones go first, so both are never there at once.
+    t.slots = []
     t.slots = Vec.filled(size, 0u32)
-    t.shift -= 1
     for i in 0..t.found.len() {
+        if (i + 1) % ROWS_PER_LOOK == 0 { cutoff.check()? }
         let at = tally_slot(t.found[i].row, t.shift)
         while t.slots[at] != 0 { at = (at + 1) & (size - 1) }
         t.slots[at] = i.to_u32() + 1
@@ -86,6 +98,7 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
     }
     while more_routes(p, mut r, l)? {
         let before = t.found.len()
+        fit_more(mut t, r.routes.count, r.cutoff) catch { e => fail cut_off(mut r, e) }
         if by_start {
             for i in 0..r.routes.count { count_row(mut t, r.routes.at.starts[i]) }
         } else {
@@ -94,11 +107,21 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
         pay_for_bytes(mut r, r.routes.count * BYTES_PER_PART)?
         hold_other(mut r, (t.found.len() - before) * TALLIED_BYTES)?
     }
-    let table = if by_start { found.start.table } else { found.end.table }
+    let groups = take_groups(mut r, t, if by_start { found.start.table } else { found.end.table }, left_out)?
+    let_go(mut r, t.found.len() * TALLIED_BYTES + left_out.len() * std.mem.size_of<EndTest>())
+    .Some(groups)
+}
+
+/// Makes a group of every row in a tally, unless a test leaves it out. Gives how many.
+priv fn take_groups(mut r: Runner, t: Tally, table: u32, left_out: Vec<EndTest>) -> u64 needs { std.sys.Clock } fails { Stop } {
+    // The tally is still there while they're made, so there has to be room for both.
+    let bytes = t.found.len() * (std.mem.size_of<Cell>() + std.mem.size_of<u64>())
+    hold_other(mut r, bytes)?
     r.keys.items.reserve(t.found.len())
     r.counts.reserve(t.found.len())
     let groups: u64 = 0
     for i in 0..t.found.len() {
+        if (i + 1) % ROWS_PER_LOOK == 0 { check_time(mut r, ROWS_PER_LOOK)? }
         let row = t.found[i].row
         let is_out = false
         for x in left_out {
@@ -111,10 +134,9 @@ priv fn tally_routes(p: Plan, mut r: Runner, s: ReadStep, part: RoutePart) -> Op
         r.counts.push(t.found[i].count)
         groups += 1
     }
-    check_memory(mut r)?
-    // From here on, only the keys and the counts are left, and [[bytes_held]] sees those.
-    let_go(mut r, t.found.len() * TALLIED_BYTES + left_out.len() * std.mem.size_of<EndTest>())
-    .Some(groups)
+    // From here on, [[bytes_held]] sees them.
+    let_go(mut r, bytes)
+    groups
 }
 
 /// Whether a group's count alone shows that it comes after every row that's wanted. This is what [[rank]] would find out from the first sort

@@ -141,6 +141,10 @@ priv fn numbers_found(p: Plan, mut r: Runner, n: u32) -> Vec<u64> needs { Rows, 
 /// Every one of these is looked up before the walk sets out, so it can't be any number. This many take about a millisecond.
 priv const MOST_END_TESTS: u64 = 1_024
 
+/// Looking up one row by its ID takes as long as many that come in a batch, and longer if it has to come from the disk. So as far as the time
+/// limit goes, it counts for this many.
+priv const ROWS_PER_LOOKUP: u64 = 16
+
 /// Finds the filters that a whole batch of routes can be held against at once. The rest are left to [[passes]], and so is everything after the
 /// first one of those, because they have to be tried in order.
 priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
@@ -154,7 +158,7 @@ priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { R
         let .Ref(to) = p.constants.items[at.to_u64()] else { return }
         let of_start = part is .Start
         let table = if of_start { found.start.table } else { found.end.table }
-        check_time(mut r, 1)?
+        check_time(mut r, ROWS_PER_LOOKUP)?
         // No row has the number 0.
         let number = if to.table == table { noted_number(mut r, to)? } else { 0 }
         r.routes.tests.push(EndTest { of_start, number })
