@@ -14,7 +14,7 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from conformance import after  # noqa: E402
-from conformance.compare import Loose, difference, key, problem, show  # noqa: E402
+from conformance.compare import Loose, close, difference, is_vector, key, problem, show  # noqa: E402
 from conformance.reader import BadQuestion, Codes, Label, Reader, known_readings  # noqa: E402
 from conformance.targets import Program, Trouble  # noqa: E402
 
@@ -28,6 +28,13 @@ class Wrong(Exception):
 
 class NotBuilt(Exception):
     """The program says it can't do this yet."""
+
+
+class Near:
+    """A float in --- after whose name ends in `~`. The row then holds whatever close value the program saved."""
+
+    def __init__(self, value):
+        self.value = value
 
 
 class Expected:
@@ -45,13 +52,18 @@ class Expected:
         return next((f"@{label}" for label, (_, known) in self.labels.items() if known == id), id)
 
     def values(self, table, given, pending=()):
-        fields = self.schema.tables[table].fields
-        for name in given:
-            if name != "id" and name not in fields:
-                raise BadQuestion(f"--- after gives {table} a field it doesn't have: {name}")
-        return {name: self.data.unlabel(value, self.labels) if name == "id" else
-                self.data.stored(value, fields[name].type, "--- after", self.labels, pending)
-                for name, value in given.items()}
+        fields, found = self.schema.tables[table].fields, {}
+        for said, value in given.items():
+            name = said.removesuffix("~")
+            if name in found or name != "id" and name not in fields:
+                raise BadQuestion(f"--- after gives {table} a field it doesn't have, or the same one twice: {name}")
+            if name != said and (name == "id" or str(fields[name].type) != "float" or value is None):
+                raise BadQuestion(f"--- after says {said}, and only a float can be close enough.")
+            found[name] = (self.data.unlabel(value, self.labels) if name == "id" else
+                           self.data.stored(value, fields[name].type, "--- after", self.labels, pending))
+            if name != said:
+                found[name] = Near(found[name])
+        return found
 
     def swapped(self, table, row):
         """A two-way link's row the other way round."""
@@ -76,9 +88,20 @@ class Expected:
                 if sign == "-":
                     del self.tables[table][id]
                 else:
-                    self.tables[table][id] = self.tables[table][id] | self.values(table, given)
+                    new = self.values(table, given)
+                    self.tables[table][id] = self.tables[table][id] | {
+                        name: self.settle(value, table, id, name, actual) for name, value in new.items()}
         after.check_said(self.tables, self.said)
         self.add_rows([(t, l, g) for sign, t, l, g in step.after or () if sign == "+"], before, actual)
+
+    @staticmethod
+    def settle(value, table, id, name, actual):
+        """What a changed field should hold. A value that's only close enough becomes the one that was saved."""
+        if not isinstance(value, Near):
+            return value
+        rows = actual.get(table)
+        row = next((r for r in rows if isinstance(r, dict) and r.get("id") == id), {}) if isinstance(rows, list) else {}
+        return row[name] if close(value.value, row.get(name)) else value.value
 
     def add_rows(self, new, before, actual):
         pending = {label: table for table, label, _ in new if label}
@@ -125,12 +148,15 @@ class Expected:
         return None
 
     def types(self, table):
-        """The fields that hold floats. They're the only ones where 5 and 5.0 are the same."""
-        return {f.name: "float" for f in self.schema.tables[table].fields.values() if str(f.type) == "float"}
+        """The fields that hold floats or vectors. They're the only ones where 5 and 5.0 are the same."""
+        kinds = {f.name: str(f.type) for f in self.schema.tables[table].fields.values()}
+        return {name: kind for name, kind in kinds.items() if kind == "float" or is_vector(kind)}
 
     def same(self, value, actual, names, type=""):
         if isinstance(value, Label):
             return isinstance(actual, str) and names.setdefault(value.name, actual) == actual
+        if isinstance(value, Near):
+            return close(value.value, actual)
         if isinstance(value, dict) and isinstance(value.get("id"), Label):      # A reference that can name several tables.
             return (isinstance(actual, dict) and set(actual) == set(value) and actual["table"] == value["table"]
                     and self.same(value["id"], actual["id"], names))
@@ -174,7 +200,7 @@ class Expected:
 
 
 def plain(row):
-    return json.dumps(row, ensure_ascii=False, default=lambda label: f"@{label.name}")
+    return json.dumps(row, ensure_ascii=False, default=lambda v: f"about {v.value}" if isinstance(v, Near) else f"@{v.name}")
 
 
 def relabel(value, labels):
@@ -243,7 +269,7 @@ def key_of(blocker):
 
 def run_question(question, target, codes, shuffle=None):
     rows = question.data.rows
-    if shuffle is not None:
+    if shuffle is not None and "search-ties" not in question.readings:      # There, the order they were added in counts.
         rows = {name: shuffle.sample(found, len(found)) for name, found in rows.items()}
     refused = target.open(question.data.schema_text, rows)
     if refused:
@@ -383,9 +409,11 @@ def main(args=None):
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
     results = ask_all(chosen, target, codes, shuffle)
-    for _, _, text in results:
+    for q, outcome, text in results:
         if text:
             print(text)
+        if outcome == "not built":
+            print(f"– {q.title}: not built")
     count = Counter(outcome for _, outcome, _ in results)
     print(f"{count['passed']} passed, {count['failed']} failed"
           + (f", {count['not built']} not built" if count["not built"] else ""))

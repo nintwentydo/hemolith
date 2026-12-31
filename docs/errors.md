@@ -62,6 +62,7 @@ The same query is refused every time, so fix the query.
 | `missing_where` | An `update` or `delete` has no `where`. | Add one, or `where true` for every row. |
 | `id_fixed` | It tries to change a row's ID. | Add a new row. |
 | `not_supported`, `unsupported` | Hemolith doesn't do that, or not yet. | The message says what to use. |
+| `no_text_index`, `no_text_indexes`, `not_text` | It searches in text, or makes an index for that. A server [can't do that yet](differences.md#not-there-yet). | Use something else beside it. |
 
 ### Totals, groups and order
 
@@ -114,7 +115,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `table_in_use`, `field_in_use`, `type_in_use`, `choice_in_use`, `choice_in_check` | Something else in the structure still uses it. | Change that first, in the same request if you like. |
 | `not_structure` | `/structure` only takes structure commands. | Send it to `/query`. |
 | `no_fields`, `undeclared_field`, `field_twice` | A table has no fields, or a rule names a field that isn't there, or names one twice. | Fix the list of fields. |
-| `bad_field_option`, `bad_decimal_places` | An option or a size doesn't suit the field. | See [field types](tables.md#field-types). |
+| `bad_field_option`, `bad_decimal_places`, `bad_length`, `bad_vector` | An option or a size doesn't suit the field. | See [field types](tables.md#field-types). |
 | `bad_default`, `default_not_allowed`, `now_needs_timestamp` | The default doesn't suit the field. | Change the default or the type. |
 | `no_choices`, `bad_choice`, `choices_are_shared` | The list of choices won't do, or belongs to a type that other fields use. | Change the list, or use `alter type`. |
 | `bad_rule`, `bad_check`, `not_comparable`, `rule_twice`, `index_twice` | The rule or index can't work, or is there already. | See [rules](tables.md#rules). |

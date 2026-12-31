@@ -52,6 +52,12 @@ priv fn neutral_statement(mut out: str, r: Request, statement: Statement) {
             neutral_indexed(mut out, fields)
             out.push(")")
         },
+        .CreateTextIndex { name, table, field } => {
+            out.push("(textindex")
+            neutral_name(mut out, name)
+            out.push(" ${table.text} ${field.text}")
+        },
+        .DropTextIndex { table, field } => out.push("(droptextindex ${table.text} ${field.text}"),
         .CreateType { name, values } => {
             out.push("(createtype ${name.text}")
             neutral_values(mut out, values)
@@ -176,6 +182,14 @@ priv fn neutral_type(mut out: str, kind: ValueType) {
         .Date => out.push("date"),
         .Time => out.push("time"),
         .Timestamp => out.push("timestamp"),
+        .Vector { length, measure } => {
+            let how = match measure {
+                .Cosine => "cosine",
+                .Euclidean => "euclidean",
+                .Dot => "dot",
+            }
+            out.push("(vector $length $how)")
+        },
         .Named(name) => out.push("(type ${name.text})"),
     }
 }
@@ -465,6 +479,15 @@ priv fn neutral_expr(mut out: str, r: Request, id: ExprId) {
                 neutral_path(mut out, r, path)
                 out.push(")")
             }
+        },
+        .Search { of, field, with } => {
+            let what = match of {
+                .Matches => "matches",
+                .MatchesAll => "matches_all",
+                .Score => "score",
+                .Distance => "distance",
+            }
+            neutral_two(mut out, r, what, field, with)
         },
         .CountAll => out.push("(count *)"),
         .CountRows { distinct, from } => {

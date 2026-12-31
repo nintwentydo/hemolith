@@ -49,7 +49,7 @@ pub fn total_kind(what: Aggregate, k: Kind) -> Kind fails { Error } {
             if k is .Float { .Float } else { .Decimal }
         },
         .Min | .Max => {
-            if k is .Json { fail bad(.NotComparable) }
+            if k is .Json | .Vector { fail bad(.NotComparable) }
             k
         },
     }

@@ -33,7 +33,10 @@ pub enum Change {
     /// `.None` means messages show a row's ID.
     SetNamedBy { table: str, field: Option<str> },
     CreateIndex { table: str, index: NewIndex },
+    CreateTextIndex { table: str, name: Option<str>, field: str },
+    /// Either kind, if it's by name.
     DropIndex(IndexName),
+    DropTextIndex { table: str, field: str },
     CreateType { name: str, choices: Vec<str> },
     RenameType { name: str, to: str },
     DropType(str),
@@ -79,6 +82,7 @@ pub enum NewType {
     Timestamp,
     /// The names of the tables it can point to.
     Reference(Vec<str>),
+    Vector { length: u32, measure: hemolith.value.Measure },
 }
 
 pub enum NewDefault {
@@ -159,6 +163,9 @@ pub enum Work {
     /// Every index that the old schema didn't have gets one of these or a `BuildUnique`, even one
     /// that only has a new number because a field moved.
     BuildIndex { index: u32 },
+    /// Read every row to build a new text index. It's nothing like the other two, so it has a step of
+    /// its own. A row that's older than the field has the words of its `before`.
+    BuildText { index: u32 },
     /// Read every row and refuse if one doesn't fit what `why` says. A row that's older than a field
     /// counts as having what the field's `before` says.
     CheckRows { why: Demand },

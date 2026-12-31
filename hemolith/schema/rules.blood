@@ -38,7 +38,7 @@ priv fn check_schema(s: Schema) fails { Error } {
 
 /// Whether this is only a name and a number, kept by `Change.ExpectTable`. A table with anything in it has a version.
 priv fn is_expected(t: Table) -> bool {
-    t.version == 0 && t.next_slot == 0 && t.fields.is_empty() && t.uniques.is_empty() && t.checks.is_empty() && t.indexes.is_empty() && t.ends.is_none() && t.named_by.is_none()
+    t.version == 0 && t.next_slot == 0 && t.fields.is_empty() && t.uniques.is_empty() && t.checks.is_empty() && t.indexes.is_empty() && t.text_indexes.is_empty() && t.ends.is_none() && t.named_by.is_none()
 }
 
 priv fn impossible(what: str) -> Error { about(.Impossible, "", what) }
@@ -92,6 +92,7 @@ priv fn check_table(s: Schema, t: Table) fails { Error } {
     if t.ends is .Some(ends) { check_ends(t, ends)? }
     check_table_rules(t, places)?
     check_indexes(t, places)?
+    check_text_indexes(t, places)?
     if t.named_by is .Some(slot) { if t.field(slot).is_none() { fail impossible("the field a row goes by") } }
 }
 
@@ -108,6 +109,7 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
                 seen.insert(targets[i], true)
             }
         },
+        .Vector { length, .. } => if !hemolith.value.is_vector_length(length) { fail about(.BadLength, t.name, f.name) },
         _ => {},
     }
     if f.kind is .Reference(_) {
@@ -121,13 +123,13 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
         .None => {},
         .Some(.Now) => if !(f.kind is .Timestamp) { fail about(.NowNeedsTimestamp, t.name, f.name) },
         .Some(.Value(v)) => {
-            if v.is_missing() || f.kind is .Reference(_) { fail about(.DefaultNotAllowed, t.name, f.name) }
+            if v.is_missing() || f.kind is .Reference(_) | .Vector { .. } { fail about(.DefaultNotAllowed, t.name, f.name) }
             check_constant(s, t, f, v)?
             if v is .Enum(choice) { if s.choice_text(choice).is_none() { fail impossible("a choice that isn't there") } }
         },
     }
     if !f.before.is_missing() {
-        if f.kind is .Reference(_) { fail impossible("what a reference was before it was added") }
+        if f.kind is .Reference(_) | .Vector { .. } { fail impossible("what a field was before it was added, when it can't have a default") }
         check_constant(s, t, f, f.before)?
         // The choice can have been dropped since, but it has to be one that was there.
         if f.before is .Enum(choice) {
@@ -259,7 +261,18 @@ priv fn check_key_fields(t: Table, places: Vec<Option<u64>>, slots: Vec<u16>) fa
         let f: view Field = t.fields[place]
         if seen.contains(slots[i].to_u32()) { fail about(.FieldTwice, t.name, f.name) }
         seen.insert(slots[i].to_u32(), true)
-        if f.kind is .Json { fail about(.NotComparable, t.name, f.name) }
+        if f.kind is .Json { fail clash(.NotComparable, t.name, f.name, "JSON") }
+        if f.kind is .Vector { .. } { fail clash(.NotComparable, t.name, f.name, "a vector") }
+    }
+}
+
+priv fn check_text_indexes(t: Table, places: Vec<Option<u64>>) fails { Error } {
+    let seen: std.Set<u16> = std.Set.new()
+    for index in t.text_indexes {
+        let .Some(place) = places.get(index.field.to_u64()) ?? .None else { fail impossible("a text index on no field") }
+        let f: view Field = t.fields[place]
+        if !(f.kind is .Text) { fail about(.NotText, t.name, f.name) }
+        if !seen.insert(index.field) { fail about(.IndexTwice, t.name, text_index_text(t, index.field)) }
     }
 }
 
@@ -328,6 +341,11 @@ priv fn check_numbers(s: Schema) fails { Error } {
             use_number(mut seen, s, t.indexes[j].number)?
             if t.indexes[j].name is .Some(own) { check_index_name(own)? }
             claim(mut names, t.indexes[j].name, .IndexTaken, "")?
+        }
+        for j in 0..t.text_indexes.len() {
+            use_number(mut seen, s, t.text_indexes[j].number)?
+            if t.text_indexes[j].name is .Some(own) { check_index_name(own)? }
+            claim(mut names, t.text_indexes[j].name, .IndexTaken, "")?
         }
     }
 }

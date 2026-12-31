@@ -31,6 +31,10 @@ pub enum Error.Kind {
     WrongFilter { rows: u64, found: u64 }
     /// The search has no letters or numbers in it.
     NoWords
+    /// The search has more than [[MAX_SEARCH_WORDS]] different words.
+    TooManyWords { found: u64 }
+    /// The search is longer than [[MAX_SEARCH_BYTES]], so nobody counted its words.
+    SearchTooLong { bytes: u64 }
     /// The text index was made with other rules for splitting words, so it has to be built again.
     OldIndex
     /// The text index disagrees with itself, so it has to be built again.
@@ -55,6 +59,8 @@ pub fn Error.code(e: Error) -> str {
         .NotANumber => "value_not_a_number",
         .WrongFilter { .. } => "filter_answers",
         .NoWords => "no_words",
+        // Both are fixed by looking for less.
+        .TooManyWords { .. } | .SearchTooLong { .. } => "too_many_words",
         .OldIndex => "text_index_old",
         .DamagedIndex => "text_index_damaged",
     }

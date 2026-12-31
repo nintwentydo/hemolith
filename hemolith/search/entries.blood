@@ -230,6 +230,11 @@ pub fn first_change() -> Change {
 /// The fewest changes that take a row from its old text to its new one, in key order. Leave out
 /// `old` for a new row and `new` for a deleted one. A missing text is the same as no row.
 pub fn index_changes(row: u64, old: Option<view CountedWords>, new: Option<view CountedWords>) -> Vec<Change> {
+    index_changes_until(row, old, new, never) ?? []
+}
+
+/// [[index_changes]] for texts that can be long. It gives up as [[count_words_until]] does.
+pub fn index_changes_until(row: u64, old: Option<view CountedWords>, new: Option<view CountedWords>, give_up: () -> bool) -> Option<Vec<Change>> {
     let out: Vec<Change> = []
     let rows = (if new is .Some(_) { 1i64 } else { 0 }) - (if old is .Some(_) { 1i64 } else { 0 })
     let words = total_of(new) - total_of(old)
@@ -245,7 +250,13 @@ pub fn index_changes(row: u64, old: Option<view CountedWords>, new: Option<view 
     let after: [WordCount] = if new is .Some(c) { c.words } else { none }
     let i: u64 = 0
     let j: u64 = 0
+    let steps: u64 = 0
     while i < before.len() || j < after.len() {
+        steps += 1
+        if steps == STEPS_PER_LOOK {
+            steps = 0
+            if give_up() { return .None }
+        }
         let order = if i == before.len() { Ordering.Greater } else if j == after.len() { Ordering.Less } else { before[i].word.cmp(after[j].word) }
         match order {
             .Less => {
@@ -267,7 +278,7 @@ pub fn index_changes(row: u64, old: Option<view CountedWords>, new: Option<view 
             },
         }
     }
-    out
+    .Some(out)
 }
 
 priv fn total_of(text: Option<view CountedWords>) -> i64 { if text is .Some(c) { c.total.to_i64() } else { 0 } }

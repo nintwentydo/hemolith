@@ -81,8 +81,11 @@ priv fn unmatched(plan: Plan, other: Plan) -> Vec<u64> {
     out
 }
 
-/// Refuses a change that only an empty table can have, if there are rows. It changes nothing.
-priv fn check_empty(mut w: hemolith.store.Write, s: hemolith.store.Session, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+/// Refuses any text index, and a change that only an empty table can have, if there are rows. It changes nothing.
+priv fn check_empty(mut w: hemolith.store.Write, s: hemolith.store.Session, new: Plan, steps: [hemolith.schema.Step]) needs { std.sys.Fs } fails { hemolith.run.ChangeError } {
+    // Nothing here saves an index of words with its rows yet, and a search would miss them. The steps don't say it all, because a new table
+    // has no rows to build one from.
+    if new.schema.tables().any({ t => !t.text_indexes.is_empty() }) { fail .Failed(hemolith.run.ReadError { code: "no_text_indexes", at: 0, detail: "Tables on the disk can't have a text index yet." }) }
     for i in 0..steps.len() {
         if !(steps[i].work is .NeedsNoRows) { continue }
         let rows = w.entries(s, rows_tree(steps[i].table)) catch { e => fail page_refusal(e) }
@@ -102,7 +105,7 @@ priv struct Moved { drop: Vec<u64>, is_slow: bool }
 
 /// Does all of a move but dropping trees, and gives the ones to drop.
 priv fn start_move(mut w: hemolith.store.Write, s: hemolith.store.Session, old: Plan, new: Plan, steps: [hemolith.schema.Step], sorting: Sorting, cutoff: hemolith.run.Cutoff) -> Moved needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
-    check_empty(mut w, s, steps)?
+    check_empty(mut w, s, new, steps)?
     let is_slow = rebuild(mut w, s, old, new, steps, sorting, cutoff)?
     // Two ends of a link can share a tree that one of them had to itself before, or the other way round. It has the new entries by now.
     let kept: std.Set<u64> = std.Set.new()
