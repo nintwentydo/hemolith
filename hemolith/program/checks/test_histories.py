@@ -23,6 +23,7 @@ import itertools
 import json
 import os
 import random
+import signal
 import sqlite3
 import subprocess
 import sys
@@ -658,6 +659,61 @@ class HandWritten(unittest.TestCase):
                 s.read(2, ended, saw)
                 s.unit({"read": {"group": 1, "walk": 2, "from": 12, "table": False}}, 4, 5, whole([]))
                 self.expect(s, wanted, *(["a saved write is missing from what was read later"] if wanted == "late" else []))
+
+    def test_a_walk_that_missed_what_had_to_be_there(self):
+        """Nobody heard back from the write, and nobody saw both of its links. Something else says that it had run by then."""
+        both, walk = [[1, 12, 13, 5], [2, 13, 10, 5]], {"read": {"group": 1, "walk": 2, "from": 12, "table": False}}
+
+        def write(s, sent, answered, links, answer=None, claim=None, write_id=None):
+            s.unit({"links": links, "read": {"lists": [11], "names": []}, **({"claim": claim} if claim else {})}, sent, answered, answer, write_id)
+
+        def one_list(s):
+            s.read(2, 3, {12: ([1], [])})
+
+        def name(s):
+            s.claim(7, 101, 2, 3, refusal("unique_clash"))
+
+        def write_id(s):
+            write(s, 2, 3, [[3, 12, 12, 5]], refusal("write_id_reused"), write_id="w")
+
+        def one_after_it(s):
+            s.write(3, 12, 12, 2, 3, {12: ([1, 3], [3])})
+
+        def still_going(s):
+            s.read(2, 9, {12: ([1], [])})
+
+        def nobody(s):
+            s.read(2, 3, {12: ([], [])})
+
+        for what, wanted in ((one_list, "late"), (name, "late"), (write_id, "late"), (one_after_it, "late"), (still_going, "yes"), (nobody, "yes")):
+            with self.subTest(what=what.__name__):
+                s = Story()
+                write(s, 1, None, both, claim=[7, 100] if what is name else None, write_id="w" if what is write_id else None)
+                what(s)
+                s.unit(walk, 6, 7, whole([]))
+                self.expect(s, wanted)
+
+    def test_a_disk_that_stalls_for_as_long_as_a_request_may_take(self):
+        for workload in ("lists", "ledger"):
+            for took, wanted in ((30.2, "yes"), (5, "no")):
+                with self.subTest(workload=workload, took=took):
+                    s = Story(workload)
+                    if workload == "lists":
+                        s.write(1, 12, 12, 1, 1 + took, refusal("out_of_time"))
+                    else:
+                        s.unit({"do": [["parent", 1, 2, 3]], "read": ["n"]}, 1, 1 + took, refusal("out_of_time"))
+                        s.unit({"read": ["ledger"]}, 50, 51, whole([[0, []]]))
+                    self.expect(s, wanted, *(["nobody expected out_of_time"] if wanted == "no" else []))
+
+    def test_how_long_anyone_waited(self):
+        for answered, ended, wrong, wanted in ((9, None, None, 8), (None, 6, None, 5), (None, 6, "hung up after 0.01 s", 1), (None, None, None, 1)):
+            with self.subTest(answered=answered, ended=ended, wrong=wrong):
+                s = Story()
+                s.write(1, 12, 12, 1, answered, answered and {12: ([1], [1])}, wrong=wrong)
+                s.read(10, 11, {12: ([1], [1])}, server=2)
+                if ended:
+                    s.ended(1, ended)
+                self.assertEqual(s.found().counts["seconds that anyone waited at most"], wanted)
 
     def test_a_walk_never_uses_a_link_twice(self):
         for links, wanted in (([(12, 12)], "yes"), ([(12, 13)], "yes"), ([(12, 12), (12, 12)], "late"), ([(12, 13), (13, 13)], "late"), ([(13, 12), (13, 13)], "yes")):
@@ -1372,7 +1428,7 @@ class Recording(unittest.TestCase):
                 histories.Place(real, self.recorder).end(how, random.Random(7))
                 self.assertGreater(self.recorder.problems, before)
 
-    def wire(self, client, answer, number=1, at_read=lambda: None, named=True):
+    def wire(self, client, answer, number=1, at_read=lambda: None, named=True, at_response=lambda: None):
         """Gives a client a connection to a pretend server that always says this. Gives back when it really sent and heard."""
         times = types.SimpleNamespace(sent=None, answered=None)
 
@@ -1400,6 +1456,7 @@ class Recording(unittest.TestCase):
                 times.sent, self.name = time.monotonic_ns(), headers.get("Hemolith-Request")
 
             def getresponse(self):
+                at_response()
                 return Answer(self.name)
 
             def close(self):
@@ -1463,6 +1520,8 @@ class Recording(unittest.TestCase):
                 client_module.check_marks = look_slowly
                 writer.send(writer.want({"links": [[1, 12, 12, 5]], "read": {"lists": [12], "names": []}}))
                 self.assertLess(wrote.answered, read.sent)
+                (line, _) = sorted((line for line in self.lines() if line["what"] == "try"), key=lambda line: line["sent"])
+                self.assertTrue(line["sent"] <= wrote.sent and wrote.answered <= line["answered"], (line, wrote))
                 self.assertEqual(verdict(histories.judge(History(self.lines()))), wanted)
 
     def test_a_request_belongs_to_the_server_of_its_connection(self):
@@ -1553,6 +1612,10 @@ class Recording(unittest.TestCase):
         def fail(error):
             raise error
 
+        client = self.client()
+        self.wire(client, "", at_response=lambda: fail(TimeoutError()))
+        self.read(client)
+        self.assertEqual(len(self.problems()), 1)
         for error, looked, is_problem in ((TimeoutError(), None, True), (TimeoutError(), FileNotFoundError("/proc/1/task"), True), (TimeoutError(), RuntimeError("it broke"), True), (ConnectionResetError(), None, False)):
             with self.subTest(error=error, looked=looked):
                 self.setUp()
@@ -1576,6 +1639,37 @@ class Recording(unittest.TestCase):
         self.assertEqual(self.read(client), "maybe")
         (line,) = [line for line in self.lines() if line["what"] == "try"]
         self.assertEqual((line["answer"], line["wrong"], line["answered"] > line["sent"]), ('{"rows":[', "cut off", True))
+
+    def test_an_answer_that_was_cut_off_and_has_no_name(self):
+        """It can't settle anything either, whatever the error at its end says."""
+        def cut():
+            raise http.client.IncompleteRead(b'{"rows":[],"error":{"code":"stopping","message":"","settled":false,"maybe_done":false}}')
+
+        for named, wanted in ((True, "nothing"), (False, "maybe")):
+            with self.subTest(named=named):
+                client = self.client()
+                self.wire(client, "", at_read=cut, named=named)
+                self.assertEqual(self.read(client), wanted)
+
+    def test_each_request_has_its_own_times_and_answer(self):
+        """The second one on the same connection gets nothing. It mustn't look as if it had the first one's answer."""
+        def fail():
+            if len(said) == 1:
+                raise ConnectionResetError
+            said.append(1)
+
+        said, client = [], self.client()
+        self.wire(client, seen({12: ([], [])}), at_response=fail)
+        self.assertEqual([self.read(client), self.read(client)], ["whole", "maybe"])
+        first, second = (line for line in self.lines() if line["what"] == "try")
+        self.assertEqual((second["answer"], second["answered"], second["status"]), (None, None, None))
+        self.assertGreater(second["sent"], first["answered"])
+
+    def test_an_answer_that_the_client_does_not_take_is_a_problem(self):
+        client = self.client()
+        self.wire(client, refusal("stopping", settled=True, maybe_done=True))
+        self.read(client)
+        self.assertEqual(len(self.problems()), 1)
 
     def test_a_disk_that_was_full_for_a_while(self):
         """Two lines can't be written, and then there's room again. The history looks fine, so the run itself has to say so."""
@@ -1604,6 +1698,11 @@ class Recording(unittest.TestCase):
             client.run()
         self.assertEqual(self.problems(), [])
         self.assertGreater(self.recorder.problems, 0)
+        with contextlib.redirect_stdout(io.StringIO()) as said, unittest.mock.patch.object(self.recorder, "file", io.StringIO()) as file:
+            before = self.recorder.problems
+            file.close = lambda: io.StringIO.close(file) or (_ for _ in ()).throw(OSError(28, "No space left on device"))
+            self.recorder.close()
+            self.assertEqual((self.recorder.problems - before, "No space left" in said.getvalue()), (1, True))
         given = types.SimpleNamespace(only="lists", program=None, keep=True)
         for problems in (0, 1):
             with self.subTest(problems=problems), contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(histories, "check_folder", lambda: self.folder), \
@@ -1646,14 +1745,14 @@ class Recording(unittest.TestCase):
         s.again(second, 7, 8, seen({12: ([1, 2], [1, 2])}), 3)
         s.read(9, 13, {12: ([1, 2], [1, 2])}, server=3)
         counts = s.found().counts
-        self.assertEqual(counts["seconds for the slowest answer"], 4)
+        self.assertEqual(counts["seconds that anyone waited at most"], 4)
         self.assertEqual({k: counts[k] for k in ("units", "units that happened", "units that overlapped an earlier one", "repeats that got the first answer again", "tries with no whole answer", histories.FROM_LATER, histories.CUT_SHORT)},
                          {"units": 3, "units that happened": 3, "units that overlapped an earlier one": 0, "repeats that got the first answer again": 2, "tries with no whole answer": 1, histories.FROM_LATER: 1, histories.CUT_SHORT: 1})
 
     def test_what_a_run_has_to_have(self):
         """One less than it needs is too little. Two of the endings are ordinary ones, after the clients are done."""
-        full = {"servers that were killed": 3, "servers that were stopped": 2, histories.MOVES: 3, histories.CUT_SHORT: 2, histories.FROM_LATER: 5, "units that happened": 7}
-        for less, wanted in ((None, set()), ("servers that were killed", {"ends"}), (histories.MOVES, {histories.MOVES}), (histories.CUT_SHORT, {histories.CUT_SHORT}), (histories.FROM_LATER, {histories.FROM_LATER}), ("units that happened", {"units that happened"})):
+        full = {"servers that were killed": 3, "servers that were stopped": 2, histories.MOVES: 3, histories.CUT_SHORT: 2, histories.FROM_LATER: 5, histories.HARD: 1, "units that happened": 7}
+        for less, wanted in ((None, set()), ("servers that were killed", {"ends"}), (histories.MOVES, {histories.MOVES}), (histories.CUT_SHORT, {histories.CUT_SHORT}), (histories.FROM_LATER, {histories.FROM_LATER}), (histories.HARD, {histories.HARD}), ("units that happened", {"units that happened"})):
             with self.subTest(less=less):
                 found = Found()
                 found.counts.update({**full, "units": 7})
@@ -1727,6 +1826,131 @@ class Recording(unittest.TestCase):
         with unittest.mock.patch.object(histories, "time", clock), unittest.mock.patch.object(self.place, "watch_the_log"):
             self.place.start()
         self.assertAlmostEqual(self.place.took, 1.5, delta=0.02)
+
+    def run_with(self, plug=False, kills=6, last="whole", odd=(), up_when=lambda: 1):
+        """`record`, with a pretend server, no clients and one last read. Gives back its problems, its lines and how each server was ended."""
+        clock, hows, folder = PretendClock(), [], self.folder / "databases" / "1"
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("log0", "log1", "data"):
+            (folder / name).write_text("x")
+
+        class Server:
+            starts, data, process, port = 0, self.folder, types.SimpleNamespace(returncode=None), None
+
+            def begin(self):
+                self.starts += 1
+                self.process.returncode = None
+
+            def end(self, how, code):
+                hows.append(how)
+                clock.sleep(1)  # It takes a while to go, and it can still do things.
+                self.process.returncode, self.gone = code, clock.monotonic_ns()
+
+            def stop(self, how=signal.SIGTERM, timeout=60):
+                self.end(how.name, 0 if how == signal.SIGTERM else -9)
+
+            def pull_plug(self, _):
+                self.end("plug", -9)
+
+        server, path = Server(), self.folder / "run.jsonl"
+        server.alive, server.log, server.odd_lines, server.find_port = lambda: True, lambda: "Stopped\n", lambda: list(odd), up_when
+        server.client = lambda timeout: unittest.mock.Mock()
+        workload = types.SimpleNamespace(structure="", set_up=lambda: [], last_reads=lambda: [{"read": {"count": True}}])
+
+        @contextlib.contextmanager
+        def set_up(*_):
+            yield server
+
+        given = types.SimpleNamespace(seconds=20, clients=0, kills=kills, plug=plug, slow_ms=0, log_mb=1, cache_mb=8)
+        with unittest.mock.patch.object(histories, "time", clock), unittest.mock.patch.object(histories, "set_up", set_up), unittest.mock.patch.object(histories, "needs_of", lambda *_: {}), \
+                unittest.mock.patch.dict(histories.WORKLOADS, lists=(lambda: workload, history_lists)), unittest.mock.patch.object(histories.Someone, "send", lambda *_, **__: last):
+            problems = histories.record("p", "lists", path, given, 5)
+        lines = list(map(json.loads, path.read_text().splitlines()))
+        self.assertEqual([line["how"] for line in lines if line.get("did") == "ended"], [{"plug": "unplugged", "SIGKILL": "killed", "SIGTERM": "stopped"}[how] for how in hows])
+        return problems, lines, hows
+
+    def test_how_servers_are_ended_in_a_run(self):
+        """With --plug every hard ending is a power cut, and without it none is. The first one is hard. The last two are clean stops."""
+        for plug, hard in ((False, "SIGKILL"), (True, "plug")):
+            for kills in (1, 6):
+                with self.subTest(plug=plug, kills=kills):
+                    problems, _, hows = self.run_with(plug, kills)
+                    self.assertEqual((problems, hows[0], hows[-2:], set(hows)), (0, hard, ["SIGTERM"] * 2, {hard, "SIGTERM"}))
+                    self.assertGreaterEqual(len(hows), kills + 2)
+
+    def test_an_ending_is_timed_once_the_server_has_gone(self):
+        """Until then it can still save something. This one takes a second."""
+        _, lines, _ = self.run_with(kills=1)
+        up, ended = (next(line["at"] for line in lines if line.get("did") == did) for did in ("up", "ended"))
+        moment = 0.3 * S  # The earliest that anything is ended.
+        self.assertGreaterEqual(ended - up, moment + S)
+
+    def test_what_a_run_must_not_overlook(self):
+        # Two servers are stopped in a run without kills, and each has the odd line in its log.
+        for given, wanted in (({}, 0), ({"last": "maybe"}, 1), ({"odd": ["something odd"]}, 2)):
+            with self.subTest(given=given):
+                self.assertEqual(self.run_with(kills=0, **given)[0], wanted)
+
+    def test_a_server_that_got_up_just_before_its_end(self):
+        """It's one that was up, even if nobody had looked yet."""
+        server = types.SimpleNamespace(starts=1, begin=lambda: None, alive=lambda: True, log=lambda: "", stop=lambda *_, **__: None, odd_lines=list, data=self.folder, process=types.SimpleNamespace(returncode=-9))
+        self.place.server = server
+        for port, dids in ((None, ["began", "ended"]), (7, ["began", "up", "ended"])):
+            with self.subTest(port=port):
+                before, cut_short, hard = len(self.lines()), self.recorder.tally[histories.CUT_SHORT], self.recorder.tally[histories.HARD]
+                server.find_port = lambda: port
+                self.place.began()
+                self.place.end("killed", random.Random(1))
+                self.assertEqual([line["did"] for line in self.lines()[before:]], dids)
+                self.assertEqual((self.recorder.tally[histories.CUT_SHORT] - cut_short, self.recorder.tally[histories.HARD] - hard), (int(port is None), int(port is not None)))
+
+    def test_a_client_that_never_gets_its_answer_is_a_problem(self):
+        for tries, wanted in ((3, 0), (99, 1)):
+            with self.subTest(tries=tries):
+                client, before = self.client(), len(self.problems())
+                unit, sent = client.want({"read": {"lists": [12], "names": []}}, "w"), []
+
+                def send(unit, *_, **__):
+                    sent.append(1)
+                    unit.went = "whole" if len(sent) == tries else "maybe"
+
+                client.send, client.unanswered = send, [unit]
+                self.place.over.set()
+                with unittest.mock.patch.object(histories, "time", PretendClock()):
+                    client.run()
+                self.assertEqual(len(self.problems()) - before, wanted)
+
+    def test_a_problem_makes_the_command_fail(self):
+        """From the check of a history up to the exit code."""
+        good, bad = pretend_history(1).write_to(self.folder / "good.jsonl", clients=3), pretend_history(1)
+        bad.read(2000, 2001, {12: ([], [])}), bad.write(999_999, 12, 12, 2002, 2003, {12: ([], [])})
+        bad = bad.write_to(self.folder / "bad.jsonl", clients=3)
+        given = types.SimpleNamespace(only="lists", program=None, keep=True)
+
+        def main(*words):
+            with unittest.mock.patch.object(sys, "argv", ["histories.py", *map(str, words)]), contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.dict(os.environ, {histories.INSIDE: "1"}):
+                try:
+                    histories.main()
+                except SystemExit as e:
+                    return bool(e.code)
+            return False
+
+        with unittest.mock.patch.object(history_lists, "NEEDS", {}):
+            for path, fails in ((good, False), (bad, True)):
+                with self.subTest(path=path.name):
+                    self.assertEqual(main("check", path), fails)
+                    with contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(histories, "check_folder", lambda: self.folder), \
+                            unittest.mock.patch.object(histories, "record", lambda _program, _name, to, _given, _seed: to.write_text(path.read_text()) and 0):
+                        self.assertEqual(histories.run(given, 1), not fails)
+        with unittest.mock.patch.object(history_lists, "NEEDS", {"walks": 10 ** 9}):
+            self.assertTrue(main("check", good))  # It's sound, and it isn't enough.
+        for rounds in ((True, True), (False, True), (True, False)):
+            with self.subTest(rounds=rounds), unittest.mock.patch.object(histories, "run", unittest.mock.Mock(side_effect=rounds)):
+                self.assertEqual(main("--program", "x", "--rounds", 2), not all(rounds))
+        both = types.SimpleNamespace(only=None, program="x", seconds=1, clients=1, log_mb=1, cache_mb=8, slow_ms=0, kills=None, plug=False, keep=False)
+        for codes in ((0, 0), (1, 0), (0, 1)):
+            with self.subTest(codes=codes), contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(subprocess, "Popen", side_effect=[types.SimpleNamespace(communicate=lambda: ("",), returncode=code) for code in codes]):
+                self.assertEqual(histories.run(both, 1), not any(codes))
 
     def test_a_longer_run_says_so(self):
         for number, (fills, wanted) in enumerate(((lambda at: True, ""), (lambda at: at > 35, f"went on for 15 s after their 20 s, until the run had enough of these: {histories.MOVES}."))):
@@ -1884,6 +2108,26 @@ class Mistakes(unittest.TestCase):
             with self.assertRaises(ValueError):
                 programs.get("four", [("package.lock", "this isn't there", "")])
         self.assertEqual(built, [[(True, False)] * len(m.edits), [(False, True)] * len(m.edits)])
+
+    def test_the_command_fails_if_anything_does(self):
+        """A mistake that nobody noticed, a sound server that's blamed, or code that doesn't build."""
+        name = "a link goes in at one end only"
+        (m,) = [m for m in history_mistakes.MISTAKES if m.name == name]
+        said, sound = f"PROBLEM  {m.wanted[0]}. So.", "lists, seed 7: 5 transactions from 2 clients, in 6 tries.\n  The clients went on for 9 s after their 20 s"
+        for planted, alone, builds, fails in (((1, said), (0, sound), True, False), ((0, ""), (0, sound), True, True), ((1, "PROBLEM  wrong: the run itself. So."), (0, sound), True, True), ((1, said), (1, said), True, True),
+                                              ((1, said), (0, sound), False, True)):
+            with self.subTest(planted=planted, alone=alone, builds=builds), unittest.mock.patch.object(history_mistakes, "Programs") as programs, contextlib.redirect_stdout(io.StringIO()) as out, \
+                    unittest.mock.patch.object(sys, "argv", ["history_mistakes.py", "--only", name]), \
+                    unittest.mock.patch.object(history_mistakes, "run", lambda _base, what, _program, _words: planted if what.startswith("mistake") else alone):
+                if not builds:
+                    programs.return_value.get.side_effect = SystemExit("The server didn't build")
+                try:
+                    history_mistakes.main()
+                    has_failed = False
+                except SystemExit as e:
+                    has_failed = bool(e.code)
+                self.assertEqual(has_failed, fails, out.getvalue())
+                self.assertEqual("went on for 9 s" in out.getvalue(), builds and not alone[0])  # Being slow is no fault, but it's said.
 
     def test_a_kept_server_belongs_to_its_source(self):
         with tempfile.TemporaryDirectory(prefix="hemolith-hash-", dir=os.environ.get("CHECK_FOLDER")) as folder:

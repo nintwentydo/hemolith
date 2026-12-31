@@ -376,7 +376,9 @@ def count_units(units, history, found):
                 c["refusals"] += 1
                 c["refused with " + t.error["code"]] += 1
     # A server that hangs breaks no promise about transactions, so it isn't a problem here. It's worth seeing all the same.
-    c["seconds for the slowest answer"] = max((t.answered - t.sent for t in history.tries if t.answered is not None), default=0) // 1_000_000_000
+    # Whoever got no answer waited until the server ended, unless it hung up by itself.
+    waited = ((history.ends.get(t.server, t.sent) if t.answered is None else t.answered) - t.sent for t in history.tries if not (t.wrong or "").startswith("hung up"))
+    c["seconds that anyone waited at most"] = max(waited, default=0) // 1_000_000_000
     found.busy = {u.client for u in units.values() if u.state == "happened"} - {0}  # Number 0 only sets up, and looks at the end.
     c["clients"] = len(found.busy)
     for line in history.servers:
@@ -460,6 +462,24 @@ class Order:
                 left[to] -= 1
                 if not left[to]:
                     ready.append(to)
+
+    def last_moments(self):
+        """The last moment that each unit can have had, going by whoever has to come after it. Nothing if they go round in a circle."""
+        into, left = [[] for _ in self.out], [len(out) for out in self.out]
+        for at, out in enumerate(self.out):
+            for to in out:
+                into[to].append(at)
+        last, ready, done = [u.ended for u in self.units], [n for n, count in enumerate(left) if not count], 0
+        while ready:
+            at = ready.pop()
+            done += 1
+            last[at] = max((min(end, last[at]) for start, end in self.units[at].windows if start <= last[at]), default=last[at])
+            for before in into[at]:
+                last[before] = min(last[before], last[at])
+                left[before] -= 1
+                if not left[before]:
+                    ready.append(before)
+        return last if done == len(last) else None
 
     def complain_of_gap(self, found, at, low, because):
         unit, lines, units = self.units[at], [], [self.units[at]]

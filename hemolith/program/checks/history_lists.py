@@ -393,13 +393,13 @@ class Reads:
                     self.found.problem(WRONG, "one write's links aren't together in a list, in the order it added them",
                                        f"It added {own} to list {key[0]} ({key[1]}), which has {[e[0] for e in longest[i : i + len(there) + 2]]} there.\n         {self.history.about(unit)}")
 
-    def two_steps(self, unit):
-        """It found no way of two steps from a list. So there can't have been one: two links, one after the other, that were both saved
-        before it was sent. If nobody heard back from whoever wrote one, someone may have seen it by then."""
+    def two_steps(self, unit, last):
+        """It found no way of two steps from a list. So there can't have been one: two links, one after the other, that had both surely been
+        saved before it was sent. Such an answer shows nothing else, so only time can say that it's wrong. `last` has the last moment that
+        each writer can have had."""
         def saved(value):
-            writer, a, b, _ = self.sent[value]
-            return writer.state == "happened" and (writer.ended < unit.sent or any(
-                reader.ended < unit.sent and any(e[0] == value for e in entries) for key in ((a, "gone"), (b, "came")) for reader, entries in self.of_list[key]))
+            writer = self.sent[value][0]
+            return writer.state == "happened" and (writer.ended if writer.node is None else last[writer.node]) < unit.sent
 
         out = collections.defaultdict(list)
         for value, (_, a, b, _) in self.sent.items():
@@ -476,8 +476,9 @@ def check(history, units, found):
         reads.own_come_last(key, those)
         list_edges(reads, order, key, longest, those)
     name_edges(reads, order)
-    for unit in reads.nothing:
-        reads.two_steps(unit)
+    last = order.last_moments() if reads.nothing else None
+    for unit in reads.nothing if last is not None else ():
+        reads.two_steps(unit, last)
     if reads.last_total and not found.problems:  # Otherwise some lists have been left out already.
         unit, n, total = reads.last_total
         there = [value for (_, side), (longest, _) in good.items() if side == "gone" for value, _, _ in longest]

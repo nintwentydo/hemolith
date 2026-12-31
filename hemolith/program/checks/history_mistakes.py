@@ -175,7 +175,7 @@ def plant(base, programs, number, mistake):
 def leave_alone(base, programs, number, words):
     """The same for Hemolith as it is, which has to pass."""
     code, said = run(base, f"sound-{number}", programs.get(f"sound-{number}", ()), words)
-    return (f"nothing was planted, and yet: {said[-2500:]}", "") if code else ("", next((line for line in said.splitlines() if " transactions from " in line), ""))
+    return (f"nothing was planted, and yet: {said[-2500:]}", "") if code else ("", "\n         ".join(line.strip() for line in said.splitlines() if " transactions from " in line or "went on for" in line))
 
 
 def main():

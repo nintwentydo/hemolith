@@ -60,6 +60,8 @@ MOVES = "times the log went on to its other file"
 # What only the check can count, so a run doesn't wait for it. They grow with the rest.
 NOT_COUNTED = {"units that overlapped an earlier one", "last looks at everything", "rows that went with their parent", "answers that say no ticket"}
 CUT_SHORT, FROM_LATER = "endings while a server was starting", "repeats that a later server answered"
+HARD = "kills and power cuts of a server that was up"
+TIME_LIMIT = 30  # seconds. The server gives up on a request after that, and it should.
 LONGEST = 3  # On a slow disk the clients go on for up to this many times as long, until the run has what it needs.
 PATIENCE = 90  # seconds for one answer. This machine's disk has stalled for half a minute.
 
@@ -121,8 +123,9 @@ class Recorder:
     def close(self):
         try:
             self.file.close()
-        except OSError as e:
-            self.problem(f"The history couldn't be written: {e}")
+        except OSError as e:  # The file is closed all the same, so this can't go in it.
+            self.problems += 1
+            print(f"PROBLEM  The history couldn't be written: {e}", flush=True)
 
 
 class Lost(Exception):
@@ -179,6 +182,9 @@ class Place:
     def end(self, how, rng):
         """`how` is stopped, killed or unplugged. The time is taken once the process has surely gone."""
         self.up.clear()
+        if not self.is_ready and self.server.find_port():  # It got there just now, before anyone looked.
+            self.recorder.write(what="server", did="up", server=self.server.starts, at=time.monotonic_ns())
+            self.is_ready = True
         was_there = self.server.alive()
         if how == "stopped":
             self.server.stop(timeout=PATIENCE)
@@ -195,7 +201,7 @@ class Place:
             self.recorder.problem(f"SIGTERM ended the server with {code}: {self.server.log()[-300:]}")
         for line in self.server.odd_lines():
             self.recorder.problem(f"The server said: {line}")
-        self.recorder.tally.update({"ends": 1, CUT_SHORT: not self.is_ready})
+        self.recorder.tally.update({"ends": 1, CUT_SHORT: not self.is_ready, HARD: self.is_ready and how != "stopped"})
 
 
 class Wanted:
@@ -219,7 +225,7 @@ class Timed:
 
     def forget(self):
         self.sent = self.answered = self.status = self.answer = None
-        self.has_run_out = False
+        self.has_run_out, self.named = False, True  # An answer that never came has no name to look at.
 
     def __getattr__(self, name):
         return getattr(self.inner, name)
@@ -231,13 +237,15 @@ class Timed:
             self.has_run_out = True  # Whatever else goes wrong on the way up, this one counts.
             raise
 
-    def request(self, *given):
-        self.sent = time.monotonic_ns()
-        self.patiently(self.inner.request, *given)
+    def request(self, method, path, body, headers):
+        self.asked, self.sent = headers.get("Hemolith-Request"), time.monotonic_ns()
+        self.patiently(self.inner.request, method, path, body, headers)
 
     def getresponse(self):
         response = self.patiently(self.inner.getresponse)
         self.status, read = response.status, response.read
+        # The client looks at this too, but only once it has a whole answer. One that's cut off can be anyone's as well.
+        self.named = response.headers.get_all("Hemolith-Request") == [self.asked]
 
         def read_it():
             try:
@@ -300,7 +308,6 @@ class Someone(threading.Thread):
         copy, unit.copies = unit.copies, unit.copies + 1
         line = {"what": "try", "unit": unit.number, "client": self.number, "copy": copy, "wants": unit.wants, "body": unit.body, "write_id": unit.write_id, "server": connection.number, "wrong": None}
         connection.http.forget()
-        connection.named = True  # until an answer comes that isn't
         try:
             if hang_up is None:
                 connection.send(unit.body)
@@ -324,9 +331,9 @@ class Someone(threading.Thread):
             if went.has_run_out:
                 self.recorder.problem(f"client {self.number}, unit {unit.number}: it ran out of time. {line['wrong']}")
             if went.sent is not None:
-                line.update(sent=went.sent, answered=went.answered, status=went.status, named=connection.named, answer=None if went.answer is None else went.answer.decode(errors="replace"))
+                line.update(sent=went.sent, answered=went.answered, status=went.status, named=went.named, answer=None if went.answer is None else went.answer.decode(errors="replace"))
                 self.recorder.write(**line)
-        went, error = how_it_went(line.get("answer"), line["wrong"] == CUT, connection.named)
+        went, error = how_it_went(line.get("answer"), line["wrong"] == CUT, connection.http.named)
         self.recorder.count(unit, went, error, connection.number)
         if unit.went not in ("whole", "settled"):
             unit.went, unit.error = went, error
@@ -496,7 +503,7 @@ def set_up(program, given):
 def break_now_and_then(place, recorder, rng, given, kills, needs):
     """Ends the server at random moments, and starts it again, until the time is up and the run has what it needs, as far as that can be
     counted on the way. The recorder keeps how many seconds longer that took, and what for."""
-    server, began, since = place.server, time.monotonic(), 0
+    server, began, since, had_hard = place.server, time.monotonic(), 0, False
     until, longest, now = began + given.seconds, began + given.seconds * LONGEST, began
     moments = sorted(began + rng.uniform(0.3, given.seconds) for _ in range(kills))
     waited_for = set()
@@ -521,7 +528,8 @@ def break_now_and_then(place, recorder, rng, given, kills, needs):
             continue
         moments.pop(0)
         hard = "unplugged" if given.plug else "killed"
-        place.end("stopped" if rng.random() < 0.2 else hard, rng)
+        place.end("stopped" if had_hard and rng.random() < 0.2 else hard, rng)  # The first is a hard one, so that every run has one.
+        had_hard = True
         since += 1
         while rng.random() < 0.3 or since == 4:  # At least once in four, so that a run surely has some.
             since = 0
@@ -542,6 +550,8 @@ def judge(history):
     allowed = {"write_id_reused", *history.settings.get("also", ())} | HEALTHY
     for unit in units.values():
         for t in unit.tries:
+            if t.error and t.error["code"] == "out_of_time" and t.answered - t.sent >= (TIME_LIMIT - 1) * 1_000_000_000:
+                continue  # The disk can stall for that long.
             if t.error and t.error["code"] not in allowed | module.may_be_refused_with(unit.wants):
                 found.problem(WRONG, f"nobody expected {t.error['code']}", evidence(history, unit))
                 break
@@ -551,6 +561,7 @@ def judge(history):
     found.counts[MOVES] = sum(line.get("moves", 0) for line in history.servers)
     up = {line["server"] for line in history.servers if line["did"] == "up"}
     found.counts[CUT_SHORT] = sum(line["did"] == "ended" and line["server"] not in up for line in history.servers)
+    found.counts[HARD] = sum(line["did"] == "ended" and line["server"] in up and line["how"] in ("killed", "unplugged") for line in history.servers)
     found.counts[FROM_LATER] = sum(sum(t.went in ("whole", "settled") for t in u.tries) - sum(t.went in ("whole", "settled") and t.server == u.first_server for t in u.tries) for u in units.values() if u.is_final)
     found.counts["MB in the data file"] = max((line.get("data", 0) for line in history.servers), default=0) >> 20
     return found
@@ -573,7 +584,7 @@ def needs_of(settings, needs):
     part, kills = min(1, settings["seconds"] / 20), settings.get("kills", 0)
     needs = {what: max(1, round(least * part)) for what, least in needs.items()}
     if kills:
-        needs["ends"] = min(kills, 3)
+        needs.update({"ends": min(kills, 3), HARD: 1})
     if kills >= 8:
         needs.update({CUT_SHORT: 2, FROM_LATER: 5})
     # A server that's ended every half second doesn't live long enough to fill its log.

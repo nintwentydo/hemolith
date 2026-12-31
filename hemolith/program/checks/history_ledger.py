@@ -21,7 +21,7 @@ import collections
 import json
 import threading
 
-from history_order import HEALTHY, LOST, NEVER, NO_ORDER, NOT_IN_TIME, TOO_LITTLE, WRONG, broken_shape, evidence, first_moment, open_answer, pad_of
+from history_order import LOST, NEVER, NO_ORDER, NOT_IN_TIME, SOON, TOO_LITTLE, WRONG, broken_shape, evidence, first_moment, open_answer, pad_of
 
 STRUCTURE = """
 create table Clock (n int);
@@ -585,7 +585,7 @@ class Replay:
                 if unit.changed != 0:
                     self.wrong(WRONG, "the number of changed rows is wrong", "It changed 0.", unit)
                 times.loose.append(Loose(self, unit))
-            elif unit.state == "refused" and unit.error and unit.error["code"] not in HEALTHY | {"write_id_reused", "structure_changed"}:
+            elif unit.state == "refused" and unit.error and unit.error["code"] not in SOON | {"write_id_reused"}:
                 times.loose.append(Loose(self, unit))
             elif unit.state == "unknown" and unit.has_id:
                 times.loose.append(Loose(self, unit))
