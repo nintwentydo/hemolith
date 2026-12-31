@@ -447,7 +447,7 @@ priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
     pay_for_bytes(mut r, size)?
     match cell {
         .Missing => .Missing,
-        .List(_) | .At(_) => fail wrong_kind(mut r),
+        .List(_) | .At(_) | .Named(_) => fail wrong_kind(mut r),
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),

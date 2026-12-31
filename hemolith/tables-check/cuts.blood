@@ -1,0 +1,44 @@
+// Telling a call to give up, at whichever of its looks the driver chose.
+namespace hemolith.tables_check
+
+/// One call gets this as its cutoff, and [[StillClock]] counts how often it looks.
+struct Cuts {
+    stop: std.sync.Atomic<bool>,
+    looks: std.sync.Atomic<u64>,
+    /// The look that finds the flag up, or 0 for never.
+    stop_at: std.sync.Atomic<u64>,
+    /// The look that finds it's too late, or 0 for never.
+    late_at: std.sync.Atomic<u64>,
+}
+
+fn new_cuts() -> Cuts { Cuts { stop: std.sync.Atomic.new(false), looks: std.sync.Atomic.new<u64>(0), stop_at: std.sync.Atomic.new<u64>(0), late_at: std.sync.Atomic.new<u64>(0) } }
+
+// Blood only uses an atomic that it gets as itself.
+priv fn set_flag(flag: std.sync.Atomic<bool>, to: bool) { flag.store(to, .SeqCst) }
+priv fn set_count(n: std.sync.Atomic<u64>, to: u64) { n.store(to, .SeqCst) }
+priv fn count_in(n: std.sync.Atomic<u64>) -> u64 { n.load(.SeqCst) }
+priv fn add_one(n: std.sync.Atomic<u64>) -> u64 { n.fetch_add(1, .SeqCst) + 1 }
+
+fn Cuts.cutoff(c: Cuts) -> hemolith.run.Cutoff from { c } { hemolith.run.Cutoff { until: .Some(1), stop: .Some(c.stop) } }
+
+fn Cuts.set(c: Cuts, look: u64, by_time: bool) {
+    set_count(c.looks, 0)
+    set_count(c.late_at, if by_time { look } else { 0 })
+    set_count(c.stop_at, if by_time { 0 } else { look })
+    set_flag(c.stop, look == 1 && !by_time)
+}
+
+/// How often it looked. Nothing is cut short after this.
+fn Cuts.end(c: Cuts) -> u64 {
+    let made = count_in(c.looks)
+    c.set(0, false)
+    made
+}
+
+/// One look, and the time that it sees. Every [[Cuts.cutoff]] ends at 1.
+fn Cuts.look(c: Cuts) -> u64 {
+    let made = add_one(c.looks)
+    let (stop_at, late_at) = (count_in(c.stop_at), count_in(c.late_at))
+    if stop_at != 0 && made + 1 >= stop_at { set_flag(c.stop, true) }
+    if late_at != 0 && made >= late_at { 1 } else { 0 }
+}

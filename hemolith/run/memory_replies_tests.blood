@@ -78,6 +78,42 @@ priv fn standing(store: MemoryStore, write: WriteKey) -> Earlier needs { std.sys
     }
 }
 
+test "a write that's on record is found after the clock goes back" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = MemoryStore.new()?
+        defer MemoryStore.release(move store)
+        set_hour(store, 100)
+        let saved = WriteKey { id: write_id(110, 1), fingerprint: [1u8; 32] }
+        let refused = WriteKey { id: write_id(110, 2), fingerprint: [1u8; 32] }
+        let forgotten = WriteKey { id: write_id(90, 1), fingerprint: [1u8; 32] }
+        provide { Tables.InMemory(store) } {
+            begin_now()?
+            Changes.finish(.Some(SavedReply { write: saved, reply: [7] }), Cutoff {})?
+            assert Changes.keep_refusal(SavedReply { write: refused, reply: [8] })? == .New
+        }
+        // Both IDs are from more than a day ahead now.
+        set_hour(store, 85)
+        assert standing(store, saved)? == .Same([7])
+        assert standing(store, refused)? == .Same([8])
+        assert standing(store, WriteKey { id: saved.id, fingerprint: [2u8; 32] })? == .Different
+        provide { Tables.InMemory(store) } {
+            assert Changes.keep_refusal(SavedReply { write: saved, reply: [9] })? == .Same([7])
+            begin_now()?
+            assert (try Changes.finish(.Some(SavedReply { write: saved, reply: [9] }), Cutoff {})) == Result<(), ChangeError>.Err(.Failed(ReadError { code: "write_id_used", at: 0 }))
+        }
+        // One that nobody has seen is still refused.
+        assert (try standing(store, WriteKey { id: write_id(110, 3), fingerprint: [1u8; 32] })) == Result<Earlier, ChangeError>.Err(.BadWriteId)
+        // Once a reply is forgotten, nobody knows whether its write ran, wherever the clock goes.
+        set_hour(store, 200)
+        assert standing(store, saved)? == .Expired
+        set_hour(store, 60)
+        assert standing(store, saved)? == .Expired && standing(store, forgotten)? == .Expired
+        assert (try standing(store, WriteKey { id: write_id(111, 1), fingerprint: [1u8; 32] })) == Result<Earlier, ChangeError>.Err(.BadWriteId)
+    }
+}
+
+priv fn set_hour(store: MemoryStore, hour: i64) { provide { MemClock(hour * 3_600_000_000_000) } { store.read_clock() } }
+
 test "a write ID has to be a UUIDv7 from no more than a day ahead" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = MemoryStore.new()?

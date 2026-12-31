@@ -635,3 +635,42 @@ test "shortcuts: lists in the first few rows are still whole after the rest are 
         assert least < 60_000
     }
 }
+
+/// What checking a request takes: what counts toward [[MOST_EFFORT]], and the planning that only shortcuts need.
+priv fn planning(store: MemoryStore, text: str, shortcuts: bool) -> (u64, u64) needs { std.sys.Clock } fails { ReadError, Stop } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0) }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let c = new_checker(shortcuts)
+    let params = Params.new()
+    let hidden = hidden_tables(known.schema, true, anything, mut c.readable)
+    let _ = statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure: true, params, now: 0 })?
+    (MOST_EFFORT - c.effort_left, c.lead_effort)
+}
+
+test "shortcuts: planning them never counts toward what checking can take, and stops when there's been enough" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i int" for i in 0..100u64], ", ")
+        let indexes = std.text.join(["create index on B (f$i, f${i + 1}, f${i + 2})" for i in 0..98u64], "; ")
+        let values = std.text.join(["f$i = $i" for i in 0..100u64], ", ")
+        let store = store_with("create table A (n int, m int); create table B (a references A inverse bs, $fields); $indexes;
+            insert into A set id = ${crowd_id(1)}, n = 1, m = 2; insert into A set id = ${crowd_id(2)}, n = 3, m = 4; insert into B set a = ${crowd_id(1)}, $values")?
+        defer MemoryStore.release(move store)
+        // Comparing two fields of one row is no help to an index, so it looks at each of these and starts from none of them.
+        for (start, each, end, indexed) in [("select n from A where ", "exists(bs where f0 < f1)", " order by n", 98u64 * 3), ("select f1 from B where ", "a.n < a.m", "", 0)] {
+            for many in [1u64, 40, 2_000] {
+                let text = "$start${"$each and ".repeat(many - 1)}$each$end"
+                let (with, leads) = planning(store, text, true)?
+                let (without, none) = planning(store, text, false)?
+                let least = std.num.min(many * (2 + indexed / NAMES_PER_EFFORT), MOST_LEAD_EFFORT)
+                let most = if many == 2_000 { MOST_LEAD_EFFORT + 4 * many + indexed } else { MOST_LEAD_EFFORT }
+                if with != without || none != 0 || leads < least || leads > most { dbg("$many times $each: $with and $without, with $leads for shortcuts, from $least to $most") }
+                assert with == without && none == 0
+                assert leads >= least && leads <= most
+            }
+        }
+        // The last one is worth starting from, but by then it has stopped looking.
+        let long = "select n from A where ${"exists(bs where f0 < f1) and ".repeat(1_000)}exists(bs where f0 = 0)"
+        assert all_say(store, long) == "changed 0 n | 1"
+    }
+}
