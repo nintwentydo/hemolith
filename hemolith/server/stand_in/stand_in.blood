@@ -261,7 +261,7 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         let .Some((number, tables)) = kept.with() { k => k.registry.with() { mut r => find_database(r, database) } } else { return .None }
         .Some(kept.with() { k => k.users.allowed(by, number, { table: u32 => tables.contains(table) }) })
     }
-    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+    fn run(work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
         let place = work.place
         hang_if_told(kept, "run")
