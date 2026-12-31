@@ -275,6 +275,33 @@ test "nothing goes wrong unseen when connecting often fails" {
     assert enough(seen)
 }
 
+test "bytes that are here late still count, but only until the last moment" {
+    provide { std.sim.SimTapeStore, std.sim.SimClockStore, std.sim.SimNetStore, std.sim.NetEnv, std.sim.SimRandom, std.sys.Dns.Memory } {
+        std.sim.ClockCtrl.set_mono(1_000)
+        let listener = open_listener(7654)
+        let link = open_link(std.sys.SocketAddr.localhost(7654), 2_000)?
+        defer close_link(move link)
+        let far = std.sim.NetCtrl.accept(listener, true, 1_000, false)?
+        let until: u64 = 5_000
+        link.line.stop_at = 9_000
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("late"), 1_000, std.sim.NetDecision {})?
+        // The time to wait for them ended long ago, but they're here, and there's one nanosecond left.
+        std.sim.ClockCtrl.set_mono(8_999)
+        std.sim.NetCtrl.deliver_due(8_999)
+        assert receive(link.fd, mut link.line, until) is .More && link.line.rx.len() == 4
+        // Now nothing is here, and there's no time to wait for more.
+        assert receive(link.fd, mut link.line, until) is .Late && link.line.rx.len() == 4
+        // More is here, and that was the last moment.
+        std.sim.NetCtrl.send_chunk(far, std.bytes.of_str("too late"), 8_999, std.sim.NetDecision {})?
+        std.sim.ClockCtrl.set_mono(9_000)
+        std.sim.NetCtrl.deliver_due(9_000)
+        assert receive(link.fd, mut link.line, until) is .Late && link.line.rx.len() == 4
+        // It really was there to read.
+        link.line.stop_at = 9_001
+        assert receive(link.fd, mut link.line, until) is .More && link.line.rx.len() == 12
+    }
+}
+
 /// Lets everything that's on its way arrive.
 priv fn settle() needs { Server, std.sim.NetCtrl, std.sim.ClockCtrl } {
     loop {

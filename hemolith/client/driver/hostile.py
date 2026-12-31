@@ -12,7 +12,6 @@ import argparse
 import base64
 import json
 import re
-import signal
 import socket
 import subprocess
 import sys
@@ -35,8 +34,8 @@ BAD_LOGIN = b'{"error":{"code":"bad_login","message":"Wrong password."' + MARKS
 class Peer:
     """One connection from the client, and the requests that came on it."""
 
-    def __init__(self, sock, seen, number, client=None):
-        self.sock, self.seen, self.number, self.client, self.held = sock, seen, number, client, b""
+    def __init__(self, sock, seen, number):
+        self.sock, self.seen, self.number, self.held = sock, seen, number, b""
 
     def head(self):
         while b"\r\n\r\n" not in self.held:
@@ -73,7 +72,7 @@ class Server:
 
     def __init__(self, *steps, whole=True, host="127.0.0.1"):
         self.steps, self.whole, self.seen, self.began, self.lock = steps, whole, [], 0, threading.Lock()
-        self.accepted, self.client = 0, None       # The client is its process, once there is one.
+        self.accepted = 0
         self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self.port = self.listener.getsockname()[1]
         self.address = f"[{host}]:{self.port}" if ":" in host else f"{host}:{self.port}"
@@ -90,7 +89,7 @@ class Server:
 
     def serve(self, sock, number):
         with sock:
-            peer = Peer(sock, self.seen, number, self.client)
+            peer = Peer(sock, self.seen, number)
             try:
                 while True:
                     peer.request() if self.whole else peer.head()
@@ -139,19 +138,6 @@ def slow_whole(slow_head):
         for i in range(5):
             time.sleep(max(0, began + 2.3 * i - time.monotonic()))
             p.send(whole[first + i - 1:first + i] if 0 < i < 4 else whole[:first] if i == 0 else whole[first + 3:])
-    return step
-
-
-def held_up(first, rest):
-    """Stops the client while it waits, sends the rest, and lets it go on once even a late reply is over."""
-    def step(p):
-        p.send(first.replace(b"NAME", p.id))
-        time.sleep(0.5)
-        p.client.send_signal(signal.SIGSTOP)
-        p.send(rest)
-        time.sleep(5)
-        p.client.send_signal(signal.SIGCONT)
-        time.sleep(1)
     return step
 
 
@@ -284,6 +270,10 @@ def ends(outcome, code=None, tries=None):
     return check
 
 
+def over_the_limit(run):
+    assert [(got["outcome"], got["code"]) for got in run.said] == [("no_answer", "answer_too_big"), ("unknown", "answer_too_big")], f"it said {run.said}"
+
+
 def both(*checks):
     return lambda run: [c(run) for c in checks] and None
 
@@ -374,7 +364,6 @@ SLOW_ROWS = b'{"columns":[{"name":"t","type":"text"}],"rows":[' + b",".join([b'[
 SIZED_SLOW = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(SLOW_ROWS)
 LONG_TYPE = b'"list(' + b", ".join([b"text"] * 60) + b', newtype)"'
 OK, OK_ROWS, FULL = reply(DONE), reply(ROWS), error(False, False, "too_many_connections")
-SIZED_DONE = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r\n\r\n" % len(DONE) + DONE[:9]
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
 
 # What the case is, what the server does, what's asked, the settings, and what has to be true.
@@ -402,6 +391,8 @@ CASES = [
     ("a row that never ends", Server(endless(CHUNKED, b"%x\r\n" % 65536 + (COLUMNS + b'[1,"').ljust(65536, b"a") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("columns that never end", Server(endless(CHUNKED, b'10000\r\n{"columns":['.ljust(65543, b" ") + b"\r\n")), [read("read_each")], [ONE], ends("no_answer", "bad_answer")),
     ("an answer that never ends", Server(endless(CHUNKED, b"10000\r\n" + b" " * 65536 + b"\r\n")), [read()], [ONE, "most_answer_bytes=3000000"], ends("no_answer", "answer_too_big")),
+    # Reading all of these rows would take a few hundred megabytes, and it's clear by then that they're no use.
+    ("too many small rows", Server(endless(CHUNKED + b"%x\r\n" % len(FIRST_ROW) + FIRST_ROW + b"\r\n", b"10000\r\n" + b",[1]" * 16_384 + b"\r\n")), [read(), write()], [ONE, "most_answer_bytes=15000000"], over_the_limit),
     ("an answer just over the limit", Server(in_two(b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: 3000001\r\n\r\n", ROWS + b" " * (3_000_001 - len(ROWS)), 2_999_000)), [read()], ["most_answer_bytes=3000000"], ends("no_answer", "answer_too_big", 1)),
     ("an error that never ends", Server(endless(CHUNKED.replace(b"200", b"400"), b"10000\r\n" + b" " * 65536 + b"\r\n")), [write()], [ONE], ends("unknown", "bad_answer")),
     ("bytes left after a reply", Server(reply(DONE + b"HTTP/1.1 200 OK\r\n", length=len(DONE))), [write(), write()], [ONE], both(ends("worked"), connections(2))),
@@ -478,8 +469,6 @@ CASES = [
     ("rows that never stop", Server(endless(CHUNKED + b"%x\r\n" % len(FIRST_ROW) + FIRST_ROW + b"\r\n", b"10000\r\n" + (b"," + b" " * 1020 + b"[1]") * 64 + b"\r\n")),
      [read("read_each", time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("no_answer", "no_reply_in_time"), within(0.3, 10))),
     ("an answer to a write that never stops", Server(endless(CHUNKED, b"1\r\n \r\n" * 10_000)), [write(time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("unknown", "no_reply_in_time"), within(0.3, 10))),
-    # The same without a race: all of it is there to read, but the last moment for that, 3.2 seconds, has gone by.
-    ("the rest of an answer after the last moment", Server(held_up(SIZED_DONE, DONE[9:])), [write(time_limit_ms=200)], [ONE, "extra_wait_ms=1500"], ends("unknown", "no_reply_in_time")),
     # The rest arrives while the app is busy with the first rows, and that lasts until long after the time is up.
     ("an app that's slow over its rows", Server(in_two(SIZED_SLOW, SLOW_ROWS, 72_000)), [read("read_each", {"pause_ms": 150}, time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("worked"), rows(11), within(1, 15))),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
@@ -514,7 +503,6 @@ class Run:
         started = time.monotonic()
         process = subprocess.Popen([driver, self.server.address, "ann", str(password), "first_wait_ms=20", *settings],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        self.server.client = process
         self.lines, wrong = [], {}
         readers = [threading.Thread(target=lambda: self.lines.extend(process.stdout)), threading.Thread(target=lambda: wrong.update(x=process.stderr.read()))]
         for r in readers:

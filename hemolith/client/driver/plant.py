@@ -265,9 +265,13 @@ MISTAKES = [
     ("a line that can't be read ends a terminal's shell as if all was well", C + "shell.blood",
      "if typing && !broken { WORKED }", "if typing { WORKED }", tool("a bad line never hides a write")),
     # --- A server that never stops, and an app that's slow
+    ("an answer that's no use is read all the same", L + "attempt.blood",
+     "        if ended is .Err(short) && short is .Late | .TooLong { return cut(short) }\n", "", reply("too many small rows")),
     # The two cases that never stop notice this too, unless a busy machine lets the server fall behind.
     ("a late answer can go on for ever", L + "socket.blood",
-     "        if std.sys.Clock.now() >= line.stop_at { return .Late }\n", "", reply("the rest of an answer after the last moment")),
+     "        if std.sys.Clock.now() >= line.stop_at { return .Late }\n", "", test("only until the last moment")),
+    ("bytes that are here don't count once they're late", L + "socket.blood",
+     "if std.sys.Clock.now() >= line.stop_at {", "if std.sys.Clock.now() >= std.num.min(until, line.stop_at) {", test("only until the last moment")),
     ("the app's own time counts against the server", L + "attempt.blood",
      "line.stop_at = line.stop_at.saturating_add(", "let _ = line.stop_at.saturating_add(", reply("an app that's slow over its rows")),
     ("a long type is only a bad answer", L + "attempt.blood",
