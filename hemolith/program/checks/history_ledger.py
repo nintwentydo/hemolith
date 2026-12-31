@@ -316,8 +316,9 @@ class Ledger:
 
     structure = STRUCTURE
 
-    def __init__(self):
-        self.lock, self.value = threading.Lock(), 0
+    def __init__(self, restructure=1):
+        """`restructure` is how many times more often than usual a change is to the structure."""
+        self.lock, self.value, self.restructure = threading.Lock(), 0, restructure
 
     def set_up(self):
         return [{"do": [["parent", name, name, 10 * name]], "read": ["n"]} for name in range(1, PARENTS)]
@@ -338,7 +339,7 @@ class Ledger:
             lambda: self.tie(rng), lambda: [rng.choice(("delete parent", "delete one parent")), p], lambda: ["delete kid", rng.choice(("Strict", table)), kid],
             lambda: ["move", table, kid, p], lambda: ["let go", rng.randint(1, KIDS["Loose"])], lambda: ["dearer", p, rng.randint(1, 9)], lambda: ["untie", p],
             lambda: ["paint", rng.choice(("red", "blue")), p, rng.randint(1, 9)], lambda: ["set extra", p, rng.randint(1, 99)], lambda: ["swap"],
-            lambda: ["add extra", rng.randint(1, 99)], lambda: ["drop extra"]), (16, 20, 16, 10, 8, 8, 3, 6, 2, 6, 3, 3, 2, 2))[0]()
+            lambda: ["add extra", rng.randint(1, 99)], lambda: ["drop extra"]), (16, 20, 16, 10, 8, 8, 3, 6, 2, 6, 3, *(n * self.restructure for n in (3, 2, 2))))[0]()
 
     def read(self, rng, is_write):
         kind = rng.random()

@@ -255,6 +255,9 @@ def judge(history, unit, found):
                 break
     elif went["settled"]:
         found.problem(WRONG, "something without a write ID was settled", evidence(history, unit))
+    # Being cut short is never what a write came to. If that's kept with its ID, it can never be done.
+    if any(t.went == "settled" and t.error["code"] in SOON for t in tries):
+        found.problem(WRONG, "an error about one try was settled, so the write can never be sent again", evidence(history, unit))
     if not unit.write_id and len(tries) > 1:
         raise ValueError(f"The history itself is wrong: unit {unit.number} has no write ID, and was sent {len(tries)} times.")
     if final:

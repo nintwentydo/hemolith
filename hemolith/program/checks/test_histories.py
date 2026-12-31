@@ -231,6 +231,19 @@ class HandWritten(unittest.TestCase):
                 s.read(3, 4, {12: ([1], [1])})
                 self.expect(s, wanted)
 
+    def test_being_cut_short_is_never_settled(self):
+        kind = "an error about one try was settled, so the write can never be sent again"
+        for code, took in (("stopping", 1), ("out_of_time", 31), ("structure_changed", 1)):
+            for settled in (True, False):
+                with self.subTest(code=code, settled=settled):
+                    s = Story()
+                    s.write(1, 12, 12, 1, 1 + took, refusal(code, settled=settled), write_id="w")
+                    self.assertEqual(kind in {k for _, k in s.found().kinds()}, settled)
+        s = Story()  # What it came to is.
+        s.claim(7, 100, 1, 2, seen({12: ([], [])}))
+        s.claim(7, 101, 3, 4, refusal("unique_clash", settled=True), write_id="w")
+        self.expect(s, "yes")
+
     def test_repeats(self):
         first, other = seen({12: ([1], [1])}), seen({12: ([1, 2], [1, 2])})
         for second, wanted, kinds in ((first, "yes", []), (other, "no", ["a repeat got a different answer"]), (refusal("not_one", settled=True), "no", ["a write was answered as done, and also as never done"]),
@@ -693,6 +706,18 @@ class HandWritten(unittest.TestCase):
                 s.unit(walk, 6, 7, whole([]))
                 self.expect(s, wanted)
 
+    def test_a_walk_that_missed_what_ran_before_a_gap(self):
+        """The write ran on the first server or on the second, and someone saw it before the second try was sent. So it was the first."""
+        for walked, wanted in ((6, "late"), (1.5, "yes")):
+            with self.subTest(walked=walked):
+                s = Story()
+                n = s.unit({"links": [[1, 12, 13, 5], [2, 13, 10, 5]], "read": {"lists": [11], "names": []}}, 1, None, None, "w")
+                s.unit({"read": {"group": 1, "walk": 2, "from": 12, "table": False}}, walked, walked + 0.4, whole([]), server=2 if walked > 2 else 1)
+                s.ended(1, 2)
+                s.again(n, 7, 8, seen({11: ([], [])}), 2)
+                s.read(5, 6.5, {12: ([1], [])}, server=2)
+                self.expect(s, wanted)
+
     def test_a_disk_that_stalls_for_as_long_as_a_request_may_take(self):
         for workload in ("lists", "ledger"):
             for took, wanted in ((30.2, "yes"), (5, "no")):
@@ -912,6 +937,13 @@ class HandWrittenLedger(unittest.TestCase):
         s.again(unlucky, 9, 10, refusal("not_one", settled=True), 2)
         s.unit({"read": ["ledger"]}, 30, 31, whole([[3, [[1, first], [2, gone], [3, back]]]]), server=2)
         self.assertEqual(s.found().problems, [])
+
+    def test_how_often_the_structure_changes(self):
+        for restructure, low, high in ((1, 0.04, 0.1), (8, 0.3, 0.42)):
+            with self.subTest(restructure=restructure):
+                shared, rng = history_ledger.Ledger(restructure), random.Random(1)
+                part = sum(shared.change(rng)[0] in history_ledger.RESTRUCTURES for _ in range(3000)) / 3000
+                self.assertTrue(low < part < high, part)
 
     def test_names_are_looked_at_before_anything_runs(self):
         """A field that isn't there is the reason, even if a strict row would also be in the way."""
@@ -1418,7 +1450,7 @@ class Recording(unittest.TestCase):
         self.addCleanup(patcher.stop)
 
     def test_numbers_that_make_an_empty_run(self):
-        for option in ("--rounds", "--clients", "--seconds", "--log-mb", "--cache-mb"):
+        for option in ("--rounds", "--clients", "--seconds", "--log-mb", "--cache-mb", "--restructure"):
             for text in ("0", "-1", *(["nan", "inf"] if option == "--seconds" else [])):
                 with self.subTest(option=option, text=text), unittest.mock.patch.object(sys, "argv", ["histories.py", option, text]), contextlib.redirect_stderr(io.StringIO()) as said:
                     with self.assertRaises(SystemExit) as stopped:
@@ -1428,7 +1460,7 @@ class Recording(unittest.TestCase):
         self.assertEqual(histories.at_least(float, "above 0", lambda n: n > 0)("0.5"), 0.5)
 
     def test_each_workload_gets_the_same_options(self):
-        words = ["--program", "x", "--seconds", "3.5", "--clients", "5", "--seed", "8", "--kills", "2", "--plug", "--slow-ms", "9", "--log-mb", "3", "--cache-mb", "11", "--keep"]
+        words = ["--program", "x", "--seconds", "3.5", "--clients", "5", "--seed", "8", "--kills", "2", "--plug", "--slow-ms", "9", "--restructure", "4", "--log-mb", "3", "--cache-mb", "11", "--keep"]
         given = {}
         for name, said in (("both", words), ("one", None)):
             started = unittest.mock.Mock(return_value=types.SimpleNamespace(communicate=lambda: ("",), returncode=0))
@@ -1907,7 +1939,7 @@ class Recording(unittest.TestCase):
         def set_up(*_):
             yield server
 
-        given = types.SimpleNamespace(seconds=20, clients=0, kills=kills, plug=plug, slow_ms=0, log_mb=1, cache_mb=8)
+        given = types.SimpleNamespace(seconds=20, clients=0, kills=kills, plug=plug, slow_ms=0, restructure=1, log_mb=1, cache_mb=8)
         with unittest.mock.patch.object(histories, "time", clock), unittest.mock.patch.object(histories, "set_up", set_up), unittest.mock.patch.object(histories, "needs_of", lambda *_: {}), \
                 unittest.mock.patch.dict(histories.WORKLOADS, lists=(lambda: workload, history_lists)), unittest.mock.patch.object(histories.Someone, "send", lambda *_, **__: last):
             problems = histories.record("p", "lists", path, given, 5)
@@ -1993,7 +2025,7 @@ class Recording(unittest.TestCase):
         for rounds in ((True, True), (False, True), (True, False)):
             with self.subTest(rounds=rounds), unittest.mock.patch.object(histories, "run", unittest.mock.Mock(side_effect=rounds)):
                 self.assertEqual(main("--program", "x", "--rounds", 2), not all(rounds))
-        both = types.SimpleNamespace(only=None, program="x", seconds=1, clients=1, log_mb=1, cache_mb=8, slow_ms=0, kills=None, plug=False, keep=False)
+        both = types.SimpleNamespace(only=None, program="x", seconds=1, clients=1, log_mb=1, cache_mb=8, slow_ms=0, restructure=1, kills=None, plug=False, keep=False)
         for codes in ((0, 0), (1, 0), (0, 1)):
             with self.subTest(codes=codes), contextlib.redirect_stdout(io.StringIO()), unittest.mock.patch.object(subprocess, "Popen", side_effect=[types.SimpleNamespace(communicate=lambda: ("",), returncode=code) for code in codes]):
                 self.assertEqual(histories.run(both, 1), not any(codes))

@@ -2,7 +2,7 @@
 """Acts like many clients at once, writes down everything they send and hear, and works out whether any order of transactions fits it.
 
     python3 hemolith/program/checks/histories.py [--program HEMOLITH] [--only lists|ledger] [--seconds 35] [--clients 16] [--seed N]
-                                                 [--kills N] [--plug] [--slow-ms N] [--log-mb 1] [--cache-mb 8] [--rounds N] [--keep]
+                                                 [--kills N] [--plug] [--slow-ms N] [--restructure N] [--log-mb 1] [--cache-mb 8] [--rounds N] [--keep]
     python3 hemolith/program/checks/histories.py check FILE
     python3 hemolith/program/checks/histories.py postgres [--level LEVEL] [--seconds 8]
 
@@ -15,6 +15,9 @@ About half the writes have a write ID. Some of those are sent twice at the same 
 after a restart, or have their ID used for something else. Meanwhile the server is killed with SIGKILL, also while it's starting, and
 sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what wasn't flushed. --slow-ms makes every flush slower, so
 that much more happens between a write and the moment it's safe.
+
+Some of the ledger's changes are to its tables: two columns swap their names, and a third comes and goes. --restructure 8 makes that
+about a third of them.
 
 The server gets a small log and a small cache, so that it tidies up again and again beside the clients, and some rows are big, so that pages
 have to come back from the disk. The output says how often the log went on to its other file, going by when the two files changed.
@@ -444,11 +447,11 @@ def record(program, name, path, given, seed):
     make, module = WORKLOADS[name]
     rng = random.Random(f"{seed}/{name}")
     kills = given.kills if given.kills is not None else round(given.seconds / 3.5)
-    settings = {"workload": name, "seed": seed, "seconds": given.seconds, "clients": given.clients, "kills": kills, "plug": given.plug, "slow_ms": given.slow_ms, "log_mb": given.log_mb, "cache_mb": given.cache_mb}
+    settings = {"workload": name, "seed": seed, "seconds": given.seconds, "clients": given.clients, "kills": kills, "plug": given.plug, "slow_ms": given.slow_ms, "restructure": given.restructure, "log_mb": given.log_mb, "cache_mb": given.cache_mb}
     recorder = Recorder(path, **settings)
     try:
         with set_up(program, given) as server:
-            place, workload = Place(server, recorder), make()
+            place, workload = Place(server, recorder), make(given.restructure) if name == "ledger" else make()
             place.start()
             client = server.client(timeout=PATIENCE)
             client.ask(workload.structure)
@@ -643,7 +646,7 @@ def run(given, seed):
     """Records each workload in a process of its own, checks it, and gives back whether all was well."""
     names = [given.only] if given.only else list(WORKLOADS)
     if len(names) > 1:
-        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed), "--log-mb", str(given.log_mb), "--cache-mb", str(given.cache_mb), "--slow-ms", str(given.slow_ms)]
+        words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed), "--log-mb", str(given.log_mb), "--cache-mb", str(given.cache_mb), "--slow-ms", str(given.slow_ms), "--restructure", str(given.restructure)]
         words += [*(["--kills", str(given.kills)] if given.kills is not None else []), *["--plug"] * given.plug, *["--keep"] * given.keep]
         parts = [subprocess.Popen([*words, "--only", name], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) for name in names]
         good = True
@@ -694,6 +697,7 @@ def main():
     options.add_argument("--kills", type=at_least(int, "0 or more", lambda n: n >= 0), help="how many times the server is ended. About one every 3.5 seconds unless you say.")
     options.add_argument("--plug", action="store_true", help="a kill also takes what wasn't flushed")
     options.add_argument("--slow-ms", type=at_least(int, "0 or more", lambda n: n >= 0), default=0, help="how much longer each flush takes")
+    options.add_argument("--restructure", type=whole, default=1, help="how many times more often than usual the ledger's tables change")
     options.add_argument("--log-mb", type=whole, default=1, help="how big the log gets before the server tidies up. 1, so that it often does.")
     options.add_argument("--cache-mb", type=whole, default=8, help="the memory for busy pages. 8 is about as little as works.")
     options.add_argument("--rounds", type=whole, default=1, help="do it this many times, each with the next seed")
