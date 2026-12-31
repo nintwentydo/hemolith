@@ -48,8 +48,11 @@ pub fn Engine.look_after(e: Engine, rank: u64) needs { std.sys.Fs, std.sys.Rando
                 e.after_upkeep(number, kept.is_ok())
             },
             .Finish { number, open, is_removed } => {
-                Vec.drain_with(move open) { move o => let_go(move o) }
-                if is_removed { e.delete_files(number) } else { e.open_place(number) }
+                let is_told = close_and_tell(move open)
+                if is_removed { e.delete_files(number) } else {
+                    if !is_told { e.leave_unfinished(number) }
+                    e.open_place(number)
+                }
             },
         }
     }
@@ -76,7 +79,8 @@ priv fn are_enough(all: Vec<Place>, now: u64) -> bool {
 /// same changes again, and a full log can take minutes.
 ///
 /// It's only to save time. **Whether it's done, fails or is cut off in the middle, everything that was answered as saved is safe,** as it is
-/// when a store does this by itself while the server runs. So nobody hears about it if it fails.
+/// when a store does this by itself while the server runs. But if the disk fails here, the store stops, and then its data file can't say which
+/// save was the last. That's no normal stop any more, and [[Engine.close_and_tell]] finds it out and says so.
 ///
 /// Each one has at most a cache full of pages to write, and once it has begun it goes on to the end. So none begins after the time that
 /// [[Engine.stop]] was given, or once [[Engine.stop_clearing]] has returned.
@@ -99,10 +103,16 @@ priv fn Engine.clear_logs(e: Engine) needs { std.sys.Fs, std.sys.Clock } {
             .None
         }
         let .Some((number, open)) = move next else { return }
+        // If its disk failed, its store has stopped, and closing it tells.
         let _ = open.with { o => try clear_log(o) }
         let_go(move open)
         e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_claimed = false } } }
     }
+}
+
+/// Notes that a database was closed without its data file knowing the last save. That's over once it has been opened again.
+priv fn Engine.leave_unfinished(e: Engine, number: u32) {
+    e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == number { all[i].is_unfinished = true } } }
 }
 
 priv fn clear_log(o: Opened) needs { std.sys.Fs } fails { hemolith.tables.Error } {
@@ -275,6 +285,8 @@ priv fn Engine.put_in_place(e: Engine, number: u32, move opened: Opened) needs {
             if all[i].number != number { continue }
             all[i].is_claimed = false
             all[i].health = .Fine
+            // Opening it moved everything in its log to its data file.
+            all[i].is_unfinished = false
             all[i].tries.opened(now)
             all[i].next_look = if all[i].is_removed { 0 } else { now + UPKEEP_NS }
             std.mem.swap(mut all[i].open, mut share)

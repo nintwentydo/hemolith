@@ -103,7 +103,11 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
             let_go(move o)
             done?
         },
-        .Shut { name, health, .. } => fail unavailable(name, health),
+        // This can be another one with the same name too, and then its trouble is none of their business.
+        .Shut { number, name, health, .. } => {
+            if number != work.allowed.database_number() { fail not_there(work.request.database) }
+            fail unavailable(name, health)
+        },
         .NotThere => fail not_there(work.request.database),
     }
 }

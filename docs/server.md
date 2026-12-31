@@ -24,6 +24,7 @@ To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives
 
 - **If you're in a hurry,** send `SIGTERM` a second time. The server gives up on running requests, and doesn't begin to tidy up another database. You lose nothing, and only the next start takes longer.
 - **If a long read or a disk holds it up,** it doesn't wait for ever. About 5 seconds after those 10 it ends with 1, and its log says what it was waiting for. If a disk hangs while the databases close, that takes about 20 seconds, and one more for each database. It's as safe as [a crash](#after-a-crash).
+- **If a disk has failed,** and the server couldn't close a database properly, its last line says which one, and it ends with 1. Everything that was answered as saved is still in that database's log files. Don't change or remove any of its files until the server has started again, or the newest changes can be gone [without a word](differences.md#known-faults). You can copy them.
 - **A service manager has to allow for that.** With systemd and up to 20 databases, `TimeoutStopSec=60` is enough. If you've raised `stop_time_ms`, add as much to that.
 
 ## Settings

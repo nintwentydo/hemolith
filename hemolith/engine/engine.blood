@@ -150,12 +150,29 @@ pub fn open_for_keepers(folder: str, options: Options) -> Engine needs { std.sys
     e
 }
 
-/// Closes everything. Everyone who was using it has to be done.
-pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+/// Closes everything. Everyone who was using it has to be done. A server uses [[Engine.close_and_tell]].
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } { let _ = e.close_and_tell() }
+
+/// The same, and gives what to tell whoever runs the server if a database couldn't be closed properly: its disk failed now, or earlier and it
+/// hasn't been opened again since. **After that, this wasn't a normal stop.** Nothing is lost, but nobody may change those files before the
+/// next start. See [[hemolith.store.Store.tell_end]].
+///
+/// A database that this program never opened isn't in there. Nobody has saved anything in it, and it's as the last program left it.
+pub fn Engine.close_and_tell(move e: Engine) -> Option<str> needs { std.sys.Fs } {
     let Engine { lock, users, places, own, own_tries, list, making, prepared, coming, notes, own_trouble, .. } = move e
     let Places { all } = move places
-    for p in move std.sync.Mutex.into_inner(move all) { drop_place(move p) }
-    for o in move std.sync.Mutex.into_inner(move own) { o.close() }
+    let unfinished: Vec<u32> = []
+    for p in move std.sync.Mutex.into_inner(move all) {
+        let Place { number, open, is_removed, is_unfinished, .. } = move p
+        let is_told = close_and_tell(move open)
+        if !is_removed && (is_unfinished || !is_told) { unfinished.push(number) }
+    }
+    unfinished.sort_by { a, b => a.cmp(b) }
+    let folders = ["databases/$n" for n in unfinished]
+    // The small database is closed as soon as its disk fails, and it isn't here until it has been opened again.
+    let is_own_told = false
+    for o in move std.sync.Mutex.into_inner(move own) { is_own_told = o.close_and_tell() }
+    if !is_own_told { folders.push("users") }
     for p in move std.sync.Mutex.into_inner(move prepared) {
         let Prepared { opened, .. } = move p
         close_opened(move opened)
@@ -168,6 +185,14 @@ pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
     let _ = std.sync.Mutex.into_inner(move list)
     users.release()
     std.sys.Fs.close_quiet(move lock)
+    about_unfinished(folders)
+}
+
+/// `folders` are in the server's own folder.
+priv fn about_unfinished(folders: Vec<str>) -> Option<str> {
+    if folders.is_empty() { return .None }
+    let names = std.text.join(folders, ", ")
+    .Some("Not closed properly after trouble with the disk: $names. Everything that was answered as saved is still in the log files there, and the next start reads them. Until then, don't change or remove any of the files there, or the newest changes can be gone without a word.")
 }
 
 /// The name of every database, and why it can't be used if it can't.

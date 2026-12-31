@@ -20,10 +20,12 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
+__all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
+# How the last line begins if a database couldn't be closed properly.
+NOT_CLOSED = "Not closed properly after trouble with the disk: "
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
@@ -170,6 +172,19 @@ class Real:
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
         return self.process.wait(timeout)
+
+    def stop_after_trouble(self):
+        """Stops it the normal way when flushes may have failed. Gives what's wrong with how it ended, or None. It has to end with 0, or with 1
+        and a last line that says which database couldn't be closed properly. That only counts if a flush did fail."""
+        code, lines = self.stop(), self.log().split("\n")[:-1]
+        said = [line for line in lines if not line.startswith("plug: failed a flush")]
+        if code == 1 and len(said) < len(lines) and said[-1].startswith(NOT_CLOSED):
+            said.pop()
+        elif code != 0:
+            said = []
+        if said[-1:] == ["Stopped"] and not any(line.startswith(NOT_CLOSED) for line in said):
+            return None
+        return f"it ended with {code}: {self.log()[-500:]}"
 
     def pull_plug(self, rng):
         """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""

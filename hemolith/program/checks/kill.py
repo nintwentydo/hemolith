@@ -29,7 +29,7 @@ import sys
 import threading
 import time
 
-from real import TROUBLE, Incomplete, Real, Refused, build, uuid7
+from real import NOT_CLOSED, TROUBLE, Incomplete, Real, Refused, build, uuid7
 
 DATABASES = ("one", "two")
 STRUCTURE = """
@@ -364,10 +364,10 @@ def main():
                 problem(f"the server ended by itself, with {server.process.returncode}:\n{server.log()[-2000:]}")
                 ending.set()
             elif rng.random() < 0.2:
-                code = server.stop()
+                wrong = server.stop_after_trouble()
                 endings["stopped"] += 1
-                if code != 0 or not server.log().endswith("Stopped\n"):
-                    problem(f"SIGTERM ended it with {code}: {server.log()[-300:]}")
+                if wrong:
+                    problem(f"SIGTERM: {wrong}")
             else:
                 server.pull_plug(rng) if given.plug else server.stop(signal.SIGKILL)
                 endings["killed"] += 1
@@ -378,7 +378,7 @@ def main():
                     problem("a client is still waiting, a minute after the server went away")
             for line in server.odd_lines():
                 said = TROUBLE.sub("", line)
-                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again"
+                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again" or line.startswith(NOT_CLOSED + "databases/1. ")
                 if not (given.fail and (line.startswith("plug: failed a flush") or is_known)):
                     problem(f"the server said: {line}")
             (server.folder / "fail").unlink(missing_ok=True)

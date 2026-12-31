@@ -336,10 +336,24 @@ pub fn Store.page_looks(s: Store) -> (u64, u64) {
     (seen.hits, seen.misses)
 }
 
+/// Writes down in the data file which save was the last, and says whether it's there. [[Store.close]] does the same without a word, so whoever
+/// has to know asks this first, once every session is closed.
+///
+/// After `false` the disk has failed, now or earlier. Every write that finished is still safe, but the last ones may only be in the log. If the
+/// end of that is written over before the next `open`, nobody can tell that something is missing. So somebody has to hear that these files have
+/// to stay as they are.
+pub fn Store.tell_end(s: Store) -> bool needs { std.sys.Fs } {
+    if s.core.is_stopped() { return false }
+    if (try s.core.tell_end()).is_ok() { return true }
+    // After a flush that failed, nobody knows what's on the disk. So `close` mustn't try again and take that for the truth.
+    s.core.stop()
+    false
+}
+
 /// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { core, log } = move s
-    // So that nothing that happens to the log from here on can pass for a power cut. It's only a help, so it doesn't matter if it fails.
+    // So that nothing that happens to the log from here on can pass for a power cut. [[Store.tell_end]] is for whoever has to know if that fails.
     if !core.is_stopped() { core.tell_end() ?? {} }
     log.close()
     core.close()

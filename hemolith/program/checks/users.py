@@ -193,8 +193,9 @@ def a_day(server, known, rng, how):
     if how == "plug":
         server.pull_plug(rng)
     else:
-        code = server.stop() if how == "stop" else server.stop(9)
-        need(code == (0 if how == "stop" else -9), f"it ended with {code}: {server.log()[-500:]}")
+        # The disk may still be failing. Then it can't close everything properly, and has to say so.
+        wrong = server.stop_after_trouble() if how == "stop" else None if (code := server.stop(9)) == -9 else f"it ended with {code}"
+        need(wrong is None, wrong)
     need("trap" not in server.log(), f"it trapped: {server.log()[-500:]}")
     server.mend()
 
