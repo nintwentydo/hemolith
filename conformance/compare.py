@@ -4,6 +4,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation
+from functools import partial
 
 
 @dataclass(frozen=True)
@@ -226,12 +227,40 @@ def kind_of_rows(types, loose, rows):
     return next(wrong_values(types, loose, rows), "other rows")
 
 
+def one_way(value):
+    """A loose value with its lists in one of the orders they can have."""
+    if isinstance(value, Loose):
+        return [one_way(m) for members, take in value.groups for m in members[:take]]
+    return [one_way(v) for v in value] if isinstance(value, (list, tuple)) else value
+
+
 def right_in_another_order(types, loose, rows):
-    """Each tie still has to give as many rows as it should, so a blank stands for each member it leaves out."""
-    ties = list(enumerate(loose.groups))
-    everyone = [(tie, m) for tie, (members, _) in ties for m in members]
-    given = [(None, row) for row in rows] + [(tie, None) for tie, (members, take) in ties for _ in range(len(members) - take)]
-    return pairs_up(everyone, given, lambda m, g: same_row(types, m[1], g[1]) if g[0] is None else m[0] == g[0])
+    """Whether these rows only need sorting. There are enough of them, but each tie has to give its share. It counts each different
+    row, because pairing them up would take too much memory. A limit and an offset can cut through two ties at most."""
+    everyone = [m for members, _ in loose.groups for m in members]
+    if len(loose.groups) < 2 or not all(isinstance(r, list) for r in rows):
+        return False        # One tie can come in any order.
+    which = partial(row_key, types)
+    if any(map(is_loose, everyone)):
+        forms = {show(m): m for m in everyone}
+        if len(forms) * len(everyone) > 100_000:
+            return False    # It would take too long, only to find a better name.
+
+        def which(row):     # The first member it could be, so two that say the same thing count as one.
+            return next((form for form, m in forms.items() if same_row(types, m, row)), None)
+    left, cut = Counter(map(which, rows)), []
+    for members, take in loose.groups:
+        tie = Counter(which(one_way(m)) for m in members)
+        if take < len(members):
+            cut.append((tie, take))
+        elif tie - left:
+            return False
+        else:
+            left -= tie
+    if len(cut) != 2:
+        return len(cut) < 2 and not left - (cut[0][0] if cut else Counter())
+    (first, take), (last, _) = cut
+    return not left - (first + last) and (left - last).total() <= take <= (left & first).total()
 
 
 def wrong_values(types, loose, rows):

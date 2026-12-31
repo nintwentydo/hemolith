@@ -937,32 +937,35 @@ TOO_BIG = Value(BOOLEAN, 0, "", "boolean", None)      # An extra column: whether
 
 class EarlyStops(Evaluator):
     """The reference, but `cheapest` only refuses a total that's too big if a program has to look at that pair. A program doesn't
-    have to if `where` drops the pair, or if the limit is full before it (cost-overflow). Everything else can still be refused."""
+    have to if `where` drops the pair, or if the limit is full before it (cost-overflow). Groups, totals and repeats need every
+    pair that `where` keeps, even one that isn't in the answer. Everything else can still be refused."""
     any_total = True
 
     def value(self, node, frame):
         if node is not TOO_BIG:
             return super().value(node, frame)
-        routes = [f.rows[0].values for f in ([frame] if frame.group is None else frame.group)]
-        return any(sum(self.stored(link)[self.cost] for link in route["edges"]) > INT_MOST for route in routes)
+        return sum(self.stored(link)[self.cost] for link in frame.rows[0].values["edges"]) > INT_MOST
+
+    def routes(self, source):
+        if self.found is None:
+            self.found = super().routes(source)
+        return self.found
 
     def read(self, plan):
+        self.found = None       # A read only looks for its routes once, however many times it goes over them.
         if not isinstance(plan.source, Routes) or plan.source.kind != "cheapest":
             return super().read(plan)
-        self.cost = plan.source.cost
-        whole = replace(plan, columns=(*plan.columns, TOO_BIG), limit=None, offset=0)
-        ties = [[(tuple(row[:-1]), row[-1]) for row in members] for members, _ in super().read(whole).rows.groups]
-        if plan.distinct:       # A repeat of a row that's fine needs nothing.
-            fine = {row for tie in ties for row, big in tie if not big}
-            ties = [[(row, big) for row, big in tie if not (big and row in fine)] for tie in ties]
-        end = None if plan.limit is None else plan.limit and plan.offset + plan.limit
-        if end is None or end > sum(map(len, ties)):        # The limit never fills up, so it looks at everything where keeps.
+        self.cost, whole = plan.source.cost, replace(plan, columns=(*plan.columns, TOO_BIG), limit=None, offset=0)
+        if plan.total or plan.distinct:
             pairs = super().read(replace(whole, total=False, group=(), having=None, columns=(TOO_BIG,), distinct=False, order=()))
-            if any(big for big, in pairs.rows.first()):
+            if plan.limit != 0 and any(big for big, in pairs.rows.first()):
                 self.refuse(plan)
+            return super().read(plan)
+        ties = [members for members, _ in super().read(whole).rows.groups]
+        end = sum(map(len, ties)) if plan.limit is None else plan.limit and plan.offset + plan.limit
         at, reached = 0, []
         for tie in ties:
-            take, fits = len(tie) if end is None else min(len(tie), end - at), [row for row, big in tie if not big]
+            take, fits = min(len(tie), end - at), [row[:-1] for row in tie if not row[-1]]
             if take <= 0:
                 break
             if take > len(fits):
@@ -976,6 +979,8 @@ class EarlyStops(Evaluator):
 
 
 class Checks:
+    steps, more_steps = 30_000, 300_000     # how much work the reference can do for a request, and for a closer look at it
+
     def __init__(self, against, keep=False, timeout=20, codes=None):
         self.against, self.loaded, self.known = against, None, known_codes()
         self.codes = codes if isinstance(codes, Codes) else Codes(codes)
@@ -985,8 +990,8 @@ class Checks:
     def close(self):
         (self.engine or self.program or types.SimpleNamespace(close=lambda: None)).close()
 
-    def ask(self, case, text=None, rows=None, evaluator=Evaluator, most_work=30_000):
-        db = Database(most_work)
+    def ask(self, case, text=None, rows=None, evaluator=Evaluator, steps=None):
+        db = Database(steps or self.steps)
         db.evaluator = evaluator
         db.open(case.schema, rows or case.rows)
         before = db.dump()
@@ -1054,9 +1059,10 @@ class Checks:
         said = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
-        if not code and asked.code == "number_overflow":        # It might not have had to look at what's too big.
-            spared = self.ask(case, evaluator=EarlyStops, most_work=300_000)
-            asked = asked if spared.code else spared
+        if not code and asked.code in ("number_overflow", "work_limit"):
+            asked = self.ask(case, evaluator=EarlyStops, steps=self.more_steps)       # It might not have to look at what's too big.
+            if asked.code == "work_limit":
+                return "skipped because the reference ran out of steps, so it can't tell if the program's answer is right"
         if code == "not_built":
             return "skipped because the program hasn't built it"
         meanings = self.codes.meanings(code) if code else ()
@@ -1499,7 +1505,7 @@ def main(args=None):
                     return 1
                 outcomes["differed"] += 1
                 small, why = shrink(case, checks, kind_of(error))
-                again = f"--seed {options.seed} --count {n + 1}, and the same --against. It's the last one."
+                again = f"--seed {options.seed} --count {n + 1} --stop-after {options.stop_after}, and the same --against. It's the last one."
                 print(as_question(small, report(case, small, str(error), why, again), options.seed) + "\n")
                 if found >= options.stop_after:
                     break

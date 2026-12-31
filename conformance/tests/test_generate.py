@@ -4,10 +4,12 @@ import io
 import itertools
 import json
 import os
+import random
 import re
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +23,7 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[2])
 
 from conformance import generate, mutants
-from conformance.compare import Loose
+from conformance.compare import Loose, right_in_another_order, rows_fit
 from conformance.databases import SQLite, tables_from
 from conformance.generate import Case, Checks, Different, Maker, as_question, features, read_back, shrink, write
 from conformance.reader import Reader, known_codes
@@ -503,12 +505,18 @@ class Noticing(unittest.TestCase):
                 failed.append(c)
                 raise Different("It has distinct.")
             return "agreed"
-        failed, asked = [], []
-        said = run(fails, "--count", "60", "--stop-after", "1")
-        seed, count = re.search(r"To make the first request again.*: --seed (\d+) --count (\d+)", said).groups()
-        self.assertEqual(seed, "3")
-        run(lambda self, c: asked.append(c) or "agreed", "--count", count)
-        self.assertEqual(asked[-1], failed[0])
+
+        def whole(case, *_):        # Don't cut anything, so each one that fails is the first of its own.
+            return case, None
+        failed = []
+        with mock.patch.object(generate, "shrink", whole):
+            said = run(fails, "--count", "200", "--stop-after", "5")
+            again = re.findall(r"To make the first request again.*: (--seed 3 .*?),", said)
+            self.assertEqual((len(again), len(failed)), (5, 5))     # More than the 3 it stops after by itself.
+            last = failed[-1]
+            failed.clear()
+            run(fails, *again[-1].split())
+        self.assertEqual((len(failed), failed[-1]), (5, last))
 
     def test_a_broken_reference_still_gives_a_report(self):
         output = io.StringIO()
@@ -530,6 +538,37 @@ class Noticing(unittest.TestCase):
         self.assertIsNone(generate.difference(columns, free, swapped))
         one = Loose.in_order([["y", None]])
         self.assertEqual(generate.difference(columns, one, {"columns": [list(c) for c in columns], "rows": [["y", 0]]}).kind, "a value that should be missing")
+
+    def test_a_wrong_order_is_told_from_a_wrong_value(self):
+        """Against trying every order. The lists inside some rows can come in any order themselves."""
+        rng, found = random.Random(1), Counter()
+        for n in range(3000):
+            inside = n % 5 == 0
+            def row():
+                return [Loose.any_order(rng.choices([1, 2], k=2))] if inside else [rng.randint(1, 3)]
+            ties = [[row() for _ in range(rng.randint(1, 3))] for _ in range(rng.randint(1, 4))]
+            answer = Loose(generate.cut(ties, rng.choice([None, 1, 2, 3]), rng.choice([0, 0, 1, 2])).groups)
+            count, types = sum(take for _, take in answer.groups), ["list(int)" if inside else "int"]
+            if count > 5:
+                continue        # There are too many orders to try.
+            rows = [[rng.choices([1, 2], k=2)] if inside else [rng.randint(1, 3)] for _ in range(count)]
+            if n % 2:       # Half of them hold rows that are really there, so more of them only need sorting.
+                rows = [[rng.sample(list(m[0].groups[0][0]), 2)] if inside else list(m) for m in rng.sample([m for tie in ties for m in tie], count)]
+            if not rows_fit(types, answer, rows):
+                sorts = any(rows_fit(types, answer, list(way)) for way in itertools.permutations(rows))
+                self.assertEqual(right_in_another_order(types, answer, rows), sorts, (answer, rows))
+                found[inside, sorts, len(answer.groups) > 1] += 1
+        self.assertTrue(all(found[inside, sorts, True] > 20 for inside in (False, True) for sorts in (False, True)), found)
+
+    def test_naming_a_wrong_answer_takes_little_memory(self):
+        columns, many = [("n", "int")], [[1]] * 3000
+        for groups, rows in [([(many, 1)], [[9]]), ([([[0]], 1), (many, 1)], [[1], [0]]), ([(many, 2999), (many, 1)], [*many[1:], [9]])]:
+            loose = Loose(tuple((tuple(members), take) for members, take in groups))
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            generate.difference(columns, loose, {"columns": [["n", "int"]], "rows": rows}).kind
+            self.assertLess(tracemalloc.get_traced_memory()[1], 5_000_000)
+            tracemalloc.stop()
 
     def test_a_wrong_order_stays_a_wrong_order(self):
         schema = "create table T (n int, k int)"
@@ -567,10 +606,10 @@ class Noticing(unittest.TestCase):
                 "Road": [{"id": ids[3], "a": ids[0], "b": ids[1], "cost": "9223372036854775807"}, {"id": ids[4], "a": ids[1], "b": ids[2], "cost": 1}]}
         checks, by_start = Checks(None), "select start.n as s, count(*) as c from cheapest(Road, cost) group by start.n"
 
-        def says(text, answer, changed=0, keep=True, data=rows):
+        def says(text, answer, changed=0, keep=True, data=rows, first="number_overflow"):
             made = case(text, None, schema, data)
             asked = checks.ask(made)
-            self.assertEqual(asked.code, "number_overflow", text)
+            self.assertEqual(asked.code, first, text)
             reply = answer if isinstance(answer, dict) else {"columns": [[h, "int"] for h in headings(text)], "rows": answer, "changed": changed}
             checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: reply, dump=lambda: asked.dump if keep else {})
             return checks.compare_program(made, asked)
@@ -583,10 +622,11 @@ class Noticing(unittest.TestCase):
                 ("select hops from cheapest(Road, cost) where hops = 1", [[1], [1]], [[], [[1]], [[1], [2]], [[1], [1], [2]]]),
                 ("select hops from cheapest(Road, cost) limit 2", [[1], [1]], [[[1]], [[1], [2]]]),
                 ("select hops from cheapest(Road, cost) order by hops limit 1 offset 1", [[1]], [[], [[2]]]),
-                ("select distinct hops from cheapest(Road, cost) limit 1", [[1]], [[], [[2]]]),
-                ("select distinct start.n as x from cheapest(Road, cost) order by x limit 2", [[1], [2]], [[[1]], [[1], [3]]]),
+                ("select distinct hops from cheapest(Road, cost) where hops = 1", [[1]], [[], [[2]], [[1], [1]]]),
+                ("select distinct hops from cheapest(Road, cost) limit 0", [], [[[1]]]),
                 ("select count(*) as x from cheapest(Road, cost) where hops = 1", [[2]], [[[1]], [[3]]]),
-                (by_start + " order by s desc limit 1", [[2, 1]], [[[1, 2]], [[1, 1]]])]:
+                (by_start.replace(" group", " where hops = 1 group") + " order by s", [[1, 1], [2, 1]], [[[1, 2], [2, 1]], [[2, 1]]]),
+                (by_start + " limit 0", [], [[[1, 2]]])]:
             with self.subTest(text):
                 self.assertEqual(says(text, right), "agreed")
                 self.assertEqual(says(text, {"error": {"code": "number_overflow"}}), "refused")
@@ -602,17 +642,34 @@ class Noticing(unittest.TestCase):
                 ("select hops from cheapest(Road, cost) limit 3", [[1], [1], [2]]),
                 ("select hops from cheapest(Road, cost) limit 1 offset 2", [[1]]),
                 ("select hops from cheapest(Road, cost) order by hops desc limit 1", [[2]]),
+                ("select distinct hops from cheapest(Road, cost) limit 1", [[1]]),
                 ("select distinct hops from cheapest(Road, cost) limit 2", [[1], [2]]),
                 ("select distinct 1 as x from cheapest(Road, cost) limit 2", [[1]]),        # It can't know there's no other row.
                 ("select count(*) as x from cheapest(Road, cost) limit 1", [[3]]),
                 ("select min(hops) as x from cheapest(Road, cost)", [[1]]),
                 (by_start + " order by s limit 1", [[1, 2]]),
+                (by_start + " order by s desc limit 1", [[2, 1]]),
+                (by_start + " order by c, s limit 1", [[2, 1]]),        # It can't know that 1 has more without counting the pair.
                 (by_start + " having count(*) = 1", [[2, 1]]),
+                (by_start + " having count(*) = 1 order by s limit 1", [[2, 1]]),
+                ("select hops from paths(Road, 1); select hops from cheapest(Road, cost)", [[1], [1]]),
                 ("select 1 / (hops - 2) as x from cheapest(Road, cost) limit 1", [[-1]])]:
             for fewer in range(len(answer) + 1):
                 with self.subTest(text, fewer=fewer):
                     self.assertRaises(Different, says, text, answer[fewer:])
+        # Six free loops at 2 make thousands of routes. With one hop there's still only 1 to 2 and 2 to 3, and now each loop.
+        loops = [{"id": generate.row_id(n), "a": ids[1], "b": ids[1], "cost": 0} for n in range(10, 16)]
+        long, many = "select hops from cheapest(Road, cost) where exists(Road) and hops = 1", {**rows, "Road": rows["Road"] + loops}
+        self.assertEqual(says(long, [[1]] * 8, data=many), "agreed")
+        self.assertRaises(Different, says, long, [[1]] * 7, data=many)
+        self.assertEqual(says(long.replace("hops from", "count(*) as x from", 1), [[8]], data=many), "agreed")      # It goes over them twice.
+        with mock.patch.object(Checks, "more_steps", 20_000):
+            self.assertIn("skipped because the reference ran out of steps", says(long, [[1]] * 8, data=many))
+            self.assertEqual(says(long, {"error": {"code": "number_overflow"}}, data=many), "refused")
         fits = {**rows, "Road": [{**road, "cost": 1} for road in rows["Road"]]}
+        with mock.patch.object(Checks, "steps", 2):     # Too few for the first look, and enough for the closer one.
+            self.assertEqual(says("select hops from cheapest(Road, cost)", [[1], [1], [2]], data=fits, first="work_limit"), "agreed")
+            self.assertRaises(Different, says, "select hops from cheapest(Road, cost)", [[1], [1]], data=fits, first="work_limit")
         self.assertRaises(Different, says, "select hops + 9223372036854775807 as x from cheapest(Road, cost) limit 1", [[1]], data=fits)
         self.assertRaises(Different, says, "select 9223372036854775807 + n as x from Place limit 0", [])
 
