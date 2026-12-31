@@ -86,6 +86,30 @@ test "memory: the next write uses what the last one left, and a quiet database k
     }
 }
 
+test "memory: a write that needs hardly any pages in the end leaves no empty list behind" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let _ = hand_in_puts(s, 0, 1, "v")?
+        // The long value's pages take all the memory that was waiting, and then nobody needs them.
+        let w = s.begin()?
+        let made = try {
+            w.put(s, 9, [1], Vec.filled<u8>(50_000, 1).view_of())?
+            let _ = w.delete(s, 9, [1])?
+        }
+        let Write { inner, base, .. } = move w
+        if made is .Err(e) { s.drop_pages(move inner); s.store.turn.release(1); fail e }
+        let logged = hand_in(s, move inner, base, 0, change(9, "x", "").view_of(), .Ordinary)?
+        // There's room in the list and nothing in it, so only its room says that it has to go.
+        assert kept(s.store).0 == 0 && list_room(s.store) > 0
+        s.wait_for(logged)?
+        assert keeps_nothing(s.store)
+    }
+}
+
 test "memory: there's never more of it than one write may use" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let options = Options { write_bytes: 40 * hemolith.pages.PAGE, ..small() }

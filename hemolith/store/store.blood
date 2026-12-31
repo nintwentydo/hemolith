@@ -298,7 +298,8 @@ fn Core.with_desk<R: ?Discard>(s: Core, body: (mut Desk) -> R from { body }) -> 
 fn Core.stop(s: Core) { s.shown.with { mut v => v.stopped = true } }
 fn Core.is_stopped(s: Core) -> bool { s.shown.with { mut v => v.stopped } }
 
-/// The most pages' worth of memory to keep for the next write, which is 1 MB. It's never more than one write may use either.
+/// The most pages' worth of memory to keep for the next write, which is 1 MB. It's never more than one write may use either. A database
+/// that has stopped keeps what it had just then until it's closed.
 priv const MOST_KEPT: u64 = 128
 /// The list of that memory never has room for more than this, which is 6 KB. After a big write it had room for all of that write's pages.
 priv const LONGEST_LIST: u64 = MOST_KEPT * 2

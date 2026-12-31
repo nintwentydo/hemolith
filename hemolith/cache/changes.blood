@@ -102,8 +102,15 @@ pub fn Cache.forget<S: Steps + std.Shareable>(c: Cache<S>, page: u32) {
 fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) {
     // `look` doesn't count this one as a read under way, so it mustn't count as one that's over.
     if at.page == NO_PAGE { return }
-    if !page.is_whole() { c.locked { mut b => c.finish_read(mut b, seat) }; return }
     let spare = c.seats[seat].take_spare()
+    if !page.is_whole() {
+        c.locked { mut b =>
+            c.finish_read(mut b, seat)
+            // As when the seat closes: somebody may still be looking at it.
+            if spare is .Some(claim) && !c.steps.skips(.ReturnSpare) { b.retire(claim.frame) }
+        }
+        return
+    }
     let claim = match spare {
         .Some(claim) => claim,
         .None => c.locked { mut b => if c.may_keep(mut b, seat, at.page) { c.claim(mut b, 0) } else { NO_CLAIM } },
