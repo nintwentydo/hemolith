@@ -98,10 +98,10 @@ priv fn say_end(log: Log, line: str) {
 }
 
 /// Adds a line, unless more than `most` would be waiting then. Says whether to wake the writer.
-priv fn add_line(mut w: Waiting, line: str, most: u64) -> bool {
+priv fn add_line(mut w: Waiting, line: [u8], most: u64) -> bool {
     if w.is_closed { return false }
     if w.text.len() + line.len() + 1 > most { w.left_out += 1; return false }
-    w.text.push_str(line)
+    w.text.push_bytes(line)
     w.text.push_byte('\n')
     if w.woken || w.text.len() < LOG_SOON_BYTES { return false }
     w.woken = true
@@ -229,27 +229,60 @@ priv struct Outcome {
     priv action: str = "",
 }
 
-priv fn write_log(log: Log, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
-    let line = log_line(std.sys.Clock.wall(), number, took_ns, o)
-    let wake = log.waiting.with() { mut w => add_line(mut w, line, LOG_MOST_BYTES) }
+/// `line` is a buffer that the connection keeps for this. The line is made in there before it takes the lock that every request needs.
+priv fn write_log(log: Log, mut line: std.bytes.Bytes, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
+    line.clear()
+    push_log_line(mut line, std.sys.Clock.wall(), number, took_ns, o)
+    let wake = log.waiting.with() { mut w => add_line(mut w, line.view_of(), LOG_MOST_BYTES) }
     if wake { log.wake.release(1) }
 }
 
-priv fn log_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
-    let time: Vec<u8> = []
-    let second = at.ns / 1_000_000_000
-    hemolith.value.push_timestamp(mut time, second * 1_000_000) ?? ()
+priv fn push_log_line(mut out: std.bytes.Bytes, at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) {
+    let time: Vec<u8> = Vec.with_capacity(32)
+    hemolith.value.push_timestamp(mut time, at.ns / 1_000_000_000 * 1_000_000) ?? ()
     // Without its Z, because the milliseconds go in between.
-    time.truncate(std.num.max(time.len(), 1u64) - 1)
-    let ms = (at.ns / 1_000_000) % 1000
-    let us = took_ns / 1000
-    let status = if o.status == 0 { "-" } else { "${o.status}" }
-    let user = match o.user { .Some(name) => " user=\"${escaped(name)}\"", .None => "" }
-    let action = if o.action.is_empty() { "" } else { " action=${o.action}" }
-    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$action$user"
+    out.push_bytes(part(time.view_of(), 0, std.num.max(time.len(), 1u64) - 1))
+    out.push_byte('.')
+    push_three_digits(mut out, (at.ns / 1_000_000 % 1000).to_u64())
+    out.push_str("Z request=")
+    out.push_u64(number)
+    out.push_str(" status=")
+    if o.status == 0 { out.push_byte('-') } else { out.push_u64(o.status.to_u64()) }
+    out.push_str(" code=")
+    out.push_str(o.code)
+    out.push_str(" ms=")
+    out.push_u64(took_ns / 1_000_000)
+    out.push_byte('.')
+    push_three_digits(mut out, took_ns / 1000 % 1000)
+    out.push_str(" rows=")
+    out.push_u64(o.rows)
+    out.push_str(" bytes=")
+    out.push_u64(o.bytes)
+    if !o.action.is_empty() {
+        out.push_str(" action=")
+        out.push_str(o.action)
+    }
+    if o.user is .Some(name) {
+        out.push_str(" user=\"")
+        push_escaped(mut out, name)
+        out.push_byte('"')
+    }
 }
 
-priv fn three_digits(n: u64) -> str { "${n / 100}${n / 10 % 10}${n % 10}" }
+priv fn push_three_digits(mut out: std.bytes.Bytes, n: u64) {
+    out.push_u64(n / 100)
+    out.push_u64(n / 10 % 10)
+    out.push_u64(n % 10)
+}
+
+/// The same as [[escaped]]. Nearly every name is plain ASCII with nothing to hide, and goes in as it is.
+priv fn push_escaped(mut out: std.bytes.Bytes, text: str) {
+    let bytes: [u8] = text
+    for b in bytes {
+        if b < 0x20 || b >= 0x7f || b == '"' || b == '\\' { out.push_str(escaped(text)); return }
+    }
+    out.push_str(text)
+}
 
 /// `text` on one line, with nothing in it that could look like another part of the log.
 priv fn escaped(text: str) -> str {

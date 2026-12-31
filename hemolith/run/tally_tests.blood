@@ -418,7 +418,7 @@ test "shortcuts: a limit that's enough to go through routes one by one is enough
             ("select end.n as e, count(*) as n from paths(Track, 2) where start.id = ${crowd_id(4)} group by end order by n desc, e", "e, n | 6, 80"),
         ] {
             // Otherwise this compares something with itself.
-            assert went(store, watch, text, .Both, PLENTY)?.in_batches && !went(store, watch, text, .OnlyPlainly, PLENTY)?.in_batches
+            assert went(store, watch, text, .Both, PLENTY)?.took_extra && !went(store, watch, text, .OnlyPlainly, PLENTY)?.took_extra
             let plain = going(store, watch, text, .OnlyPlainly, PLENTY).0
             if plain != wanted { dbg("$text: $plain") }
             assert plain == wanted
@@ -450,8 +450,8 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
         let text = "select count(*) as n from paths(Link, 1) group by end"
         for (filters, wanted) in [(1u64, true), (MOST_END_TESTS, true), (MOST_END_TESTS + 1, false)] {
             let one = went(store, watch, "select end.n as e from paths(Link, 1) where start.id = ${crowd_id(1)} and ${leave_out(5_000, filters)} order by e", .Both, PLENTY)?
-            if one.in_batches != wanted { dbg("$filters filters: ${one.in_batches}, ${one.said}") }
-            assert one.in_batches == wanted && one.said.starts_with("e | 2 | 3 | 4 ")
+            if one.took_extra != wanted { dbg("$filters filters: ${one.took_extra}, ${one.said}") }
+            assert one.took_extra == wanted && one.said.starts_with("e | 2 | 3 | 4 ")
         }
         let request = hemolith.query.parse(text)?
         let known = Structure.unknown()
@@ -460,7 +460,7 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
             let ready = check(request, text, known, Params.new(), 0, anything)?
             let .Read(step) = ready.steps[0] else { assert false; return }
             // Only a tally fills `counts`.
-            for (allowed, tallied) in [(Allowed.Both, 29u64), (.OnlyByLead, 29), (.Carefully, 0), (.OnlyPlainly, 0)] {
+            for (allowed, tallied) in [(Allowed.Both, 29u64), (.OnlyByLead, 29), (.WithoutExtras, 0), (.Carefully, 0), (.OnlyPlainly, 0)] {
                 ready.allowed = allowed
                 let r = new_runner(ready, PLENTY, .None)?
                 assert gather(ready.plan, mut r, step)? == 29 && r.counts.len() == tallied && r.took_extra == (tallied > 0)
@@ -468,7 +468,7 @@ test "shortcuts: routes only come in batches when nothing needs to see each one"
             // A request that also changes something has other things to give up, so it never does this.
             for more in ["update Person set n = n where n = 1; $text", "$text; update Person set n = n where n = 1"] {
                 let changing = check(hemolith.query.parse(more)?, more, known, Params.new(), 0, anything)?
-                assert !new_runner(changing, PLENTY, .None)?.batches
+                assert !new_runner(changing, PLENTY, .None)?.only_reads
             }
         }
     }
@@ -498,16 +498,16 @@ test "shortcuts: a request that runs short gives up one thing at a time" {
             let most = std.num.max(went(store, watch, text, .Both, PLENTY)?.paid, went(store, watch, text, .OnlyPlainly, PLENTY)?.paid) + 2
             for work in 0..most {
                 let limits = Limits { work, ..PLENTY }
-                let (one, two) = (went(store, watch, text, .Both, limits)?, went(store, watch, text, .Carefully, limits)?)
+                let (one, two) = (went(store, watch, text, .Both, limits)?, went(store, watch, text, .WithoutExtras, limits)?)
                 let three = went(store, watch, text, .OnlyPlainly, limits)?
                 let before = if two.again is .None { two.said } else { three.said }
                 let now = going(store, watch, text, .Both, limits).0
                 if before != "work_limit" && now != before { dbg("$first, then routes, with $work: $now, not $before") }
                 assert before == "work_limit" || now == before
                 assert now == whole || now == "work_limit"
-                if one.said == "work_limit" { assert one.in_batches == (one.again == .Some(Allowed.Carefully)) }
+                if one.said == "work_limit" { assert one.took_extra == (one.again == .Some(Allowed.WithoutExtras)) }
                 if now != whole { continue }
-                let i: u64 = if one.said == whole { 0 } else if !one.in_batches || two.said == whole { 1 } else { 2 }
+                let i: u64 = if one.said == whole { 0 } else if !one.took_extra || two.said == whole { 1 } else { 2 }
                 runs[i] += 1
                 // Going plainly at once would have refused it.
                 if i == 1 && three.said != whole { saved_by_lead += 1 }
@@ -538,8 +538,8 @@ priv fn cut_every_run(watch: TablesWatch) needs { std.sys.Random } fails { ReadE
         let text = "$first; ${afterwards()}"
         let limits = Limits { work: went(store, watch, first, .Both, until_late())?.paid + 2, ..until_late() }
         // So it takes three runs.
-        assert went(store, watch, text, .Both, limits)?.again == .Some(Allowed.Carefully)
-        assert went(store, watch, text, .Carefully, limits)?.again == .Some(Allowed.OnlyPlainly)
+        assert went(store, watch, text, .Both, limits)?.again == .Some(Allowed.WithoutExtras)
+        assert went(store, watch, text, .WithoutExtras, limits)?.again == .Some(Allowed.OnlyPlainly)
         reset_watch(watch)
         let whole = went(store, watch, text, .OnlyPlainly, limits)?.said
         let in_last = [calls_of(watch, op) for op in EVERY_OP]
@@ -632,6 +632,6 @@ priv fn least_memory_in_batches(store: MemoryStore, watch: TablesWatch, text: st
         let run = went(store, watch, text, .Both, Limits { memory: middle, ..PLENTY })?
         if run.said == "memory_limit" { low = middle } else { high = middle }
     }
-    assert went(store, watch, text, .Both, Limits { memory: high, ..PLENTY })?.in_batches
+    assert went(store, watch, text, .Both, Limits { memory: high, ..PLENTY })?.took_extra
     high
 }

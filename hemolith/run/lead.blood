@@ -58,6 +58,7 @@ priv fn narrows(way: Way) -> bool {
     match way {
         .All => false,
         .ByIndex(w) => !w.equal.is_empty() || w.above.is_some() || w.below.is_some(),
+        .InOrder(w) => w.above.is_some() || w.below.is_some(),
         .ById(_) | .ByLink { .. } | .ByWords { .. } | .Lead(_) | .Each(_) => true,
     }
 }
@@ -66,7 +67,7 @@ priv fn narrows(way: Way) -> bool {
 priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
     match way {
         .ById(_) | .ByLink { .. } | .ByWords { .. } => return true,
-        .All | .Lead(_) | .Each(_) => return false,
+        .All | .InOrder(_) | .Lead(_) | .Each(_) => return false,
         .ByIndex(w) => {
             for i in 0..w.equal.len() { if p.fields[w.equal[i].field.to_u64()].kind is .Reference(_) { return true } }
             for i in 0..t.uniques.len() { if t.uniques[i].number == w.index { return t.uniques[i].fields.len() == w.equal.len() } }
@@ -243,17 +244,22 @@ priv fn way_used(p: Plan, r: Runner, n: u32) -> view Way from { p } {
     let l: view Loop = p.loops[n.to_u64()]
     let led = r.states[n.to_u64()].led
     match l.way {
-        .Lead(x) => if led is .No { plain_of(p, r, p.ways[x.otherwise.to_u64()]) } else { l.way },
-        .Each(x) => if led is .No { plain_of(p, r, p.ways[x.otherwise.to_u64()]) } else { p.ways[x.inner.to_u64()] },
-        _ => plain_of(p, r, l.way),
+        .Lead(x) => if led is .No { plain_of(p, r, n, p.ways[x.otherwise.to_u64()]) } else { l.way },
+        .Each(x) => if led is .No { plain_of(p, r, n, p.ways[x.otherwise.to_u64()]) } else { p.ways[x.inner.to_u64()] },
+        .All | .ById(_) | .ByLink { .. } | .ByIndex(_) | .InOrder(_) | .ByWords { .. } => plain_of(p, r, n, l.way),
     }
 }
 
-/// The way to go instead of this one, if a request may only go the plain way.
+/// The way to go instead of this one, if the request may not go this way any more, or the loop gave up on it.
 @inline
-priv fn plain_of(p: Plan, r: Runner, way: view Way) -> view Way from { p, way } {
-    if r.allowed is .OnlyPlainly { if way is .ByIndex(w) { if w.plain != NOTHING { return p.ways[w.plain.to_u64()] } } }
-    way
+priv fn plain_of(p: Plan, r: Runner, n: u32, way: view Way) -> view Way from { p, way } {
+    let plain: u32 = match way {
+        .ByIndex(w) => if r.allowed is .OnlyPlainly { w.plain } else { NOTHING },
+        .InOrder(w) => if may_take_extra(r) && !r.states[n.to_u64()].not_by_id { NOTHING } else { w.plain },
+        // A search finds out for itself whether it may go this way. See [[start_words]].
+        .All | .ById(_) | .ByLink { .. } | .ByWords { .. } | .Lead(_) | .Each(_) => NOTHING,
+    }
+    if plain == NOTHING { way } else { p.ways[plain.to_u64()] }
 }
 
 /// Finds the rows that another loop leads to, and gives this loop their numbers. Gives false if there are too many for that to pay.
@@ -279,6 +285,7 @@ priv fn start_lead(p: Plan, mut r: Runner, n: u32, table: u32, lead: Lead) -> bo
             return false
         }
     }
+    go_on_if_few(mut r, table, found.len())?
     let cutoff = r.cutoff
     let compared: u64 = 0
     found.sort_unstable_by { a, b =>
@@ -322,6 +329,10 @@ priv fn start_each(p: Plan, mut r: Runner, n: u32, l: Loop, table: u32, each: Ea
         r.states[i].members.push(Member { number: spot.number, id: spot.id })
         count_buffers(mut r, n)?
         if r.states[i].members.len() > most { return false }
+    }
+    if p.loops[each.from.to_u64()].source is .Table(there) {
+        let found = r.states[i].members.len()
+        go_on_if_few(mut r, there, found)?
     }
     reset(mut r, n, table, .InHand)
     r.states[i].led = .ByEach

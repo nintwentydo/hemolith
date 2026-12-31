@@ -18,6 +18,7 @@ priv const LONG_WRITE: str = "
     delete from Spot where name = 'd';
     create table Late (n int);
     insert into Late set n = 1;
+    select name from Spot where size = 5 order by id limit 1;
     select name, count(notes) as n, list(words from notes) as words from Spot order by name;
     select end.name as last, hops from paths(Way, 3) where start.name = 'a' order by hops"
 
@@ -54,7 +55,7 @@ priv fn send_cut_within(store: MemoryStore, watch: TablesWatch, text: str, key: 
     }
     match said {
         .Ok(words) => words,
-        .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+        .Err(e) => what_became(e),
     }
 }
 
@@ -78,6 +79,8 @@ priv fn cut_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { Read
                 reset_watch(watch)
                 whole = send_cut(store, watch, text, key)
                 counts = [(op, calls_of(watch, op)) for op in EVERY_OP]
+                // Only the last spot has a size, so a page in order of ID takes two batches to get to it.
+                assert calls_of(watch, .InOrder) == (if text == LONG_WRITE { 2 } else { 0 })
             }
             if whole.contains(":") { dbg("Uncut: $whole") }
             assert !whole.contains(":")
@@ -94,7 +97,7 @@ priv fn cut_everywhere(watch: TablesWatch) needs { std.sys.Random } fails { Read
                         cuts += 1
                         // Before `earlier` has answered, another copy could have worked.
                         let is_early = key.is_some() && op is .Structure | .Begin
-                        let wanted = if is_early { "nobody knows: $code" } else { "nothing changed: $code" }
+                        let wanted = if is_early { "not this time: $code" } else { "nothing changed: $code" }
                         // A short read can be done before it next looks at the clock.
                         if text == LONG_READ && what is .OutOfTime && said == whole { continue }
                         if said != wanted { dbg("$op $nth $what: $said, not $wanted") }
@@ -174,7 +177,7 @@ priv fn cut_while_replying(store: MemoryStore, watch: TablesWatch, text: str, wh
         } }
         match said {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }
@@ -217,7 +220,7 @@ priv fn write_stoppable(store: MemoryStore, text: str, key: WriteKey, ticks: vie
     provide { StoppingClock(ticks, stop, stop_at), Tables.InMemory(store) } {
         match (try change_request_once(q, key, mut known, anything) { result => std.bytes.of_str(refused_code(result)) }) {
             .Ok(bytes) => std.text.from_utf8_lossy(bytes),
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }
@@ -351,8 +354,7 @@ test "a write that's cut short while it's checked isn't on record, so sending it
             for (words, key, wanted) in [(text.clone(), test_key(1, 1), "changed 300"), (bad.clone(), test_key(2, 2), "unknown_field")] {
                 let ticks = std.sync.Atomic.new(0u64)
                 let stop = std.sync.Atomic.new(false)
-                // Nothing has asked whether an earlier copy worked, so it can't say that nothing changed.
-                assert write_stoppable(store, words, key, ticks, stop, stop_at, until) == "nobody knows: $code"
+                assert write_stoppable(store, words, key, ticks, stop, stop_at, until) == "not this time: $code"
                 // It was the check that gave up, at its first look.
                 assert ticks.load(.Relaxed) == 1
                 // Twice, because the second one only hears what the first one did.
@@ -441,7 +443,7 @@ priv fn send_encoded(store: MemoryStore, watch: TablesWatch, text: str, encode: 
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         match (try change_request(q, mut known, anything, encode)) {
             .Ok(words) => words,
-            .Err(e) => if e.maybe_done { "nobody knows: ${e.code()}" } else { "nothing changed: ${e.code()}" },
+            .Err(e) => what_became(e),
         }
     }
 }

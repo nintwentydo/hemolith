@@ -99,6 +99,7 @@ priv fn added_answer(p: Plan, mut r: Runner, s: Small, what: hemolith.value.Aggr
 
 /// Works out a total's value for the current row and adds it. If that's refused, the total is spoilt,
 /// and says so when it's read.
+@inline(always)
 priv fn add_value(mut a: Adder, p: Plan, mut r: Runner, value: u32) needs { Rows, std.sys.Clock } fails { Stop } {
     if a.failed.is_some() { return }
     if value == NOTHING {
@@ -139,7 +140,7 @@ priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.
     if safe && order.is_empty() && s.limit.is_some() { expect(p, mut r, s.body, k.most) }
     // Only the row after the last one that's wanted can say that the rest aren't.
     if leading > 0 && s.lazy { expect(p, mut r, s.body, k.most.saturating_add(1)) }
-    may_give_up(p, mut r, s.body)
+    may_give_up(p, mut r, s.body, k.most)
     while !(safe && k.count >= k.most && (order.is_empty() || k.most == 0 && s.lazy)) {
         if !next(p, mut r, s.body)? {
             if !gave_up(r, s.body) { break }

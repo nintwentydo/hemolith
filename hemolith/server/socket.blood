@@ -20,6 +20,10 @@ priv struct Conn {
     priv overtime: u64 = 0,
     /// Which thread this is, and so which of [[Shared.progress]] is its own.
     priv thread: u64 = 0,
+    /// Where a request's line for the log is made. It's here so that every request doesn't need new memory for it.
+    priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
+    /// Whether it has had an answer. See [[receive_next]].
+    priv answered: bool = false,
 }
 
 /// How waiting for bytes ended.
@@ -34,6 +38,19 @@ priv enum Sent { All, Gone, Late, Stopping }
 priv const READ_BYTES: u64 = 65_536
 /// How often a wait looks at whether the server is stopping.
 priv const LOOK_NS: u64 = 500_000_000
+
+/// Waits for the first bytes of a request, with none of it in `c.rx` yet.
+///
+/// Right after an answer the next request is hardly ever there, so looking for it first would be a wasted call to Linux, and Blood
+/// makes another one to find out why there's nothing. So this waits first. If something is there already, the wait ends at once.
+///
+/// A new connection nearly always has its request with it, and a server that's stopping has no time to wait. Both look first.
+priv fn receive_next(fd: std.os.Fd, mut c: Conn, shared: Shared) -> Got needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle = shared.settings.idle_time_ms * MS
+    let until = std.sys.Clock.now() + idle
+    if c.answered && phase(shared) < FINISHING && !wait(fd, mut c, false, idle) { return .Closed }
+    receive(fd, mut c, until, FINISHING, shared)
+}
 
 /// Waits for more bytes and adds them to `c.rx`. It gives up once the server reaches `phase_limit`.
 ///
@@ -139,9 +156,12 @@ priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Poll } {
 /// After that Linux only passes on a reset, and a close comes to light once the rest has been read.
 priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } {
     if (try std.sys.Poll.wait(mut poll, mut events, .Some(0))) is .Err(_) { return true }
-    for e in events { if e.hangup || e.error { return true } }
+    for e in events { if says_gone(e) { return true } }
     false
 }
+
+/// Whether Linux says about a connection that's watched for `Readable` that the other side has gone, by the rule in [[is_gone]].
+priv fn says_gone(e: std.sys.PollEvent) -> bool { e.hangup || e.error }
 
 /// Whether the client is surely still there. [[has_left]] can miss one that sent a lot before it left. A goodbye comes after
 /// all of that, so this reads it first. A client that has sent too much to read gets a no, because there's no telling.
@@ -167,6 +187,9 @@ priv fn linger(fd: std.os.Fd, mut c: Conn, ms: u64, shared: Shared) needs { std.
     }
 }
 
+/// The most memory that a connection keeps for its lines in the log. An ordinary line has about 120 bytes.
+priv const MOST_LINE_KEPT: u64 = 1_024
+
 /// Gives back memory that one big request or answer needed.
 priv fn shrink(mut c: Conn) {
     if c.rx.cap() > 2 * READ_BYTES {
@@ -175,4 +198,6 @@ priv fn shrink(mut c: Conn) {
         c.rx = kept
     }
     if c.tx.cap() > 2 * READ_BYTES && c.tx.is_empty() { c.tx = std.bytes.Bytes.with_capacity(4096) }
+    // Every connection has one of these, so a long line mustn't leave a big one behind.
+    if c.line.cap() > MOST_LINE_KEPT { c.line = std.bytes.Bytes.new() }
 }

@@ -72,7 +72,7 @@ priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Row
     r.other_bytes = held
     let most = most_hops(p, mut r, l, found)?
     r.routes.more = most > 0
-    r.routes.whole = !r.batches || r.allowed is .Carefully | .OnlyPlainly || r.reads_steps || found.ask is .Cheapest || l.rest.len() > MOST_END_TESTS
+    r.routes.whole = !may_take_read_extra(r) || r.reads_steps || found.ask is .Cheapest || l.rest.len() > MOST_END_TESTS
     // Reading more links at once and looking up rows for the tests first can take a little more than one route at a time, before a filter would
     // have ended the search. See [[next_try]].
     if !r.routes.whole { take_extra(mut r) }

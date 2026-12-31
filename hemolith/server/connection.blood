@@ -10,6 +10,7 @@ priv fn take_connections(waiting: std.sync.Channel<Option<std.os.Fd>>, number: u
         let .Some(fd) = next_connection(waiting, shared.takers[number]) else { return }
         with_conn(move fd, shared) { fd, mut c =>
             c.thread = number
+            note_socket(shared.progress[number], fd)
             while one_request(fd, mut c, shared) {}
         }
         shared.open.fetch_sub(1, .AcqRel)
@@ -61,7 +62,7 @@ priv fn with_conn(move fd: std.os.Fd, shared: Shared, body: |std.os.Fd, mut Conn
 /// Waits for one request and answers it. Says whether the connection can take another.
 priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if c.rx.is_empty() && receive(fd, mut c, std.sys.Clock.now() + shared.settings.idle_time_ms * MS, FINISHING, shared) != .More { return false }
+    if c.rx.is_empty() && receive_next(fd, mut c, shared) != .More { return false }
     c.id = ""
     let started = std.sys.Clock.now()
     let number = shared.requests.fetch_add(1, .Relaxed) + 1
@@ -70,11 +71,12 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     let outcome = Outcome {}
     let keep = answer_request(fd, mut c, started, mut room, mut outcome, shared)
     leave(move room, shared)
-    end_and_log(shared.progress[c.thread], shared.log, number, std.sys.Clock.now() - started, outcome)
+    end_and_log(shared.progress[c.thread], shared.log, mut c.line, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
     // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
     // write what's there already.
     if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
+    c.answered = true
     keep && phase(shared) == SERVING
 }
 
@@ -86,7 +88,7 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
     let whole = false
     let ready = try prepare(fd, mut c, started, mut room, mut whole, mut outcome, shared)
     match move ready {
-        .Ok(.Run(p)) => run_request(fd, mut c, move p, mut room, mut outcome, shared),
+        .Ok(.Run(p)) => run_request(fd, mut c, move p, started, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
         .Ok(.Health) => {
             // The status is 200 either way. Another one would have a service manager start the server again, and that mends no disk.

@@ -40,9 +40,9 @@ test "only a refusal that surely changed nothing says to send it again" {
 test "a log line has everything on one line" {
     let at = std.time.Timestamp { ns: 1_798_709_400_007_000_000 }
     let bad = "a\n2026 \"x\" \\ \u{1b}[31m \u{202e} \u{2028} é"
-    let line = log_line(at, 7, 1_234_567, Outcome { status: 200, rows: 3, bytes: 99, user: .Some(bad) })
+    let line = line_of(at, 7, 1_234_567, Outcome { status: 200, rows: 3, bytes: 99, user: .Some(bad) })
     assert line == "2026-12-31T09:30:00.007Z request=7 status=200 code=ok ms=1.234 rows=3 bytes=99 user=\"a\\u{a}2026 \\u{22}x\\u{22} \\u{5c} \\u{1b}[31m \\u{202e} \\u{2028} é\""
-    assert log_line(at, 8, 999, Outcome { code: "client_left" }) == "2026-12-31T09:30:00.007Z request=8 status=- code=client_left ms=0.000 rows=0 bytes=0"
+    assert line_of(at, 8, 999, Outcome { code: "client_left" }) == "2026-12-31T09:30:00.007Z request=8 status=- code=client_left ms=0.000 rows=0 bytes=0"
 }
 
 test "a 500 means that nobody knows what happened, and nothing else does" {

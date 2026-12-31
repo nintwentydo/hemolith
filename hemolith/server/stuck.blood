@@ -12,7 +12,7 @@
 // else can add to the log, and a request notes that it has ended before its own line goes in.
 namespace hemolith.server
 
-/// What one thread is doing. Only that thread changes it.
+/// What one thread is doing. Only that thread changes it, apart from `hint`.
 priv struct Progress {
     /// Goes up before and after every change, so it's odd during one.
     priv changes: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
@@ -28,6 +28,10 @@ priv struct Progress {
     priv until: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
     /// From when on it's called stuck.
     priv stuck_from: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64),
+    /// Linux's number for the connection it looks after, for [[look_for_leavers]].
+    priv socket: std.sync.Atomic<i32> = std.sync.Atomic.new(-1i32),
+    /// Turns true when its request may have a reason to stop.
+    priv hint: std.sync.Atomic<bool> = std.sync.Atomic.new(false),
 }
 
 // What a thread can be doing.
@@ -102,6 +106,7 @@ priv const STUCK_NS: u64 = 10_000 * MS
 
 /// Notes a request whose first byte came at `started`. Both limits count from there.
 priv fn begin_request(p: Progress, number: u64, started: u64, s: Settings) {
+    p.hint.store(false, .Relaxed)
     begin(p, number, A_REQUEST, IN_SERVER, started, started + std.num.max(s.head_time_ms, s.request_time_ms) * MS + AFTERWARDS_NS + STUCK_NS)
 }
 
@@ -111,9 +116,9 @@ priv fn note_path(p: Progress, path: Path) {
 
 /// Notes that a request has ended, and then adds its own line to the log. It has to be in this order, or there could be
 /// a line about it after that one.
-priv fn end_and_log(p: Progress, log: Log, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
+priv fn end_and_log(p: Progress, log: Log, mut line: std.bytes.Bytes, number: u64, took_ns: u64, o: Outcome) needs { std.sys.Clock } {
     end(p)
-    write_log(log, number, took_ns, o)
+    write_log(log, mut line, number, took_ns, o)
 }
 
 /// Notes until when a request may run, which isn't known before its body has been read.

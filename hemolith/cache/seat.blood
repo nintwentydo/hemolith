@@ -104,7 +104,7 @@ fn Seating.hits(s: Seating) -> u64 { s.hits.load(.Relaxed) }
 /// failed, so to the cache that read is still going. It might yet turn up with an old page, so from then on the cache
 /// won't keep any page read through this seat that has changed since the read began. Everything stays right, but those
 /// pages come from the file every time. The room made for the page may also stay empty until the seat closes or keeps
-/// another page.
+/// another page. If you know that no read through this seat is still going, [[Seat.start_afresh]] does the same.
 pub linear struct Seat<S> { priv cache: view Cache<S>, priv n: u64 }
 
 /// Reads pages of one file through a seat. This is the `hemolith.pages.PageReader` that trees use.
@@ -130,6 +130,9 @@ pub fn Cache.open_seat<S: Steps + std.Shareable>(c: Cache<S>) -> Seat<S> from { 
 }
 
 pub fn Seat.reader<S>(s: Seat<S>, file: view std.os.Fd) -> Reader<S> from { s, file } { Reader { cache: s.cache, file, seat: s.n } }
+
+/// Forgets the reads that failed, for whoever knows that they're over. So nothing may be reading through this seat, on any thread.
+pub fn Seat.start_afresh<S: Steps>(s: Seat<S>) { s.cache.locked { mut b => b.reads[s.n].under_way = 0 } }
 
 pub fn Seat.close<S: Steps + std.Shareable>(move s: Seat<S>) {
     let Seat { cache, n } = move s

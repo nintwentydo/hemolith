@@ -160,10 +160,10 @@ pub struct Limits {
     /// parts of an expression, splitting 64 bytes of text into words (for a search or a text index), looking for 64
     /// words in a row, and comparing 16 numbers of a vector.
     ///
-    /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over and only goes
-    /// the plain way. So a request can do up to twice as much as this. One that goes through routes, or that changes something
-    /// and then follows links, can start over twice, so that's up to three times as much. `until` counts for all of it together.
-    /// If someone changes the structure in between, it's checked again and all of this starts from the beginning.
+    /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over without what it
+    /// tried. A read can start over twice, so it can do up to three times as much as this. A request that changes something can
+    /// start over once more, so that's up to four times. `until` counts for all of it together. If someone changes the structure
+    /// in between, a change fails with `SchemaChanged`, and sending it again starts all of this from the beginning.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count. More than 32 GiB counts
     /// as 32 GiB.

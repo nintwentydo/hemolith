@@ -192,12 +192,14 @@ $ hemolith-cli role grant orders --allow read --allow add --in shop --table Orde
 hemolith-cli: The role 'orders' allows that now.
 ```
 
-Then comes the manager. Its password goes straight into a file that only you can read:
+Then comes the manager. Its password goes straight into a new file that only you can read:
 
 ```console
-$ umask 077; hemolith-cli user add keeper --kind manager --password-file password.txt > keeper.txt
+$ (umask 077 && set -C && hemolith-cli user add keeper --kind manager --password-file password.txt > keeper.txt)
 hemolith-cli: Made the manager 'keeper'. The password is on standard output, and it's never shown again.
 ```
+
+**Always send a new password to a new file.** Your shell empties the file after `>` before the tool starts. So if that file has the old password, it's gone, even if the tool then refuses. `set -C` makes the shell refuse instead. If the tool refuses, an empty file stays behind. Remove it before you try again.
 
 ```console
 $ hemolith-cli user allow-handing-out keeper orders --password-file password.txt

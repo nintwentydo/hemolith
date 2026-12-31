@@ -182,8 +182,7 @@ test "a page that's in the wrong place is refused, even with the right checksum"
         let w = Write.begin(s, toy.names, 6)
         assert (try w.delete(1, [9u8])) == .Err(refused)
         assert (try copy_page(mut w, root.at, 1)) == .Err(refused)
-        let w = Write.begin(s, toy.names, 6)
-        assert (try w.clear(1)) == .Err(refused)
+        assert (try toy.drop_all(file, 1, 9)) == .Err(refused)
         // The same leaf twice, so its entries come again after themselves.
         reads_fail(build(.Twice), file, Error.Damaged { page: 10, what: .Contents }, "twice")?
         // Long values whose page has another length, or was made by another write.

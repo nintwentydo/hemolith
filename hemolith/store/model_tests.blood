@@ -234,7 +234,7 @@ priv fn as_slot(x: MSlot) -> Slot {
 /// The slot that the next root goes in. It's the store's own choice.
 priv fn next_of(w: MStore, flaw: Flaw) -> Option<u8> {
     if flaw == .OneSlot { return .Some(0) }
-    let r = Roots { slots: [as_slot(x) for x in w.slots], is_opening: false }
+    let r = Roots { slots: [as_slot(x) for x in w.slots], can_go_on: false }
     if r.next() is .Some(i) { .Some(i.to_u8()) } else { .None }
 }
 

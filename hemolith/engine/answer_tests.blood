@@ -41,7 +41,7 @@ priv fn work(who: Who, kind: hemolith.server.RequestKind, query: str, once: Opti
 /// Runs a request and gives what it's refused with.
 priv fn asked_for(o: Opened, w: hemolith.server.Work) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
     let answer = hemolith.wire.AnswerWriter.new()
-    (try answer_request(o, Options {}, w, mut answer) { mut _ => .None }).err()
+    (try answer_request(o, Options {}, w, std.sync.Atomic.new(false), mut answer) { mut _ => .None }).err()
 }
 
 /// An ID for a write that's made now.
@@ -51,13 +51,18 @@ priv fn an_id() -> hemolith.server.Once needs { std.sys.Clock } {
 }
 
 priv fn add_beside(o: Opened, who: Who, times: std.sync.Atomic<u64>, is_new: std.sync.Atomic<bool>, clock: std.sync.Atomic<u64>, slept: std.sync.Mutex<Vec<u64>>, once: Option<hemolith.server.Once>,
-                   limit: u64) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    provide { Meddler(o, who, times, is_new, clock, slept) } { asked_for(o, work(who, .Query, "insert into Thing set n = 1", once, limit)) }
+                   limit: u64, stays: u64) -> Option<hemolith.wire.Error> needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    provide { Meddler(o, who, times, is_new, clock, slept) } {
+        let answer = hemolith.wire.AnswerWriter.new()
+        (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", once, limit), std.sync.Atomic.new(false), mut answer) { mut _ =>
+            if slept.with({ mut all => all.len() }) > stays { .Some(hemolith.wire.Error.new(.Limit, "client_left", "")) } else { .None }
+        }).err()
+    }
 }
 
-/// Adds a row while the structure changes in each of the first `changes` starts. Gives what it was refused with, how long each wait was in
+/// Adds a row while the structure changes in each of the first `changes` starts. The client stays for the first `stays` waits. Gives what it was refused with, how long each wait was in
 /// milliseconds, and how many rows there are after it.
-priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wire.Error>, Vec<u64>, u64) needs { std.sys.Fs } fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
+priv fn add_while(changes: u64, has_id: bool, limit: u64, stays: u64) -> (Option<hemolith.wire.Error>, Vec<u64>, u64) needs { std.sys.Fs } fails { hemolith.tables.Error, hemolith.access.Error, hemolith.run.Error } {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         hemolith.tables.create("/db", small_options())?
         let who = an_admin()?
@@ -65,7 +70,7 @@ priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wi
         assert asked_for(o, work(who, .Structure, "create table Thing (n int)", .None, std.u64.MAX)).is_none()
         let (times, is_new, clock, slept) = (std.sync.Atomic.new(changes), std.sync.Atomic.new(true), std.sync.Atomic.new(0u64), std.sync.Mutex.new<Vec<u64>>([]))
         let once: Option<hemolith.server.Once> = if has_id { .Some(an_id()) } else { .None }
-        let refused = add_beside(o, who, times, is_new, clock, slept, once, limit)
+        let refused = add_beside(o, who, times, is_new, clock, slept, once, limit, stays)
         // Only dividing by zero is refused, and that says how many rows there are.
         let rows: u64 = 0
         while rows < 5 && asked_for(o, work(who, .Query, "select 1 / (count(*) - $rows) as x from Thing", .None, std.u64.MAX)).is_none() { rows += 1 }
@@ -77,7 +82,7 @@ priv fn add_while(changes: u64, has_id: bool, limit: u64) -> (Option<hemolith.wi
 test "starting again: a write goes on for as long as it takes, and waits a little longer each time" {
     for changes in [0u64, 1, 4, 5, 9] {
         for has_id in [false, true] {
-            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(changes, has_id, std.u64.MAX)? }
+            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(changes, has_id, std.u64.MAX, std.u64.MAX)? }
             assert refused.is_none() && rows == 1
             assert waits == [1u64, 2, 4, 8, 16, 32, 64, 64, 64][..changes].to_vec()
         }
@@ -88,12 +93,33 @@ test "starting again: a write ends at its time limit if the structure never stop
     // One start begins after 937 ms, and the next after 1,011. A start that finds its time gone doesn't get as far as the structure.
     for (limit, code, wanted) in [(940u64, "out_of_time", 17u64), (1_000, "structure_changed", 17), (1_011, "structure_changed", 17), (1_012, "out_of_time", 18), (1_022, "structure_changed", 18)] {
         for has_id in [false, true] {
-            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(std.u64.MAX, has_id, limit * MS)? }
+            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(std.u64.MAX, has_id, limit * MS, std.u64.MAX)? }
             let .Some(e) = refused else { assert false; return }
             if e.code != code || waits.len() != wanted { dbg("$limit ms: ${e.code} after ${waits.len()} waits") }
             assert e.code == code && waits.len() == wanted && rows == 0
+            assert !e.maybe_done() && !e.settled()
             // With an ID, an earlier copy of it could have been saved. Nothing has looked.
-            assert e.maybe_done() == has_id && !e.settled()
+            assert e.message.contains("If you sent this write before, that one may have worked, so send it again with the same ID") == has_id
         }
+    }
+}
+
+test "starting again: a write whose client leaves during a wait ends at the next start, and changes nothing" {
+    // Whether the structure would have gone on changing or not.
+    for (stays, changes) in [(0u64, std.u64.MAX), (1, std.u64.MAX), (6, std.u64.MAX), (0, 1), (4, 5)] {
+        for has_id in [false, true] {
+            // The limit is only there so that this ends if nobody looks.
+            let (refused, waits, rows) = provide { std.sys.MemFs } { add_while(changes, has_id, 2_000 * MS, stays)? }
+            let .Some(e) = refused else { assert false; return }
+            assert e.code == "client_left" && waits.len() == stays + 1 && rows == 0
+        }
+    }
+}
+
+test "a refusal that can't be kept says what to do about an earlier copy" {
+    for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
+        let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))
+        assert e.code == code && e.maybe_done()
+        assert e.message.contains("with the same ID") == can_ask && e.message.contains("Look at the data before you try again.") != can_ask
     }
 }

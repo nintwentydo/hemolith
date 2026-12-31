@@ -13,9 +13,9 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
 
     fn allowed(by: hemolith.access.Login, database: str) -> Option<hemolith.access.Allowed> { shared.with { e => e.allowed(by, database) } }
 
-    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+    fn run(work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
-        let done = shared.with { e => try e.run(work, mut answer, send) }
+        let done = shared.with { e => try e.run(work, hint, mut answer, send) }
         done?
     }
 
@@ -32,6 +32,8 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         if wrong is .Some(message) { fail hemolith.server.UpkeepError { message: message.clone() } }
     }
 
+    fn if_it_cant_close() -> Option<str> { shared.with { e => .Some(e.if_it_cant_close()) } }
+
     fn is_whole() -> bool { shared.with { e => e.is_whole() } }
 
     fn with_users(look: |hemolith.server.Users| -> ()) { shared.with { e => look(e.users) } }
@@ -45,7 +47,7 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         let found = shared.with { e => try e.numbered() }
         match move found {
             .Ok(all) => all,
-            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and it's still failing. This request did nothing."),
+            .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and the server can't save there yet. This request did nothing."),
         }
     }
 
@@ -90,7 +92,7 @@ fn Engine.allowed(e: Engine, by: hemolith.access.Login, database: str) -> Option
 }
 
 /// See `hemolith.server.Database.run`.
-fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+fn Engine.run(e: Engine, work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
               send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
     match move e.places.find(work.request.database) {
@@ -99,7 +101,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
             // They say nothing about the new one, and it may not remember that it refused this write.
             let is_same = o.with { x => x.number == work.allowed.database_number() }
             if !is_same { let_go(move o); fail not_there(work.request.database) }
-            let done = o.with { x => try answer_request(x, e.options, work, mut answer, send) }
+            let done = o.with { x => try answer_request(x, e.options, work, hint, mut answer, send) }
             let_go(move o)
             done?
         },

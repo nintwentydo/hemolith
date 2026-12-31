@@ -192,6 +192,46 @@ priv fn check_range(mut m: Plain, x: PlainIndex, mut d: PlainDice, is_moving: bo
     true
 }
 
+/// Somewhere to start or end a stretch of IDs: at a row, just beside one, at one that has gone, or at an end of everything there can be.
+priv fn any_id(m: Plain, table: u32, mut d: PlainDice) -> std.Uuid {
+    let used = [r.id for r in m.rows if r.table == table]
+    let way = pick(mut d, 8)
+    if way == 0 || used.is_empty() { return std.Uuid.nil() }
+    if way == 1 { return std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX } }
+    let id = used[pick(mut d, used.len())]
+    if way == 2 { std.Uuid { hi: id.hi, lo: id.lo - 1 } } else if way == 3 { std.Uuid { hi: id.hi, lo: id.lo + 1 } } else { id }
+}
+
+/// Reads a stretch of IDs in small pieces. `is_moving` is the same as in [[check_range]].
+priv fn check_in_order(mut m: Plain, table: u32, mut d: PlainDice, is_moving: bool, mut tally: PlainTally) -> bool needs { Rows, Changes } fails { ReadError, hemolith.value.Error } {
+    let (from, to): (std.Uuid, Option<std.Uuid>) = (any_id(m, table, mut d), .None)
+    if chance(mut d, 60) { to = .Some(any_id(m, table, mut d)) }
+    let backwards = chance(mut d, 50)
+    let batch = RowBatch.new()
+    while true {
+        let rest = [i for i in plain_rows(m, table) if !(m.rows[i].id < from) && if to is .Some(end) { m.rows[i].id < end } else { true }]
+        rest.sort_by { a, b => m.rows[a].id.cmp(m.rows[b].id) }
+        if backwards { rest.reverse() }
+        let room = pick(mut d, 5)
+        batch.reset(room, if chance(mut d, 20) { 1 } else { 10_000 })
+        let more = Rows.in_order(table, IdRange { from, to }, backwards, mut batch)?
+        check_batch(batch.len(), room, more)
+        let got: Vec<str> = []
+        take_rows(m, table, batch, mut got)
+        assert got.len() <= rest.len()
+        assert got == [plain_text(m.rows[i]) for i in rest[..got.len()]]
+        assert more == (got.len() < rest.len())
+        if !more { return true }
+        let last = batch.id(batch.len() - 1)
+        if backwards { to = .Some(last) } else { from = std.Uuid { hi: last.hi, lo: last.lo + 1 } }
+        if is_moving {
+            tally.moving += 1
+            if !change_rows(mut m, mut d, mut tally)? { return false }
+        }
+    }
+    true
+}
+
 /// The other end of a link, by name, or `.None` if the field isn't an end.
 priv fn far_end(t: hemolith.schema.Table, field: str) -> Option<(str, bool)> {
     let (a, b, both): (u16, u16, bool) = match t.ends? { .From { start, end } => (start, end, false), .Between { a, b, .. } => (a, b, true) }
@@ -271,7 +311,10 @@ priv fn check_links(m: Plain, l: PlainLink, mut d: PlainDice) needs { Rows } fai
 
 /// Every row and every index, in pieces of random sizes.
 priv fn check_all(mut m: Plain, mut d: PlainDice, mut tally: PlainTally) needs { Rows, Changes } fails { ReadError, hemolith.value.Error } {
-    for number in [t.number for t in m.schema.tables()] { check_rows(m, number, mut d)? }
+    for number in [t.number for t in m.schema.tables()] {
+        check_rows(m, number, mut d)?
+        for _ in 0..2 { assert check_in_order(mut m, number, mut d, false, mut tally)? }
+    }
     for x in plain_indexes(m.schema) { for _ in 0..2 { assert check_range(mut m, x, mut d, false, mut tally)? } }
     for l in plain_links(m.schema) { check_links(m, l, mut d)? }
 }
@@ -501,7 +544,10 @@ priv fn one_request(mut m: Plain, mut known: Structure, mut d: PlainDice, mut ta
             if going && chance(mut d, 70) { see_structure(m, mut known)? }
         } else if chance(mut d, 15) {
             let indexes = plain_indexes(m.schema)
-            if !indexes.is_empty() { going = check_range(mut m, indexes[pick(mut d, indexes.len())].clone(), mut d, true, mut tally)? }
+            let tables = [t.number for t in m.schema.tables()]
+            if chance(mut d, 30) && !tables.is_empty() {
+                going = check_in_order(mut m, tables[pick(mut d, tables.len())], mut d, true, mut tally)?
+            } else if !indexes.is_empty() { going = check_range(mut m, indexes[pick(mut d, indexes.len())].clone(), mut d, true, mut tally)? }
         } else {
             going = change_rows(mut m, mut d, mut tally)?
         }

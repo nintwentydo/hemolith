@@ -31,10 +31,12 @@
 /// | `change N` | no rows, and N changed |
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
-/// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
+/// | `deaf MS` | works for MS and doesn't call `send`, unless it gets a hint. If there was no reason for that, it goes on. Says how often that happened. |
+/// | `outlast MS` | waits, then one row. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
-/// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
+/// | `add N` | adds N to a total, and gives the total. This and the next four need `add` on table 1. |
+/// | `add_slowly N MS` | the same. It looks at whether its client is there, works for MS without another look, and looks once more before it saves |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
 /// | `clash N` or `clash N BYTES` | finishes its answer, with that much text if it says so, and then can't save it |
@@ -249,6 +251,7 @@ priv struct SavedReply { priv fingerprint: [u8; 32], priv bytes: Vec<u8> }
 priv layer StandIn(kept: std.sync.Shared<Kept>):
     hemolith.server.Database needs { std.sys.Clock, std.sys.Fs, std.sys.Random } {
     fn has_admin() -> bool { kept.with() { k => k.users.has_admin() } }
+    fn if_it_cant_close() -> Option<str> { .None }
     fn log_in(name: str, password: str) -> hemolith.access.Login fails { hemolith.access.Error } {
         hang_if_told(kept, "log_in")
         let tried = kept.with() { k => try k.users.log_in(name, password) }
@@ -261,12 +264,12 @@ priv layer StandIn(kept: std.sync.Shared<Kept>):
         let .Some((number, tables)) = kept.with() { k => k.registry.with() { mut r => find_database(r, database) } } else { return .None }
         .Some(kept.with() { k => k.users.allowed(by, number, { table: u32 => tables.contains(table) }) })
     }
-    fn run(work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+    fn run(work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
            send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
         let place = work.place
         hang_if_told(kept, "run")
         kept.with() { k => take_place(k, place) }
-        let done = try answer_query(kept, work, mut answer, send)
+        let done = try answer_query(kept, work, hint, mut answer, send)
         kept.with() { k => leave_place(k, place) }
         done?
     }
@@ -326,7 +329,7 @@ priv fn wait_for_upkeep(kept: std.sync.Shared<Kept>, more: u64) needs { std.sys.
     while upkeep_calls(kept) < enough && std.sys.Clock.now() < until { std.sys.Clock.sleep(std.time.millis(10)) }
 }
 
-priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mut answer: hemolith.wire.AnswerWriter,
+priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter,
                      send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>)
     needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
     let request = work.request
@@ -337,8 +340,11 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     let words = request.query.split(" ")
     if words.len() > 1 && words[0] == "select" { let _ = words.remove(0) ?? "" }
     let first = word(words, 0)
+    // With more than one word, `upkeep` changes how upkeep goes on.
+    let is_change = changes(first) || first == "upkeep" && words.len() > 1
     // Before anything runs. One that can be sent again has to look for its first reply too, so `write` does it.
-    if request.read_only && changes(first) && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if request.read_only && is_change && (work.once.is_none() || !has_replies(first)) { fail hemolith.wire.not_read_only() }
+    if !is_change { answer.set_only_reads() }
     if first == "echo" { echo(request.parameters, mut answer)? }
     else if first == "vectors" { echo([read_as_vector(p)? for p in request.parameters], mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
@@ -401,6 +407,10 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
     }
     else if has_replies(first) {
+        if first == "add_slowly" {
+            tell(send(mut answer))?
+            std.sys.Clock.sleep(std.time.millis(number(words, 2)?.to_i64()))
+        }
         let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
         written?
         return
@@ -408,6 +418,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     else if first == "flush" { return flush(kept, work, database, words, mut answer, send)? }
     else if first == "full" { one_text(mut answer, "done", "yes")?; fail hemolith.wire.disk_full("The disk is full, and nothing was changed.") }
     else if first == "unsure" { fail hemolith.wire.Error.new(.Busy, "unsure", "The stand-in is too busy to know whether this happened.").with_maybe_done() }
+    else if first == "deaf" { one_text(mut answer, "asked", "${work_deaf(number(words, 1)?, hint, mut answer, send)?}")? }
     else if first == "outlast" {
         pause(number(words, 1)?, mut answer, send) catch { e => { wait_for_upkeep(kept, 10); fail e } }
         one_text(mut answer, "done", "yes")?
@@ -509,12 +520,15 @@ priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<st
 }
 
 /// Whether a query goes through `write`, and keeps its first reply.
-priv fn has_replies(first: str) -> bool { first == "add" || first == "fill" || first == "pad" || first == "refuse" || first == "clash" }
+priv fn has_replies(first: str) -> bool {
+    first == "add" || first == "add_slowly" || first == "fill" || first == "pad" || first == "refuse" || first == "clash"
+}
 
 /// Whether a query changes something, or would if it worked.
 priv fn changes(first: str) -> bool {
     has_replies(first) || first == "flush" || first == "change" || first == "open" || first == "undo" || first == "unsure" || first == "full" || first == "empty"
         || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut" || first == "hold" || first == "files"
+        || first == "hang"
 }
 
 /// The write queries, in the order that a real one works in.
@@ -673,6 +687,18 @@ priv fn pause(ms: u64, mut answer: hemolith.wire.AnswerWriter, send: |mut hemoli
         if now >= until { return }
         std.sys.Clock.sleep(std.time.nanos(std.num.min(until - now, 10 * MS)))
     }
+}
+
+/// Works for `ms`, and only asks whether to stop when it gets a hint. Gives how often there was no reason to.
+priv fn work_deaf(ms: u64, hint: std.sync.Atomic<bool>, mut answer: hemolith.wire.AnswerWriter, send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) -> u64
+    needs { std.sys.Clock } fails { hemolith.wire.Error } {
+    let until = std.sys.Clock.now() + ms * MS
+    let asked: u64 = 0
+    while std.sys.Clock.now() < until {
+        if hint.load(.Acquire) { tell(send(mut answer))?; asked += 1 }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+    asked
 }
 
 priv fn name_of(known: Vec<(hemolith.access.Login, str)>, by: hemolith.access.Login) -> str {

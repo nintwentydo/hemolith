@@ -786,6 +786,17 @@ class Page(unittest.TestCase):
         self.assertEqual(rows_of(bench.page(run | {"wanted": before["wanted"]}, before)[0], "hemolith insert_order, 1"),
                          [["hemolith insert_order, 1", "nobody counted", "9.0 ms", "none in 10 s", "500,123", "9.0 ms", "none in 10 s"]])
 
+    def test_how_many_orders_were_left_to_delete(self):
+        run = a_run()
+        for db in run["wanted"]:
+            run["wanted"][db].append("mixed")
+        self.assertNotIn("left to delete", bench.page(run)[0])
+        run["results"] += [measurement([5], workload="mixed", database=db, clients=n, void=void, **left) for db, n, void, left in
+                           (("hemolith", 1, [], {"to_delete": [41234, 50000]}), ("hemolith", 8, ["x"], {"to_delete": [0, 50000]}), ("postgres", 1, [], {}))]
+        text, _ = bench.page(run)
+        self.assertIn("**Orders left to delete when each timing ended.**", text)
+        self.assertEqual([rows_of(text, f"mixed, {n}")[-1] for n in (1, 8)], [["mixed, 1", "41,234 of 50,000", "nobody counted"], ["mixed, 8", "0 of 50,000", "–"]])
+
     def test_a_second_way_to_ask_the_same_server(self):
         runs = [a_run(speed, ("hemolith", "hemolith-by-hand", "postgres")) for speed in (150, 100)]
         for run in runs:

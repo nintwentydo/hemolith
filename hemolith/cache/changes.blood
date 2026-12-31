@@ -25,8 +25,12 @@ pub struct Ticket { priv cache: u64, priv page: u32, priv n: u64 }
 /// Once this returns, nobody who looks for this page number can find an older page, even one with the same checksum. If
 /// it fails, nothing has replaced the older page. It's still in memory if it isn't in the file yet. Otherwise it may have
 /// been dropped to make room, as any page can be.
-pub fn Cache.put<S: Steps + std.Shareable>(c: Cache<S>, at: hemolith.pages.PageRef, page: hemolith.pages.PageView) -> Ticket fails { Error } {
+///
+/// The cache makes a copy, so once this returns the caller can do what it likes with the page's own memory.
+pub fn Cache.put<S: Steps + std.Shareable, P: hemolith.pages.PageSource>(c: Cache<S>, at: hemolith.pages.PageRef, page: P) -> Ticket fails { Error } {
     if at.page == NO_PAGE { fail .NoSuchPage { page: at.page } }
+    // `seal_bytes` leaves a page's words empty, and there's nothing in those to copy.
+    if !page.is_whole() { fail .NotWhole { page: at.page } }
     let full = false
     // The mistake: counting the seats before the page number is out, so that one opened in between is missed.
     let early = if c.steps.skips(.CountSeats) { c.locked { mut b => b.ever_open } } else { std.u64.MAX }
@@ -99,6 +103,14 @@ fn Cache.keep<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, at: hemolith.pag
     // `look` doesn't count this one as a read under way, so it mustn't count as one that's over.
     if at.page == NO_PAGE { return }
     let spare = c.seats[seat].take_spare()
+    if !page.is_whole() {
+        c.locked { mut b =>
+            c.finish_read(mut b, seat)
+            // As when the seat closes: somebody may still be looking at it.
+            if spare is .Some(claim) && !c.steps.skips(.ReturnSpare) { b.retire(claim.frame) }
+        }
+        return
+    }
     let claim = match spare {
         .Some(claim) => claim,
         .None => c.locked { mut b => if c.may_keep(mut b, seat, at.page) { c.claim(mut b, 0) } else { NO_CLAIM } },
@@ -363,8 +375,8 @@ fn Cache.retire<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, page: u32) 
 }
 
 /// Copies a page into a frame that we claimed. Nobody can find the frame yet, and nobody is still looking at it. The page
-/// is the caller's own, and no other thread writes it, so the copy needs no check afterwards.
-fn Cache.fill<S: Steps + std.Shareable>(c: Cache<S>, f: u32, holds: u64, page: hemolith.pages.PageView) {
+/// is the caller's own, and no other thread writes it, so the copy needs no check afterwards. The caller has made sure that it's whole.
+fn Cache.fill<S: Steps + std.Shareable, P: hemolith.pages.PageSource>(c: Cache<S>, f: u32, holds: u64, page: P) {
     c.steps.at(.Filling)
     if c.steps.skips(.FillFirst) { c.locked { mut _b => c.publish(f, holds) } }
     let words = c.frames.words_of(f)

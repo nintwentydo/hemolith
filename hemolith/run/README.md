@@ -40,8 +40,10 @@ If you want to keep the check apart from the run, use `check`, then `read` or `c
 
 - **Changes happen together or not at all.** The reply is made before the save. If
   `encode` can't make it, nothing is changed.
-- **`maybe_done` says whether anyone knows.** If it's false, the request changed
-  nothing. If it's true, the save may or may not have worked.
+- **`maybe_done` says whether anyone knows what this try did.** If it's false, this try
+  changed nothing. If it's true, the save may or may not have worked. It says nothing about
+  an earlier try with the same ID. If you never heard how that one went, keep the ID and send
+  it again.
 - **A write with an ID gets its first reply again, even if that was a refusal.** Going
   over the limit on work, memory or rows is a refusal too, so after that the app needs
   a new ID. Running out of time, being stopped and a failure of the storage aren't.
@@ -73,6 +75,9 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   the shorter list ends.
 - **The start of an order.** If an index gives rows in order of `at`, a request for the
   newest ten by `at, id` reads a few rows, sorts the ones that tie, and stops.
+- **A page in order of ID.** With a `limit`, `where id > $last order by id` goes straight
+  to that row and reads on from there, forwards or backwards. If a text index can find the
+  rows of a search, that goes first.
 - **The newest few of several groups.** For the newest posts by a person's friends, it
   reads the newest few of each friend and stops when no other post can be newer.
 - **A list that's the same for every row** is read once and kept.
@@ -106,13 +111,24 @@ to get wrong:
   a hundred links between them where the rule says one.
 - **A shortcut that turns out to be no help is given up.** Starting from another table is
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
-  turns with a limited amount of work, and the first to finish gives the answer. If that
-  leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So neither can get a request refused, and
-  neither makes one do more than twice the work it's allowed. If a second plan falls short,
-  or going through routes in batches does, the request first starts over without those, so
-  then it's three times. Its time limit still counts for all of it together. `turns.blood`
-  has the details.
+  turns with a limited amount of work, and the first to finish gives the answer. The start
+  of an order takes no turns, but it's given up after a small part of the table. The
+  order of ID is given up once a page looks like taking more than a quarter of the table,
+  and that can be before it reads anything. A range of IDs can end at any time, so that
+  one is only given up after a sixteenth of the table was read for nothing. If a range
+  covers the whole table and the page is never full, it takes about 1.25 times as long as
+  the plain way.
+- **Whatever is answered without the extra shortcuts is still answered with them.** The
+  extras are the order of ID, routes in batches, a quick look at another table that goes on,
+  and dropping rows sooner once there are enough. A request that changes something only
+  takes the first. This holds for any extra that's added later. If a request runs short of
+  work or memory, it starts over: without extras, then without second plans, then the plain
+  way. It skips whatever it didn't use. The extras go together, so a request can lose one
+  that was saving something because another cost too much. Then it's refused as usual,
+  though the others alone would have been enough.
+  So a read can do up to three times the work it's allowed, and a change up to four times.
+  Its time limit still counts for all of it together. `turns.blood` has the details, and says
+  how to add an extra.
 - **An index isn't given up.** Finding the rows that point at one person costs a lookup and
   two units for each row, where looking at the whole table costs one for each. If nearly
   every row is wanted, a request can need up to about twice the limit that `check_plainly`
@@ -120,6 +136,50 @@ to get wrong:
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.
+
+### Grouping and adding up
+
+Most keys and totals are nothing but a field, as in `group by kind` or `sum(stock)`. For
+those, each row is opened once and all its fields are taken out together. We call that
+picking. Anything else goes the long way: each part of it opens the row and works out its
+own value. `picks.blood` does the picking, and `gather` in `select.blood` chooses for
+each row.
+
+Picking only reads. So if a row has to go the long way after all, nothing has changed yet:
+no work is counted, no memory is taken, and no group or total is touched. A field that's been
+picked is paid for at the moment when the long way would have read it. That's why both
+ways give the same answer or the same refusal, for the same work.
+
+This is what happens to a row that's out of the ordinary:
+
+| What's unusual | Which way it goes | Why that's safe |
+| --- | --- | --- |
+| A value is missing | picked | Both ways read a field with the same function, `cell_of`. |
+| The row is older than the field | picked | Both take the value that the field gives to older rows. |
+| A total gets too big for its type | picked | Sums are kept in 256 bits, so they can't overflow on the way. Whether the end result fits is only checked when something reads it, and that code is shared. |
+| Long text that's stored outside the row's page | picked | The storage puts the whole row together before the runner sees it. |
+| The text in the keys comes to more than a unit of work (1 KiB) | the long way | Picking copies the keys before they're paid for, so it only takes short ones. The long way pays first. |
+| There are more than 64 keys, or more than 64 fields to pick | the keys, or the fields after those, go the long way | Finding the fields to pick isn't paid for either, so there can't be many. |
+| There isn't enough memory left for the keys | the long way | That's checked before a byte is copied. The long way then refuses at its usual place. |
+| The row has damage that opening it can find | the long way | The long way finds it too, and refuses. |
+| A field that a key or a total wants has damage that reading it can find | the long way | The same. If only a total that has failed already wants it, neither way refuses. |
+| A field has damage that reading it can't find, such as an enum choice that doesn't exist, or JSON that's cut short | picked | Neither way can tell. It still counts in `count(j)`, and it's only noticed if the value goes into the answer. |
+| A field is damaged, and nothing wants it | picked | Neither way looks at it, so neither can tell. |
+| The login can't read the row's table | neither | The request is refused before it runs. A reference that's used as a key is only an ID, so the row it points at isn't read. |
+| Nobody has read the row's bytes yet | the long way | The long way fetches them when it needs them. |
+| A total has failed already, by dividing by zero for example | that part goes the long way | Only something that's worked out can fail. A total of a plain field can't, so there's nothing to check for one that's picked. |
+| A search found the row, with `matches` for example | picked | A search only says which rows are wanted. Then they're read like any others. |
+| A key or a total is a score, a match or a distance | that part goes the long way | It isn't in the row, so it has to be worked out. If it's a key, all the keys go the long way. |
+| The same request changed the row earlier | picked | The storage gives the row as it is now, and nothing is remembered from one statement to the next. |
+| A key or a total is more than a field, such as `sum(a * b)`, `author.name` or `id` | that part goes the long way | The plain totals beside it are still picked. If one key isn't plain, all the keys go the long way. |
+
+Two more things save time. If every key is picked, the place of each of the latest groups is
+remembered, because rows of one group often come close together. It's only a guess, so the
+whole key is still compared. And `min` and `max` compare short values without copying them,
+whichever way the row goes.
+
+`check_plainly` turns picking off, and `picks_tests.blood` counts how many rows went each
+way.
 
 `checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
 them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on
@@ -266,7 +326,7 @@ blood bench hemolith/run
 | `sight.blood` | what a login can see |
 | `ready.blood`, `plan.blood` | a request that has been checked |
 | `choose.blood`, `lead.blood`, `explain.blood` | choosing how to read, and saying so in words |
-| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
+| `runner.blood`, `loops.blood`, `turns.blood`, `select.blood`, `picks.blood`, `between.blood`, `walks.blood`, `small.blood`, `change.blood` | running it |
 | `evaluate.blood`, `cell.blood`, `adder.blood`, `keeper.blood`, `seen.blood` | values, totals, sorting and repeats |
 | `answer.blood`, `error.blood` | what goes in and what comes out |
 | `memory.blood` and the other `memory_*.blood` | the in-memory layer |
