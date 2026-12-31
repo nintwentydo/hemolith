@@ -29,7 +29,9 @@ HERE = Path(__file__).resolve().parent
 S, T, R, E = "hemolith/store/", "hemolith/tables/", "hemolith/run/", "hemolith/engine/"
 LISTS, LEDGER = ("--only", "lists"), ("--only", "ledger")
 CUTS = ("--plug", "--kills", "20")  # power cuts, one each second
-SLOW = ("--slow-ms", "40")  # A refusal that came too early only shows if the power goes before the flush does. On a fast disk that's too rare.
+# A refusal that came too early only shows if the power goes before the flush does, and on a fast disk that is too rare. Slow flushes mean
+# fewer transactions, so this takes longer than the rest.
+SLOW = ("--slow-ms", "40", "--seconds", "38")
 
 LATE, NONE, WRONG = "an order fits, but not in real time: ", "no order fits: ", "wrong: "
 SAVED = (LATE + "a saved write is missing from what was read later", NONE + "a saved write is gone, and another took its place")
@@ -70,9 +72,10 @@ MISTAKES = [
             LISTS, (WRONG + "a repeat got a different answer", WRONG + "a write happened twice")),
     Mistake("a write is answered before readers can see it", [(S + "write.blood", "    s.store.publish(logged)\n", "    if logged % 3 != 0 { s.store.publish(logged) }\n")],
             (*LISTS, "--kills", "0"), SAVED[:1]),
+    # The write that's still being flushed isn't in what the next one starts from. So it's gone, or both are at the same place.
     Mistake("a write starts from what readers see, and not from the newest state",
             [(S + "write.blood", "    let base = s.store.with_desk { mut d => d.newest }\n", "    let base = s.store.shown.with { mut v => v.state }\n")],
-            (*LISTS, "--kills", "0"), (NONE + "a lost update, where two writes took the same place",)),
+            (*LISTS, "--kills", "0"), (NONE + "a lost update, where two writes took the same place", SAVED[1])),
     # One of a link's two ends comes from the newest state, and the other from the moment that the request began with.
     Mistake("a read sees half of a transaction",
             [(S + "session.blood", "    let root = hemolith.pages.find_tree(n.reader, n.state.names, name)?\n",
