@@ -577,6 +577,14 @@ class Failures(unittest.TestCase):
             b.check()
         self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
 
+    def test_threads_that_lose_their_server_when_we_stop_have_not_failed(self):
+        b = self.bench()
+        bench.STOPPING.set()
+        self.addCleanup(bench.STOPPING.clear)
+        b.failed("plant", b.spec["databases"][0], bench.Trouble("stopped by itself", "exit code 137"))
+        self.assertEqual(glob.glob(os.path.join(self.dir, "small", "failed-*")), [])
+        self.assertNotIn("FAILED", self.said.getvalue())
+
     def test_a_database_that_is_not_loaded_is_not_tried(self):
         b = self.bench()
         b.mark("load", b.spec["databases"][1])

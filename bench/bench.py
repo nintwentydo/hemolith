@@ -56,6 +56,9 @@ MOST_MINUTES = {"load": (20, 60, 360), "totals": (5, 20, 90), "changes": (5, 20,
                 "settings": (1, 1, 2), "commits": (5, 10, 15)}
 
 
+STOPPING = threading.Event()  # set once we've been told to stop. Work in other threads goes on for a moment, and finds its servers gone
+
+
 class Stopped(BaseException):
     """Somebody told this run to stop. It isn't a failure of any database, so nothing may take it for one."""
 
@@ -256,6 +259,8 @@ class Bench:
 
     def failed(self, step, db, e, workload=None):
         """Write down that a step failed, so that the results say it, and go on."""
+        if STOPPING.is_set():
+            return  # we took its server away ourselves
         t = trouble_of(e)
         t.why = self.without_paths(t.why)
         what = ": ".join(filter(None, [db and db["name"], step, workload]))
@@ -2224,6 +2229,7 @@ def main():
     a = p.parse_args()
 
     def told_to_stop(number, _):
+        STOPPING.set()
         raise Stopped(f"told to stop by {signal.Signals(number).name}")  # so containers are stopped on the way out
 
     signal.signal(signal.SIGTERM, told_to_stop)

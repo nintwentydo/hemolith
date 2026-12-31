@@ -13,6 +13,7 @@ import argparse
 import glob
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -35,6 +36,7 @@ KINDS = {
     "never-listens": ("check", None, "never started"),
     "wrong-answer": ("check", None, "gave a wrong answer"),
     "cut-off": (None, None, None),
+    "told-to-stop": (None, None, None),
 }
 
 
@@ -109,6 +111,11 @@ def command_for(kind, args, number, healthy=False):
     return [sys.executable, os.path.abspath(__file__), "--one", "none" if healthy else kind, "--work", args.work, "--", *c]
 
 
+def containers(port_shift):
+    names = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True).stdout.split()
+    return [n for n in names if re.search(rf"-{port_shift}(-|$)", n)]
+
+
 def files_of(home):
     return {os.path.basename(p): (os.stat(p).st_mtime_ns, open(p).read()) for p in glob.glob(os.path.join(home, "results", "tiny", "time-*.json"))}
 
@@ -136,11 +143,14 @@ def look(kind, args, number):
     results = os.path.join(home, "results")
     step, workload, words = KINDS[kind]
     p = all_of_it(False)
-    if kind == "cut-off":
+    if kind in ("cut-off", "told-to-stop"):
         while p.poll() is None and len(files_of(home)) < 4:
             time.sleep(0.1)
-        p.send_signal(signal.SIGKILL)  # no time to tidy up, as when the power goes
+        p.send_signal(signal.SIGKILL if kind == "cut-off" else signal.SIGTERM)  # the first has no time to tidy up, as when the power goes
         p.wait()
+        if kind == "told-to-stop":
+            expect(not containers(args.port_shift + 100 * number), f"left these containers when it was told to stop: {containers(args.port_shift + 100 * number)}")
+            expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "being told to stop counts as a failure")
         expect(4 <= len(files_of(home)) < 20, f"{len(files_of(home))} results when it was cut off")
         expect(bench.read_json(os.path.join(results, "all.json"))["finished"] is None, "a run that was cut off says it finished")
         expect("This run isn't finished" in open(os.path.join(results, "README.md")).read(), "the page doesn't say that the run was cut off")
@@ -178,9 +188,7 @@ def look(kind, args, number):
     expect(not glob.glob(os.path.join(results, "tiny", "failed-*")), "the second run left failures behind")
     page = open(os.path.join(results, "README.md")).read()
     expect("went wrong" not in page and "isn't finished" not in page and "| void |" not in page, "the page still says that something went wrong")
-    left = subprocess.run(["docker", "ps", "-a", "--format", "{{.Names}}"], capture_output=True, text=True).stdout.split()
-    mine = [n for n in left if n.endswith(f"-{args.port_shift + 100 * number}")]
-    expect(not mine, f"left these containers: {mine}")
+    expect(not containers(args.port_shift + 100 * number), f"left these containers: {containers(args.port_shift + 100 * number)}")
     log.close()
     if not bad:
         shutil.rmtree(os.path.join(home, "work"))
@@ -204,7 +212,7 @@ def main():
     p.add_argument("rest", nargs="*")
     a = p.parse_args()
     if a.one:
-        if a.one != "none" and a.one != "cut-off":
+        if a.one not in ("none", "cut-off", "told-to-stop"):
             make(a.one, a)
         sys.argv = ["bench.py", *a.rest]
         try:

@@ -30,7 +30,7 @@ skipped, so an interrupted run picks up where it stopped. A step runs again if s
 the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
 
 **A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
-which build that was. If the files' format has changed, the new server refuses them, and `load --db hemolith --again` is what's needed.
+which build that was. `load` asks a new server one question first. If it can't read the files, because their format has changed, they're loaded again.
 
 **To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
 use its figures.
@@ -41,7 +41,8 @@ use its figures.
 - **It checks the disk first.** It stops at once if there might not be enough space.
 - **One database that fails doesn't stop the others.** See below.
 - **It ends with `ALL DONE`,** and with exit code 1 if anything failed.
-- **Nothing it does alone is limited by guesswork, but nothing can hang for ever either.** Every command has a limit far above what it has ever needed.
+- **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed.
+- **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
 
 ### When something goes wrong
 
