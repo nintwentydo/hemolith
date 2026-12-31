@@ -132,6 +132,8 @@ It tries again by itself for up to a minute, or for one whole try if `--time-lim
 
 The request has to be exactly the same, down to the last space. If it says `write_id_too_old` or `write_id_reused`, asking again won't help, so look at the data.
 
+**If the message starts with "This write happened.", only its answer is missing.** It still ends with 4. Don't run it again.
+
 **Ctrl-C while a write is on its way ends it at once, with 4 and the write's ID.** It doesn't wait for the server, so the write can still happen after that. Send it again in the same way to find out. If the answer had already come, it says that the write happened, and ends with 5. A program that tells it to end (SIGTERM) gets the same.
 
 Nothing can tell you the ID if the machine stops, or if something kills the tool outright (SIGKILL). If that would matter, make a version 7 UUID yourself, save it, and give it with `--write-id` the first time.

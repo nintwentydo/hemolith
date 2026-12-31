@@ -106,7 +106,7 @@ test "pace: a write that's bigger than memory writes itself out, a burst at a ti
 priv struct LargeDay {
     /// How many of the writes were answered.
     priv saved: u64,
-    /// How many tidy-ups there had been when each write began, and at the end.
+    /// How many tidy-ups there had been just before each write, and right after its answer.
     priv tidied: Vec<u64>,
     /// How many pages each write had put in the file by the time it was answered, and how long the file was then, in pages.
     priv early: Vec<u64>,
@@ -143,6 +143,7 @@ priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails 
         save_large(s, LARGE, letter_of(n))?
         day.saved = n
         let after = db.stats()
+        day.tidied.push(after.tidied)
         day.early.push(after.written - before.written)
         day.pages.push(after.pages)
         day.answers.push(Drive.counts().edges + 1)
@@ -155,7 +156,6 @@ priv fn large_day(mut day: LargeDay, at: u64) needs { std.sys.Fs, Drive } fails 
             for step in before..Drive.counts().edges { day.steps.push(step + 1) }
         }
     }
-    day.tidied.push(db.stats().tidied)
 }
 
 /// Whether all the keys have the value from this write. With 0, none of them may be there.
@@ -175,21 +175,24 @@ priv fn whole_large_day() -> (LargeDay, u64) needs { std.sys.Fs, std.test.Assert
         let _ = dbg("$edges writes and flushes, answers at ${day.answers}, tidy-up at ${day.steps}, ${day.early} pages early, ${day.pages} pages, ${day.tidied} tidy-ups")
         // Each one has to write most of itself out before it's answered, in many bursts, or there's nothing to cut between.
         assert day.saved == 4 && day.early.all({ pages => pages > LARGE / 2 })
-        // The only tidy-up is the one before the fourth write, and it does something: at least the map, a flush, the root and another flush.
+        // The only tidy-up is the one between the third and the fourth write, and it does something: at least the map, a flush, the root and
+        // another flush.
         let first = day.tidied[0]
-        assert day.tidied == [first, first, first, first + 1, first + 1] && day.steps.len() >= 4
+        assert day.tidied == [first, first, first, first, first, first, first + 1, first + 1] && day.steps.len() >= 4
         // The third write needs hardly any new room, so it uses the first one's numbers again.
         assert day.pages[1] > day.pages[0] + LARGE * 9 / 10 && day.pages[2] < day.pages[1] + LARGE / 10
         (day, edges)
     }
 }
 
-/// Cuts the power at `at` and opens again. What was answered has to be there. The write after that may be there as well, but then all of it.
-priv fn cut_large_day(seed: u64, at: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
+/// Cuts the power at `at` and opens again. `whole` is the same day without a cut. What was answered has to be there. The write after that may be there as well, but then all of it.
+priv fn cut_large_day(whole: LargeDay, seed: u64, at: u64) needs { std.sys.Fs, std.test.Asserts } fails { Error, hemolith.pages.Error, Wrong } {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
         let day = blank_day()
         let _ = try large_day(mut day, at)
+        // The power went where it should, so these were answered and no others.
+        assert day.saved == [n for n in whole.answers if n <= at].len()
         Drive.cut(seed + at + at / 8)
         let db = open<Error>("/db", roomy_log(), large_again)?
         defer db.close()
@@ -207,8 +210,8 @@ priv fn cut_large_day(seed: u64, at: u64) needs { std.sys.Fs, std.test.Asserts }
 @timeout(ms: 120_000)
 test "pace: a large write comes back whole after a power cut between its bursts, or not at all" (seed: u64) {
     provide { std.sys.MemFs } {
-        let (_, edges) = whole_large_day()?
-        for at in 1u64..edges + 2 { if at % 8 == seed % 8 { cut_large_day(seed, at)? } }
+        let (day, edges) = whole_large_day()?
+        for at in 1u64..edges + 2 { if at % 8 == seed % 8 { cut_large_day(day, seed, at)? } }
     }
 }
 
@@ -217,8 +220,8 @@ test "pace: a large write comes back whole after a power cut between its bursts,
 test "pace: a large write comes back whole after a power cut right after its answer, or anywhere in a tidy-up" (seed: u64) {
     provide { std.sys.MemFs } {
         let (day, _) = whole_large_day()?
-        for at in day.answers { cut_large_day(seed, at)? }
-        for at in day.steps { cut_large_day(seed, at)? }
+        for at in day.answers { cut_large_day(day, seed, at)? }
+        for at in day.steps { cut_large_day(day, seed, at)? }
     }
 }
 
