@@ -6,17 +6,33 @@
 ///
 /// The second program does the same to the same rows in SQLite. The rows are the same every time, and each change starts from what the one
 /// before it left.
+///
+///     SOME_FOLDER/structure_bench NEW_FOLDER ROWS CACHE_MB fill
+///     SOME_FOLDER/structure_bench SAME_FOLDER ROWS CACHE_MB drop [SAVERS] [SECONDS]
+///
+/// This says how long dropping the table holds up somebody who saves one row at a time in another one, and somebody who reads one row at a
+/// time in a third, and when its space is back. It's in
+/// two runs, so that the file can be put out of the computer's memory in between. With more than one saver, none of them ever rests. The saves
+/// are timed for SECONDS before the drop too, which is 3 if you leave it out. On a busy computer, make that as long as the drop goes on for.
+/// The longest of a few saves is nearly always shorter than the longest of many.
 namespace hemolith.structure_bench
 
 pub fn main() -> u8 needs { hemolith.direct.Disk } {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
         let args = std.os.args()
         if args.len() < 2 { std.sys.Stdio.eprintln("usage: structure_bench NEW_FOLDER ROWS [CACHE_MB]"); return 2 }
         let rows = std.num.parse_u64(args[1]) ?? 0
         let cache = if args.len() > 2 { std.num.parse_u64(args[2]) ?? 256 } else { 256 }
-        run(args[0], rows, cache << 20) catch { e => { std.sys.Stdio.eprintln("${e.what}: ${e.why}"); return 1 } }
+        let what = if args.len() > 3 { args[3].clone() } else { "" }
+        let savers = if args.len() > 4 { std.num.clamp(std.num.parse_u64(args[4]) ?? 1, 1, 32) } else { 1 }
+        let first = if args.len() > 5 { std.num.clamp(std.num.parse_u64(args[5]) ?? 3, 1, 600) } else { 3 }
+        do_it(what, args[0], rows, cache << 20, savers, first * 1_000_000_000) catch { e => { std.sys.Stdio.eprintln("${e.what}: ${e.why}"); return 1 } }
     }
     0
+}
+
+priv fn do_it(what: str, folder: str, rows: u64, cache: u64, savers: u64, first: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
+    match what { "fill" => fill(folder, rows, cache)?, "drop" => time_drop(folder, rows, cache, savers, first)?, _ => run(folder, rows, cache)? }
 }
 
 /// What went wrong, and during what.
@@ -24,6 +40,9 @@ pub fn main() -> u8 needs { hemolith.direct.Disk } {
 priv struct Trouble { what: str, why: str }
 
 priv const EACH: u64 = 20_000
+
+/// How long to go on timing one-row saves for once all of the space is back.
+priv const AND_ON: u64 = 3_000_000_000
 
 priv const TABLE: str = "create table Item (code text, price int, qty int, note text optional)"
 
@@ -65,6 +84,147 @@ priv fn run(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdi
         let start = std.perf.now_ns()
         let said = ask(mut s, text)?
         say("$what$said", start, rows)?
+    }
+}
+
+// --- Saving beside a drop ---
+
+/// Makes the table with every row and three indexes, and nothing else.
+priv fn fill(folder: str, rows: u64, cache: u64) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
+    hemolith.tables.create(folder, options(cache)) catch { e => fail Trouble { what: "make a database", why: "$e" } }
+    let db = hemolith.tables.open(folder, options(cache)) catch { e => fail Trouble { what: "open it", why: "$e" } }
+    defer db.close()
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    let _ = ask(mut s, TABLE)?
+    let _ = ask(mut s, "create table Other (n int)")?
+    let at: u64 = 0
+    while at < rows {
+        let n = std.num.min(EACH, rows - at)
+        add(mut s, at, n)?
+        s.upkeep() catch { e => fail Trouble { what: "tidy up", why: "$e" } }
+        at += n
+    }
+    for text in ["alter table Item add unique (code)", CHANGES[1].1, "create index on Item (note)"] { let _ = ask(mut s, text)? }
+}
+
+/// How long each save took, in nanoseconds, in one part of the time.
+priv linear struct Saves { all: std.sync.Mutex<Vec<u64>> }
+
+priv fn Saves.new() -> Saves { Saves { all: std.sync.Mutex.new(Vec.new<u64>()) } }
+priv fn Saves.add(s: Saves, took: u64) { s.all.with { mut all => all.push(took) } }
+
+priv fn said(move s: Saves) -> str {
+    let Saves { all } = move s
+    let all = std.sync.Mutex.into_inner(move all)
+    all.sort_u64()
+    if all.len() == 0 { return "none" }
+    "longest ${all[all.len() - 1] / 1000} us, 99 of 100 under ${all[all.len() * 99 / 100] / 1000} us, middle ${all[all.len() / 2] / 1000} us (${all.len()} of them)"
+}
+
+/// Which part of the time it is, and what the drop found.
+priv struct Clock { part: std.sync.Atomic<u64>, took: std.sync.Atomic<u64>, back: std.sync.Atomic<u64> }
+
+priv const BEFORE: u64 = 0
+priv const DURING: u64 = 1
+priv const AFTER: u64 = 2
+priv const OVER: u64 = 3
+/// How long to wait for the space to come back, at most.
+priv const LONG_ENOUGH: u64 = 600_000_000_000
+
+priv fn time_drop(folder: str, rows: u64, cache: u64, savers: u64, first: u64) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Trouble } {
+    let db = hemolith.tables.open(folder, options(cache)) catch { e => fail Trouble { what: "open it", why: "$e" } }
+    defer db.close()
+    let big = db.stats().live
+    fill_kept(db)?
+    let (before, during, after) = (Saves.new(), Saves.new(), Saves.new())
+    let (read_before, read_during, read_after) = (Saves.new(), Saves.new(), Saves.new())
+    let clock = Clock { part: std.sync.Atomic.new(BEFORE), took: std.sync.Atomic.new(0u64), back: std.sync.Atomic.new(0u64) }
+    let went = std.tasks.for_n_bounded(savers + 3, savers + 3) { who =>
+        let went = match who { 0 => try tidy_beside(db, clock), 1 => try drop_it(db, clock, first, big), 2 => try read_beside(db, read_before, read_during, read_after, clock), _ => try save_beside(db, before, during, after, clock, savers == 1) }
+        // If the drop fails, the others have to stop as well.
+        if went is .Err(_) { clock.part.store(OVER, .Release) }
+        match went { .Ok(_) => "", .Err(e) => "${e.what}: ${e.why}" }
+    }
+    let saves = "before, ${said(move before)}; during, ${said(move during)}; after, ${said(move after)}"
+    let reads = "before, ${said(move read_before)}; during, ${said(move read_during)}; after, ${said(move read_after)}"
+    for why in went { if why != "" { fail Trouble { what: "drop it beside other saves", why: why.clone() } } }
+    let text = "drop $rows rows: ${clock.took.load(.Relaxed) / 1_000_000} ms, and all its space was back after ${clock.back.load(.Relaxed) / 1_000_000} ms.\n  Saves by $savers at once: $saves\n  Reads: $reads"
+    std.sys.Stdio.write_out("$text\n") catch { e => fail Trouble { what: "say so", why: "$e" } }
+}
+
+/// How many rows somebody goes on reading beside the drop, and how many of them are made in one request. They fit in 64 MB of memory.
+priv const KEPT: u64 = 100_000
+priv const KEPT_AT_ONCE: u64 = 1000
+
+priv fn fill_kept(db: hemolith.tables.Database) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Trouble } {
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    let _ = ask(mut s, "create table Kept (n int, note text); create index on Kept (n)")?
+    for lot in 0..KEPT / KEPT_AT_ONCE {
+        let _ = ask(mut s, std.text.join(["insert into Kept set n = ${lot * KEPT_AT_ONCE + i}, note = '${"kept ".repeat(40)}'" for i in 0..KEPT_AT_ONCE], ";"))?
+        s.upkeep() catch { e => fail Trouble { what: "tidy up", why: "$e" } }
+    }
+}
+
+/// Reads one of the kept rows at a time, in no order.
+priv fn read_beside(db: hemolith.tables.Database, before: Saves, during: Saves, after: Saves, clock: Clock) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    let i: u64 = 0
+    while clock.part.load(.Acquire) < OVER {
+        let from = std.perf.now_ns()
+        let _ = ask(mut s, "select note from Kept where n = ${std.hash.mix64(i) % KEPT}")?
+        let took = std.perf.now_ns() - from
+        match clock.part.load(.Acquire) { 0 => before.add(took), 1 => during.add(took), _ => after.add(took) }
+        i += 1
+        std.tasks.sleep(std.time.nanos(500_000)) ?? {}
+    }
+}
+
+priv fn drop_it(db: hemolith.tables.Database, clock: Clock, first: u64, big: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    std.tasks.sleep(std.time.nanos(first)) ?? {}
+    // The table took up nearly all of the `big` pages that the file had at first.
+    let few = db.stats().live - big / 20 * 19
+    clock.part.store(DURING, .Release)
+    let from = std.perf.now_ns()
+    let _ = ask(mut s, "drop table Item with data")?
+    clock.took.store(std.perf.now_ns() - from, .Relaxed)
+    clock.part.store(AFTER, .Release)
+    while db.stats().live > few && std.perf.now_ns() - from < LONG_ENOUGH { std.tasks.sleep(std.time.millis(5)) ?? {} }
+    clock.back.store(std.perf.now_ns() - from, .Relaxed)
+    std.tasks.sleep(std.time.nanos(AND_ON)) ?? {}
+    clock.part.store(OVER, .Release)
+}
+
+priv fn save_beside(db: hemolith.tables.Database, before: Saves, during: Saves, after: Saves, clock: Clock, rests: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { Trouble } {
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    while clock.part.load(.Acquire) < OVER {
+        let from = std.perf.now_ns()
+        // The drop changes the structure under a save that's waiting. The server starts such a request again, and this has to as well.
+        loop {
+            match (try ask(mut s, "insert into Other set n = 1")) {
+                .Ok(_) => break,
+                .Err(e) => if !e.why.starts_with("schema_changed") { fail e },
+            }
+        }
+        let took = std.perf.now_ns() - from
+        // It counts for the part it ended in. So one that waited for all of the drop can be in the part after it.
+        match clock.part.load(.Acquire) { 0 => before.add(took), 1 => during.add(took), _ => after.add(took) }
+        if rests { std.tasks.sleep(std.time.nanos(500_000)) ?? {} }
+    }
+}
+
+/// What the server does all the time beside the requests.
+priv fn tidy_beside(db: hemolith.tables.Database, clock: Clock) needs { std.sys.Fs, std.tasks.Tasks } fails { Trouble } {
+    let s = db.open_session() catch { e => fail Trouble { what: "open a session", why: "$e" } }
+    defer s.close()
+    while clock.part.load(.Acquire) < OVER {
+        s.upkeep() catch { e => fail Trouble { what: "tidy up", why: "$e" } }
+        std.tasks.sleep(std.time.millis(100)) ?? {}
     }
 }
 
