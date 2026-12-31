@@ -14,9 +14,11 @@ One program, one folder. Everything the server keeps is in the folder you give i
 | `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
+**Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
+
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
 
-To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish.
+To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. A long read can hold it up for longer, until its own time limit.
 
 ## Settings
 
@@ -42,9 +44,9 @@ These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`
 
 **Each database has a cache of its own, and they don't share.** So 100 databases with the 64 MB they start with can take 6,400 MB for their caches alone. Linux stops a program that takes more memory than there is.
 
-A cache takes its memory as it fills. So a database that's hardly used takes far less than `cache_mb`, but plan for all of them to fill up.
+A cache usually takes its memory as it fills, but plan for all of them to be full.
 
-To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
+To choose `cache_mb`, take the memory you can spare and leave a good part of it for the requests. Each one can take `memory_mb` for its answer, and more for reading its text and saving its changes: one that changes a lot can take another 256 MB. Checking a very big request before it runs can take hundreds of MB more. Divide the rest by the number of databases. With a smaller cache, a database that doesn't fit in it has to read from the disk more often.
 
 If all the caches together could take more than the computer or the container has, the server says so in its log and goes on working. If `cache_mb` alone is more than that, no database can be opened. It doesn't notice a limit that's set on a systemd service, such as `MemoryMax`.
 
@@ -58,7 +60,9 @@ A new database takes about 50 MB, even when it's empty. Most of that is two log 
 
 When the disk is full, reading goes on, and a change that needs more room is refused with `disk_full`. If the disk fills up just as a change is being saved, nobody may know whether it was. [The marks in the error](changes.md#what-an-error-tells-you) say so, as always.
 
-Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well.
+Make room on the disk then. A little space is kept back for requests that only delete, so a small delete may still work, but a big one can be refused as well, and so can dropping a table.
+
+Deleting rows makes room for new ones in the same database. It doesn't make the files smaller.
 
 ## The log
 
@@ -82,28 +86,39 @@ It never has a password, a value or the text of a query in it. If the log can't 
 
 ## After a crash
 
-Start the server again. It finishes what was saved but not yet tidied up, and then it listens.
+**If the disk gave errors, [copy the folder](#backups) to another disk before you start the server again.** Keep your last good copy as well.
+
+Then start the server. It finishes what was saved but not yet tidied up, and then it listens.
 
 - **A change that was answered is still there.** The server only answers once the change is on the disk.
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
 
-**For now, the only backup is a copy of the folder, made while the server is stopped.** This sets up a small server and makes a copy:
+**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, make a folder with a database in it:
 
 ```sh
 cd "$(mktemp -d)" &&
 PASSWORD=$(hemolith setup data ann) &&
-hemolith create-database data shipping &&
-cp -a data copy && hemolith databases copy
+hemolith create-database data shipping
+```
+
+This copies the folder, waits until the copy is on its disk, and lists what's in it:
+
+```sh
+cp -aL data copy &&
+find copy -exec sync {} + &&
+hemolith databases copy
 ```
 
 ```text
 shipping
 ```
 
+- **Stop the server first.** The files change while it runs, and a copy made then may be no good.
+- **Don't leave out `sync`.** Until it's finished, a power cut can still take the copy. If any of the three commands fails, don't trust the copy.
+- **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
-- Never copy the folder while the server is running. The files change while you copy them, and the copy may be no good.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
 - **Check the copy by starting a server on it,** on another port, and asking it something you know the answer to. `hemolith databases` only shows that the files open.
 - **Keep it as private as the server.** It has every row, and a hash of everybody's password.

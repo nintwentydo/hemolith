@@ -149,7 +149,7 @@ select body, about.id from Note
 | --- | --- |
 | Fragile | {"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000002"} |
 
-`about.code` is refused, because `about` could be a carrier. To read the rest of the row, ask from the other side, as above.
+Your ID will be another one. `about.code` is refused, because `about` could be a carrier. To read the rest of the row, ask from the other side, as above.
 
 ## A table as a link
 

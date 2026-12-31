@@ -48,7 +48,11 @@ Then make a user with that role:
 
 A login that isn't allowed to do something is refused, and nothing in the request happens. It gets `missing_permission`, or `not_allowed` from `/manage`. If it has no permission at all for a table or a database, it's told that there's no such thing.
 
-Two things do show through. A login with `structure` sees the names of all the tables. And a login that can read a reference sees the ID in it, even if it can't read the table that it points at.
+Three things do show through:
+
+- A login with `structure` sees the names of all the tables.
+- A login that can read a reference sees the ID in it, even if it can't read the table that it points at.
+- A login whose only permission was for a table that's gone can find out that the database is there. It can't read anything in it.
 
 ## Permissions
 

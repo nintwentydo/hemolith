@@ -1,16 +1,15 @@
 # Error codes
 
-**Only go by an answer that [has your request's name](http.md#naming-a-request).** Any other one says nothing about your request.
+Every error has `settled` and `maybe_done`, which say [what became of your change](changes.md#what-an-error-tells-you). The code says why. The message is for people, and its wording can change.
 
-**In an app, go by the marks first and the code second.** Every error has `settled` and `maybe_done`, which say [what became of your change](changes.md#what-an-error-tells-you). The code says why. The message is for people, and its wording can change.
+A program needs six rules for most of this page. **Keep them in this order:**
 
-A program needs five rules for most of this page:
-
-1. **Four codes come before the marks:** `saved_without_answer`, `write_id_reused`, `write_id_too_old` and `damaged_reply`. Do [what's said about them](changes.md#what-an-error-tells-you).
-2. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, [look at the data](changes.md#when-you-cant-ask).
-3. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
-4. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
-5. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
+1. If the answer doesn't [have your request's name](http.md#naming-a-request), it says nothing about your request, whatever its code and marks are. Take it as "nobody knows", and send the same request again with the same `write_id`.
+2. If the code is `saved_without_answer`, `write_id_reused`, `write_id_too_old` or `damaged_reply`, do [what's said about it](changes.md#what-an-error-tells-you). The marks aren't enough for those four.
+3. If `maybe_done` is `true`, the change may have happened. Send it again with the same `write_id` to find out. Without one, [look at the data](changes.md#when-you-cant-ask).
+4. If the code is one of the [busy ones](#busy), wait a second and send the same thing again, with the same `write_id`.
+5. If the code is [about your data](#about-your-data), tell the person who's using your app, or change what you send. **Read [when to use a new ID](changes.md#what-an-error-tells-you) first.**
+6. Anything else is a mistake to fix in the app, or a job for whoever runs the server.
 
 Many errors have a `position`, which says where in the query they are, and some have a `correction` in `details`.
 
@@ -186,7 +185,10 @@ If a write with a `write_id` goes over the limit on work, memory or rows, that r
 
 ## Busy
 
-Wait a second, or as long as the `Retry-After` header says, and send the same thing again. This try changed nothing. An earlier one that you never heard back from may have.
+Wait a second, or as long as the `Retry-After` header says, and send the same thing again, with the same `write_id`.
+
+- If the answer [has your request's name](http.md#naming-a-request), this try changed nothing. An earlier one that you never heard back from may have.
+- **If it doesn't, nobody knows whether a change happened,** so send the same request again with the same `write_id`. `too_many_connections` and `head_too_slow` never have the name, and `stopping` doesn't always. If the change had no `write_id`, [look at the data](changes.md#when-you-cant-ask) before you send it again. Changes to users, roles and databases [have rules of their own](users.md#if-you-dont-hear-back).
 
 | Code | What happened |
 | --- | --- |

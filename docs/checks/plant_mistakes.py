@@ -200,6 +200,7 @@ def fact_pages():
     """Pages where every fact is right, because they come from the source."""
     server = "# Settings\n\n## Settings\n\n" + SETTINGS + row(*["---"] * 3) + setting_rows()
     server += "\nThese are rarely worth changing: " + ", ".join(f"`{name}`" for name in facts.settings() if name not in IN_TABLE) + ".\n"
+    server += f"\n<!-- not run: backup.md tries it -->\n```sh\n{facts.backup()}```\n"
     http = "# Limits\n\n## Limits\n\n" + LIMITS + row(*["---"] * 3) + limit_rows()
 
     inside = {entry.code for entry in refusals.read(refusals.CODES.read_text()) if "never" in entry.options}
@@ -229,6 +230,8 @@ FACTS = [
     ("a setting with a hyphen", "server.md", "`log_mb`, ", "`log_mb`, `extra-setting`, ", r"no setting called extra-setting"),
     ("no table of settings", "server.md", "## Settings", "## The settings", r"one table under ## Settings", "# Settings"),
     ("a table of settings with no rows", "server.md", setting_rows(), "", r"this table has no rows", SETTINGS),
+    ("a page that copies only the links", "server.md", "cp -aL data copy", "cp -a data copy", r"the commands for a backup aren't the ones", "# Settings\n\n##"),
+    ("a page that doesn't wait for the disk", "server.md", "find copy -exec sync {} + &&\n", "", r"the commands for a backup aren't the ones", "# Settings\n\n##"),
     ("a wrong limit", "http.md", "| For `/query` | 8 MB | `max_body_bytes` |", "| For `/query` | 9 MB | `max_body_bytes` |", r"max_body_bytes is something else"),
     ("a wrong constant", "http.md", "| x | 10,000 | `hemolith.wire.MAX_PARAMETERS` |", "| x | 1,000 | `hemolith.wire.MAX_PARAMETERS` |", r"MAX_PARAMETERS is something else"),
     ("a limit for another address", "http.md", "| For `/structure` | 16 MB |", "| For `/query` | 16 MB |", r"max_structure_body_bytes is for /structure, and this row says: For `/query`"),
@@ -270,7 +273,11 @@ FACTS = [
     ("a private name", "words.md", "The end.", f"It's for {PRIVATE}.", r"one of the PRIVATE_WORDS"),
 ]
 
-MISTAKES = [Mistake(name, page, *rest) for page, some in (("queries.md", QUERIES), ("requests.md", REQUESTS), ("own-server.md", SHELL)) for name, *rest in some]
+BACKUP = [
+    ("a backup with only a link to a database", "cp -aL data copy", "cp -a data copy", r"it printed something else", '```text\n{"status":"up"}\n{"columns"'),
+    ("a backup without one of the databases", "cp -aL data copy &&", "cp -aL data copy && rm -r copy/databases/2 &&", r"this command failed with 1|it printed something else", "```text\narchive\n"),
+]
+MISTAKES = [Mistake(name, page, *rest) for page, some in (("queries.md", QUERIES), ("requests.md", REQUESTS), ("own-server.md", SHELL), ("backup.md", BACKUP)) for name, *rest in some]
 MISTAKES += [Mistake(*some) for some in FACTS]
 
 

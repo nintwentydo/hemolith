@@ -647,7 +647,7 @@ def main():
     options.add_argument("--reference", type=Path, default=WORKSPACE, help="a folder with another conformance/ in it, to give the second opinion")
     options.add_argument("pages", nargs="*", type=Path, metavar="PAGE")
     given = options.parse_args()
-    paths = [p.resolve() for p in given.pages] or sorted(p for p in (WORKSPACE / "docs").rglob("*.md") if CHECKS not in p.parents)
+    paths = [p.resolve() for p in given.pages] or sorted(p for p in (WORKSPACE / "docs").rglob("*.md") if CHECKS not in p.parents or p.name == "backup.md")
     if not paths:
         sys.exit("PROBLEM  there are no pages to check")
     with_refusals = not given.pages or refusals.CODES in paths

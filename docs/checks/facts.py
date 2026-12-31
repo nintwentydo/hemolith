@@ -550,9 +550,19 @@ def check_words(text, report):
             report.problem(whole.count("\n", 0, m.start()) + 1, "this line has one of the PRIVATE_WORDS")
 
 
+def backup():
+    """The commands for a backup that example/backup.md tries, from the copy to starting a server on it."""
+    return re.search(r"^```sh\n(cp .*?)^```$", (Path(__file__).parent / "example/backup.md").read_text(), re.M | re.S)[1]
+
+
+def check_backup(page, report):
+    if f"```sh\n{backup()}```\n" not in page.text:
+        report.problem(1, f"the commands for a backup aren't the ones that docs/checks/example/backup.md tries:\n{backup()}")
+
+
 def check(path, page, report, entries):
     """Everything about one page that doesn't need a server."""
-    checks = {"server.md": lambda: check_settings(page, report), "http.md": lambda: check_limits(page, report), "errors.md": lambda: check_codes(page, report, entries)}
+    checks = {"server.md": lambda: (check_settings(page, report), check_backup(page, report)), "http.md": lambda: check_limits(page, report), "errors.md": lambda: check_codes(page, report, entries)}
     if path.name in checks:
         checks[path.name]()
     check_lists(page, report)

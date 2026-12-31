@@ -152,7 +152,7 @@ It has to be a UUIDv7, and one that this table has never used.
 
 A connection can break after a change is saved and before you hear about it. If you send it again, it might happen twice. If you don't, it might not have happened at all.
 
-**So give each change an ID of its own, a `write_id`, the first time you send it.** Then sending exactly the same request again is safe. It happens once, and you get the first answer back.
+**So give each change an ID of its own, a `write_id`, the first time you send it.** Then sending exactly the same request to the same database again is safe. It happens once, and you get the first answer back.
 
 The ID is a UUIDv7, which has the time in it. If you try this example, make a new one and use it in both requests, because the one here is too old by now. In Python 3.14 that's `uuid.uuid7()`.
 
@@ -178,10 +178,12 @@ Send exactly the same thing again. It says that it changed a row, and there's st
 
 - Make a new UUIDv7 for each change, with the time it has now. **Keep it with the change until you get an answer with `"complete":true`, or an error with `"settled":true`.** Keep it even if your program restarts.
 - Give each try a new name, in a `Hemolith-Request` header. **Only go by an answer that [has that name](http.md#naming-a-request).** Any other one can be about something else.
-- Send exactly the same request again: the same login, address, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different. If anything else is, you get `write_id_reused` or another refusal, and that says nothing about your change.
+- Send exactly the same request again: the same login, address, database, query, parameters, `row_limit` and `read_only`. Only `time_limit_ms` can be different.
 - **The ID only counts in one database.** If you send the change to another one, it happens there too. The same goes for a database that was removed and made again, or put back from an older copy.
+- If anything else is different, you get `write_id_reused` or another refusal. That says nothing about your change.
 - **A refusal with `"settled":true` is kept too.** The same ID gets the same refusal, even if the change would work by now.
 - **An ID is good for a day from the time that's in it,** and not from when you first sent it. After that it can be refused with `write_id_too_old`, because nobody can tell any more whether the change happened. An ID from more than a day ahead is refused as well.
+- If the server's clock was far ahead and has been put right, even new IDs can get `write_id_too_old` for a while. Don't leave the ID out to get around that.
 
 ### What an error tells you
 
@@ -201,7 +203,7 @@ First make sure that the answer [is yours](http.md#naming-a-request). Then look 
 
 If no answer comes, if it stops halfway, or if it doesn't have your request's name, that counts as the last row. A whole answer ends with `"complete":true`. A whole error has both marks.
 
-**Only send a different request with a new ID in two cases:** an error said `"settled":true`, or this was your first try and `maybe_done` was `false`. Otherwise the change could happen twice.
+**Only send a different request with a new ID in two cases:** an error said `"settled":true`, or this was your first try and `maybe_done` was `false`. In both, the answer has to have your request's name. Otherwise the change could happen twice.
 
 ### When you can't ask
 

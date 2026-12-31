@@ -23,9 +23,9 @@ The password isn't hidden on the way. Between two computers, put [something that
 
 ## Naming a request
 
-**Send a new name with each request, in a `Hemolith-Request` header.** It can have 1 to 64 letters from A to Z, digits and hyphens, so a new UUID will do. The answer has the same header, with the same name.
+**Send a new name with each request, in a `Hemolith-Request` header.** It can have 1 to 64 characters: letters from A to Z, capitals or not, digits and hyphens. So a new UUID will do. The answer has the same header, with the same name.
 
-**An answer without that name isn't yours.** It could be an old answer to something else, from a connection that was used before. Don't use its rows, and don't go by its `settled` or `maybe_done`. Do what you'd do if [no answer had come](changes.md#if-you-dont-hear-back).
+**An answer without that name isn't yours.** It could be an old answer to something else, from a connection that was used before. Don't use its rows, and don't go by its `settled` or `maybe_done`. **Take it as "nobody knows", and send the same request again with the same `write_id`** and a new name. If the change had no `write_id`, [look at the data](changes.md#when-you-cant-ask) first.
 
 The server leaves the name out if it couldn't read it. That goes for `too_many_connections`, `bad_http`, `head_too_big`, `head_too_slow`, `bad_expectation` and `bad_request_id`, and sometimes for `http_version`, `not_supported` and `stopping`.
 
@@ -109,8 +109,8 @@ Go by these, and not by the HTTP status. Something between you and the server ca
 | `enum` | `"paid"` | `{"enum": "paid"}` |
 | `bytes` | `"00ff"` | `{"bytes": "00ff"}` |
 | `json` | `{"a": [1, 2]}` | `{"json": {"a": [1, 2]}}` |
-| `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}`. For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
-| `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it. | `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `id` | `"019b7e00-0000-7000-8000-000000000001"` | `{"id": "019b7e00-0000-7000-8000-000000000001"}` |
+| `table_and_id` | `{"table":"Parcel","id":"019b7e00-0000-7000-8000-000000000001"}`. The table is `null` if this login can't see it, and then you can't send it back. | For a reference to several tables, `{"table": "Parcel", "id": "019b7e00-0000-7000-8000-000000000001"}` |
 | `list(…)` | `[1, 2]`, or `[["bolt", 2], ["nut", 5]]` with more than one value each | |
 | a missing value | `null` | `null` |
 
@@ -164,7 +164,7 @@ A request that goes over one is refused, and that try changes nothing. Time is d
 ## Good manners for a client
 
 - **Keep connections open and use them again.** Send the next request after you have the whole answer to the last one.
-- **Don't close your sending side early.** The server takes that as leaving, and stops the request. A change may still have happened.
+- **Don't close your sending side early.** The server takes that as leaving. What it was doing can still go on until its time limit, and a change can still happen.
 - **Don't send `Origin` or `Sec-Fetch-Site`.** Browsers add those, and requests from web pages are refused.
 - **Give every write a `write_id`,** and send it again only if it has one. Changes to users, roles and databases can't have one, and [have rules of their own](users.md#if-you-dont-hear-back).
 - **[Give every request a new name](#naming-a-request),** and only go by an answer that has it.
