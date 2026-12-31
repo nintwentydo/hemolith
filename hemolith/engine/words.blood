@@ -38,8 +38,17 @@ priv fn column_type(t: hemolith.run.Type) -> hemolith.wire.ColumnType {
     }
 }
 
-/// How many rows to write between two calls to `send`.
+/// How many rows to write between two calls to `send`, unless they're long.
 priv const ROWS_BETWEEN_SENDS: u64 = 16
+
+/// Once this much is waiting, it's time to call `send`, however few rows that is. One row can have megabytes of text, and all that's
+/// waiting is in memory.
+priv const MOST_WAITING_BYTES: u64 = 1_048_576
+
+/// Whether to call `send` after this row, counted from 0.
+fn is_time_to_send(row: u64, waiting_bytes: u64) -> bool {
+    row % ROWS_BETWEEN_SENDS == ROWS_BETWEEN_SENDS - 1 || waiting_bytes >= MOST_WAITING_BYTES
+}
 
 /// Writes every row. `after_some` is called now and then, and stops it by giving an error.
 priv fn write_rows(a: hemolith.run.Answer, mut w: hemolith.wire.AnswerWriter, after_some: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) fails { hemolith.wire.Error } {
@@ -49,7 +58,7 @@ priv fn write_rows(a: hemolith.run.Answer, mut w: hemolith.wire.AnswerWriter, af
         w.begin_row()?
         for column in 0..a.columns.len() { write_shown(mut w, a, a.cell(row, column))? }
         w.end_row()?
-        if row % ROWS_BETWEEN_SENDS == ROWS_BETWEEN_SENDS - 1 { tell(after_some(mut w))? }
+        if is_time_to_send(row, w.ready_len()) { tell(after_some(mut w))? }
     }
 }
 

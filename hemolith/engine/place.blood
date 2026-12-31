@@ -90,6 +90,8 @@ linear struct Place {
     is_removed: bool,
     /// The disk failed while it was being made or removed, so nobody knows whether it exists. Nobody can use it until that's certain.
     is_in_doubt: bool,
+    /// Its own files have been deleted, and this is why its folder is still there.
+    why_it_stays: Option<str>,
     is_claimed: bool,
     /// When it needs looking after next, on the clock of `std.sys.Clock.now()`.
     next_look: u64,
@@ -97,7 +99,7 @@ linear struct Place {
 }
 
 fn Place.new(number: u32, name: str) -> Place {
-    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, is_claimed: false, next_look: 0, tries: Tries {} }
+    Place { number, name: name.clone(), open: Vec.new_linear<std.sync.Shared<Opened>>(), known: .None, health: .Opening, is_removed: false, is_in_doubt: false, why_it_stays: .None, is_claimed: false, next_look: 0, tries: Tries {} }
 }
 
 /// Why a request can't use it, or `.None` if it can. The caller has the lock on the places.
