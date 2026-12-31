@@ -118,6 +118,21 @@ func TestScatterVisitsEverythingOnce(t *testing.T) {
 }
 
 func TestItemsAreSortedAndDifferent(t *testing.T) {
+	if short := itemsAskingForTooMuch(t); short < 120 || short > 290 {
+		t.Errorf("%d in 20,000 ask for too much, expected about 200", short)
+	}
+	// Accepting such an order is a mistake that we plant. A slow server gets to few orders, so then there are more of them.
+	usual := shortEvery
+	defer func() { shortEvery = usual }()
+	if _, err := plantMistake(context.Background(), nil, "oversell"); err != nil {
+		t.Fatal(err)
+	}
+	if short := itemsAskingForTooMuch(t); short < 1800 || short > 2200 {
+		t.Errorf("%d in 20,000 ask for too much with the mistake planted, expected about 2,000", short)
+	}
+}
+
+func itemsAskingForTooMuch(t *testing.T) int {
 	w := newWorker(&Work{prices: make([]int64, 8)}, nil, 0, 1, 3)
 	short := 0
 	for range 20_000 {
@@ -134,9 +149,7 @@ func TestItemsAreSortedAndDifferent(t *testing.T) {
 			}
 		}
 	}
-	if short < 120 || short > 290 {
-		t.Errorf("%d in 20,000 ask for too much, expected about 200", short)
-	}
+	return short
 }
 
 func TestChecksNoticeWrongAnswers(t *testing.T) {

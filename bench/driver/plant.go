@@ -15,6 +15,9 @@ import (
 )
 
 func plantMistake(ctx context.Context, d DB, name string) (DB, error) {
+	if name == "oversell" { // on a crowded disk SQLite only got to 114 orders, and none of the timed ones asked for too much
+		shortEvery = 10
+	}
 	switch name {
 	case "wrong-answer", "lost-write", "half-order", "lost-update", "busy-client", "oversell", "slow-start":
 		return &plantedDB{DB: d, name: name, start: time.Now()}, nil

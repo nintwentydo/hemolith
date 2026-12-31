@@ -1172,7 +1172,7 @@ class Bench:
                 b.plant_in_one()
                 missed = [c["mistake"] for c in b.caught if c["caught"] is False]
                 if missed:
-                    raise Trouble("a check missed a mistake", "; ".join(missed))
+                    raise Trouble("let a planted mistake go unnoticed", "; ".join(missed))
             except (Exception, SystemExit) as e:
                 bad.append(db["name"])
                 self.failed("plant", db, e)
