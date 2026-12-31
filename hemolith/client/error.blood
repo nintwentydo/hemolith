@@ -10,9 +10,10 @@ pub struct Error {
     pub code: str,
     /// What happened and what to do, for people. The wording can change.
     pub message: str,
-    /// All of what the server said, if it was the server that refused.
+    /// All of what the server said, if it was the server that refused. For [[Client.manage]] it has the library's own words,
+    /// because a password could have found its way into the server's.
     pub refusal: Option<hemolith.wire.Error> = .None,
-    /// The ID of the write. It's always there when `ending` is `Unknown`.
+    /// The ID of the write. For a write it's always there when `ending` is `Unknown`. [[Client.manage]] has none.
     pub write_id: Option<std.Uuid> = .None,
     /// How many times the request was tried. 0 means that nothing was sent.
     pub tries: u64 = 0,
@@ -27,8 +28,9 @@ pub enum Ending {
     Refused,
     /// Nothing changed, but there's no answer either. It couldn't connect, or a read was cut off.
     NoAnswer,
-    /// **A write may or may not have happened.** To find out, send exactly the same write again with the same
-    /// `write_id`, within a day. It still only happens once.
+    /// **A write or a change may or may not have happened.** To find out about a write, send exactly the same one again
+    /// with the same `write_id`, within a day. It still only happens once. A change to users, roles or databases has no
+    /// ID, so look at the lists.
     Unknown,
 }
 

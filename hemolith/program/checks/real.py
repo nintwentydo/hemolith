@@ -26,6 +26,8 @@ __all__ = ["Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
 # How the last line begins if a database couldn't be closed properly.
 NOT_CLOSED = "Not closed properly after trouble with the disk: "
+# What it can say between "Stopped" and that line: what happened in its last moment.
+LAST_NOTES = re.compile(r"^(Database \d+ stopped: |The server's own small database|The folder databases/\d+ stays, |Something went wrong while removing database \d+: )")
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
@@ -205,7 +207,7 @@ class Real:
         if code == 1 and said[-1:] and said[-1].startswith(NOT_CLOSED):
             named = set(said.pop()[len(NOT_CLOSED):].partition(". ")[0].split(", "))
         ended = f"it ended with {code}: {self.log()[-700:]}"
-        if (code != 0 and not named) or said[-1:] != ["Stopped"] or any(line.startswith(NOT_CLOSED) for line in said):
+        if (code != 0 and not named) or said.count("Stopped") != 1 or not all(LAST_NOTES.match(line) for line in said[said.index("Stopped") + 1:]):
             return ended
         failed = {os.path.relpath(folder, self.data): how for folder, how in plug_c.failed_flushes(self.folder / "journal").items()} if self.plug else {}
         for folder in sorted(named):

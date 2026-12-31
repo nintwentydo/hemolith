@@ -593,6 +593,31 @@ test "shortcuts: a request says when it starts from the other side" {
     }
 }
 
+/// Rows with the same first field come out of its index in the order they were added, and the fields after it still have to sort those.
+test "shortcuts: an index on the first field to sort by isn't taken for the whole order" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Top (n int); create table Row (a int, b int, top references Top inverse rows); create index on Row (a); create index on Row (top, a); insert into Top set n = 1;
+            insert into Row set a = 1, b = 3, top = one(Top); insert into Row set a = 1, b = 1, top = one(Top); insert into Row set a = 0, b = 9, top = one(Top); insert into Row set a = 1, b = 2, top = one(Top);
+            insert into Row set a = 0, b = 4, top = one(Top)")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [
+            ("select a, b from Row order by a, b", "a, b | 0, 4 | 0, 9 | 1, 1 | 1, 2 | 1, 3"),
+            ("select a, b from Row order by a, b desc", "a, b | 0, 9 | 0, 4 | 1, 3 | 1, 2 | 1, 1"),
+            ("select a, b from Row order by a desc, b", "a, b | 1, 1 | 1, 2 | 1, 3 | 0, 4 | 0, 9"),
+            ("select a, b from Row order by a, b limit 1", "a, b | 0, 4"),
+            ("select a, b from Row order by a desc, b limit 2", "a, b | 1, 1 | 1, 2"),
+            ("select a, b from Row where a = 1 order by a, b limit 1", "a, b | 1, 1"),
+            ("select b from Row where top.n = 1 order by a, b limit 3", "b | 4 | 9 | 1"),
+            ("select list(b from rows order by a, b) as x from Top", "x | [4, 9, 1, 2, 3]"),
+            ("select list(b from rows order by a desc, b limit 1) as x from Top", "x | [1]"),
+        ] {
+            let said = all_say(store, text)
+            if said != "changed 0 $wanted" { dbg("$text\n$said") }
+            assert said == "changed 0 $wanted"
+        }
+    }
+}
+
 /// Notes can be about a shop or about a person. Only the ones about shops lead to a shop, and the others aren't damage.
 test "shortcuts: a reference to several tables only leads to the rows of one of them" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {

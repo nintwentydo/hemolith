@@ -17,7 +17,7 @@ priv struct Unsettled { priv query: str, priv lost: Lost }
 priv fn run_shell(o: ShellOptions) -> u8
     needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
     let limit = read_time_limit(o.connection)?
-    let db = connect(o.connection)?
+    let db = connect_for_queries(o.connection)?
     defer hemolith.client.Client.close(move db)
     let typing = std.sys.Stdio.is_tty(0)
     let name = escaped(o.connection.database ?? "")

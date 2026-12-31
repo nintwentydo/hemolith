@@ -390,7 +390,7 @@ def main():
                     problem("a client is still waiting, a minute after the server went away")
             for line in server.odd_lines():
                 said = TROUBLE.sub("", line)
-                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again" or line.startswith(NOT_CLOSED + "databases/1. ")
+                is_known = said.startswith(("Database 1 stopped: ", "Database 1 can't be opened: the disk said: Input/output error")) if said != line else line == "Upkeep works again" or line.startswith(("Database 1 stopped: ", NOT_CLOSED + "databases/1. "))
                 if not (given.fail and (line.startswith("plug: failed a flush") or is_known)):
                     problem(f"the server said: {line}")
             (server.folder / "fail").unlink(missing_ok=True)

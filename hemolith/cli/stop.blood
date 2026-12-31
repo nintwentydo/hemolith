@@ -1,6 +1,7 @@
-// Ctrl-C while a write is on its way. The write may happen all the same, so its ID can't be lost.
+// Ctrl-C while a write or a change is on its way. It may happen all the same, so a write's ID can't be lost, and it has to
+// be said how to find out about a change.
 //
-// The write runs in a thread of its own, and this one waits for whichever comes first: its end, or a signal.
+// It runs in a thread of its own, and this one waits for whichever comes first: its end, or a signal.
 // Nothing here is used for a read, or at a prompt. There, Ctrl-C ends the program at once, as usual.
 namespace hemolith.cli
 
@@ -34,27 +35,35 @@ priv fn moves(at: std.sync.Atomic<u32>, from: u32, to: u32) -> bool {
     moved
 }
 
-/// Sends a write, and keeps watch for Ctrl-C and for being told to end. `o` is for saying how to send it again.
-priv fn send_watched(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, o: Connection, source: Source) -> Ended
+/// What's on its way, with what it takes to say how to send it again or find out about it.
+priv enum Sending { Write { ask: hemolith.client.Ask, structure: bool, connection: Connection }, Change(Errand) }
+
+priv fn send_it(db: hemolith.client.Client, what: Sending, source: Source, at: std.sync.Atomic<u32>) -> Ended
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    match what { .Write { ask, structure, connection } => send_write(db, ask, structure, connection.format, source, at), .Change(e) => send_change(db, e, at) }
+}
+
+/// Sends a write or a change, and keeps watch for Ctrl-C and for being told to end.
+priv fn send_watched(db: hemolith.client.Client, what: Sending, source: Source) -> Ended
     needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
     let at = std.sync.Atomic.new(SENDING)
-    if !has_second_thread() { return send_write(db, ask, structure, o.format, source, at) }
+    if !has_second_thread() { return say_unwatched(what, source, "no second thread could start") }
     // Before the thread starts, so that it leaves these signals to this one.
     let opened = try start_watching()
-    let watch = match move opened { .Ok(w) => move w, .Err(_) => return send_write(db, ask, structure, o.format, source, at) }
+    let watch = match move opened { .Ok(w) => move w, .Err(why) => return say_unwatched(what, source, why.kind.message()) }
     let Watch { signals, poll, waker } = move watch
     let leaving: Option<std.sys.Signal> = .None
     let ended = Ended { code: UNKNOWN, lost: .None }
     scope {
         let task = fork {
-            let ended = send_write(db, ask, structure, o.format, source, at)
+            let ended = send_it(db, what, source, at)
             waker.wake()
             ended
         }
         while wait_for_either(signals, mut poll) is .Some(signal) {
             // Either of these ends the program here. It doesn't wait for the server, or for the other thread.
-            if moves(at, SENDING, STOPPED) { std.sys.Process.exit(say_stopped(ask, o, source)) }
-            if moves(at, HAPPENED, STOPPED) { std.sys.Process.exit(say_stopped_late()) }
+            if moves(at, SENDING, STOPPED) { std.sys.Process.exit(match what { .Write { ask, connection, .. } => say_stopped(ask, connection, source), .Change(e) => say_change_stopped(e) }) }
+            if moves(at, HAPPENED, STOPPED) { std.sys.Process.exit(match what { .Write { .. } => say_stopped_late(), .Change(e) => say_change_stopped_late(e) }) }
             // How it ended is just being said, so that comes first.
             leaving = .Some(signal)
         }
@@ -71,8 +80,20 @@ priv fn send_watched(db: hemolith.client.Client, ask: hemolith.client.Ask, struc
     ended
 }
 
+/// Without a watch, a signal would end this without a word, and nobody would know what to look for. So nothing is sent.
+priv fn say_unwatched(what: Sending, source: Source, reason: str) -> Ended needs { std.sys.Stdio } {
+    let said = "Nothing was sent. The tool can't keep watch for Ctrl-C here ($reason), and without that it couldn't say whether this happened."
+    // An ID that isn't new was sent before, and this try says nothing about that one.
+    if what is .Write { ask, .. } && !ask.write_id_is_new && ask.write_id is .Some(id) {
+        say_lines([said, "Whether it happened earlier is as unclear as before.", "Write ID: ${id.text()}", how_to_ask_again(source)])
+        return Ended { code: UNKNOWN, lost: .Some(Lost { id, can_ask: true }) }
+    }
+    say(said)
+    Ended { code: NO_ANSWER, lost: .None }
+}
+
 /// Whether the write can have a thread of its own. The system may refuse one, such as at a limit on processes.
-/// The write would then run in this thread, and nothing would look at the signals until it ended.
+/// The write would then have to run in this thread, and nothing would look at the signals until it ended.
 priv fn has_second_thread() -> bool needs { std.sys.Threads, std.tasks.Tasks } {
     // It's also 1 on a machine with one CPU, and that can still start a thread.
     if std.tasks.Tasks.width() > 1 { return true }
@@ -132,11 +153,8 @@ priv const LONGEST_SHOWN: u64 = 100_000
 /// How to send a write from the shell again, once the shell has ended. It has to be the same request, down to
 /// the last space, so this gives the whole command.
 priv fn add_command(mut lines: Vec<str>, query: str, id: std.Uuid, o: Connection) {
-    let command = "hemolith-cli run --write-id ${id.text()} --server ${quoted(o.server)}"
-    if o.user is .Some(name) { command.push(" --user ${quoted(name)}") }
-    if o.database is .Some(name) { command.push(" --database ${quoted(name)}") }
-    if o.password_file is .Some(path) { command.push(" --password-file ${quoted(path)}") }
-    if o.allow_unprotected { command.push(" --allow-unprotected") }
+    let command = "hemolith-cli run --write-id ${id.text()}${login_options(o.login)}"
+    if o.database is .Some(name) { command.push(with_value("--database", name)) }
     command.push(" --time-limit ${o.time_limit}")
     let request = quoted(query)
     // A command can't hold a NUL.

@@ -198,6 +198,16 @@ fn notes_now(mut all: Vec<Note>, now: u64) -> (Vec<str>, u64) {
     (found, bytes)
 }
 
+/// Everything that happened and may not be in the log yet, for a program that's about to end. That includes what [[Engine.trouble]] gave a
+/// moment ago. The server logs one line a second, so it can have left that out. Seeing it twice is better than never.
+pub fn Engine.last_notes(e: Engine) -> Vec<str> {
+    e.notes.with { mut all =>
+        let found = [n.text.clone() for n in all]
+        all.clear()
+        found
+    }
+}
+
 /// What's wrong now, and what went wrong a moment ago. `.None` when all is well. What happened and doesn't fit any more comes the next time.
 pub fn Engine.trouble(e: Engine) -> Option<str> needs { std.sys.Clock } {
     let now = std.sys.Clock.now()
@@ -407,7 +417,7 @@ fn Engine.delete_files(e: Engine, number: u32) needs { std.sys.Fs, std.sys.Clock
             e.save_list(next)?
         }
     }
-    if done is .Err(why) { e.note("The files of removed database $number are still there: $why.") }
+    if done is .Err(why) { e.note("Something went wrong while removing database $number: $why. The next start retries any removal that isn't finished.") }
     let gone = e.places.all.with { mut all =>
         let gone = Vec.new_linear<Place>()
         for p in move std.mem.replace(mut all, Vec.new_linear<Place>()) { if p.number == number { gone.push_linear(move p) } else { all.push_linear(move p) } }

@@ -24,6 +24,8 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parents[3]
 PASSWORD = "correct horse battery"
 OLD_ID = "0193f0a0-0000-7000-8000-000000000001"
+NEW_PASSWORD = "Trombone-Marmalade-Zeppelin"     # In a request to manage something. No reply may bring it back out.
+MADE = "aB3dE5fG7hJ9kL1mN3pQ5rS7tU9vW1xY"        # One that a server says it made.
 DONE = b'{"changed":1,"complete":true}'
 COLUMNS = b'{"columns":[{"name":"n","type":"int"},{"name":"t","type":"text"}],"rows":['
 MARKS = b',"settled":false,"maybe_done":false}}'
@@ -72,7 +74,7 @@ class Server:
 
     def __init__(self, *steps, whole=True, host="127.0.0.1"):
         self.steps, self.whole, self.seen, self.began, self.lock = steps, whole, [], 0, threading.Lock()
-        self.accepted = 0
+        self.accepted = self.open = 0
         self.listener = socket.create_server((host, 0), family=socket.AF_INET6 if ":" in host else socket.AF_INET)
         self.port = self.listener.getsockname()[1]
         self.address = f"[{host}]:{self.port}" if ":" in host else f"{host}:{self.port}"
@@ -85,6 +87,8 @@ class Server:
             except OSError:
                 return
             self.accepted += 1
+            with self.lock:
+                self.open += 1
             threading.Thread(target=self.serve, args=(sock, self.accepted), daemon=True).start()
 
     def serve(self, sock, number):
@@ -100,6 +104,9 @@ class Server:
                         return
             except (ConnectionError, OSError):
                 pass
+            finally:
+                with self.lock:
+                    self.open -= 1
 
 
 def reply(*a, **k):
@@ -204,6 +211,14 @@ def answered(n):
     return step
 
 
+def let_go(run):
+    """Gives the driver time to close what it won't use again, and looks at how many connections are left."""
+    until = time.monotonic() + 3
+    while run.server.open > 1 and time.monotonic() < until:
+        time.sleep(0.005)
+    run.left_open = run.server.open
+
+
 SENT_LATE = threading.Event()
 
 
@@ -229,6 +244,10 @@ def cut_rows(p):
 
 def write(text="add 1", **more):
     return {"do": "write", "request": {"database": "shop", "query": text, **more}}
+
+
+def manage(action, **fields):
+    return {"do": "manage", "request": {"action": action, **fields}}
 
 
 def read(do="read", more={}, **request):
@@ -266,12 +285,26 @@ def ends(outcome, code=None, tries=None):
             assert got["outcome"] == outcome, f"it said {got}"
             assert code is None or got.get("code") == code, f"the code was {got.get('code')}: {got.get('message')}"
             assert tries is None or got["tries"] == tries, f"it took {got['tries']} tries"
-            assert outcome != "unknown" or got["write_id"], "there's no write ID"
+            assert outcome != "unknown" or run.manages or got["write_id"], "there's no write ID"
+            assert not run.manages or "write_id" not in got, "a change has no write ID"
     return check
 
 
 def over_the_limit(run):
     assert [(got["outcome"], got["code"]) for got in run.said] == [("no_answer", "answer_too_big"), ("unknown", "answer_too_big")], f"it said {run.said}"
+
+
+def sent(n):
+    """How many copies of the request reached the server."""
+    def check(run):
+        assert len(run.server.seen) == n, f"{len(run.server.seen)} copies were sent"
+    return check
+
+
+def gives(answer):
+    def check(run):
+        assert [s.get("answer") for s in run.said] == [{**answer, "complete": True}], f"it said {run.said}"
+    return check
 
 
 def both(*checks):
@@ -282,6 +315,19 @@ def connections(n):
     def check(run):
         got = len({s[1] for s in run.server.seen})
         assert got == n, f"it used {got} connections"
+    return check
+
+
+def in_turn(*outcomes):
+    """How each one ended, where a write and a change are in one run."""
+    def check(run):
+        assert [s["outcome"] for s in run.said] == list(outcomes), f"it said {run.said}"
+    return check
+
+
+def left_open(n):
+    def check(run):
+        assert run.left_open == n, f"{run.left_open} connections were still open"
     return check
 
 
@@ -365,6 +411,129 @@ SIZED_SLOW = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nContent-Length: %d\r
 LONG_TYPE = b'"list(' + b", ".join([b"text"] * 60) + b', newtype)"'
 OK, OK_ROWS, FULL = reply(DONE), reply(ROWS), error(False, False, "too_many_connections")
 CHUNKED = b"HTTP/1.1 200 OK\r\nHemolith-Request: NAME\r\nTransfer-Encoding: chunked\r\n\r\n"
+
+CHANGE, OWN, MAKE = manage("create_role", role="orders"), manage("create_user", user="app", password=NEW_PASSWORD), manage("create_user", user="app")
+EMPTY = b'{"complete":true}'
+
+
+def echoes(status, how):
+    """Sends the request back in its reply, headers and all, the way a proxy's debug page might."""
+    def step(p):
+        body = p.body.decode()
+        p.reply(how(NEW_PASSWORD, body, p.seen[-1][3].decode()).encode(), status)
+        return True
+    return step
+
+
+def an_error(code="odd", message="Odd.", more="", marks='"settled":false,"maybe_done":false'):
+    return '{"error":{"code":%s,"message":%s,%s%s}}' % (json.dumps(code), json.dumps(message), marks, more)
+
+
+ECHOES = [
+    ("in its message", 400, lambda secret, body, head: an_error("bad_request_field", f"This isn't right: {body}")),
+    ("as its code", 400, lambda secret, body, head: an_error(secret)),
+    ("as a code in small letters", 400, lambda secret, body, head: an_error("trombone_marmalade_zeppelin")),
+    ("as a detail", 409, lambda secret, body, head: an_error("name_taken", "Taken.", ',"details":{"request":%s}' % body)),
+    ("as a field nobody knows", 400, lambda secret, body, head: an_error(more=',"request":%s' % body)),
+    ("in quotes, like a name", 404, lambda secret, body, head: an_error("unknown_role", f"There's no role '{secret}'.")),
+    ("half of it", 400, lambda secret, body, head: an_error(secret[:12], secret[12:])),
+    ("backwards", 400, lambda secret, body, head: an_error("odd", secret[::-1])),
+    ("in base64", 400, lambda secret, body, head: an_error("odd", base64.b64encode(secret.encode()).decode())),
+    ("with the login", 401, lambda secret, body, head: an_error("bad_login", head)),
+    ("on a page", 502, lambda secret, body, head: f"<pre>{head}{body}</pre>"),
+    ("as an answer", 200, lambda secret, body, head: body),
+    ("as a password it made", 200, lambda secret, body, head: '{"password":%s,"complete":true}' % json.dumps(secret)),
+    ("as an error that looks like an answer", 200, lambda secret, body, head: an_error(secret, secret)),
+    ("with maybe_done", 500, lambda secret, body, head: an_error(secret, body, "", '"settled":false,"maybe_done":true')),
+]
+
+
+FORMAT = (WORKSPACE / "hemolith/wire/README.md").read_text()
+# Every code in the format's table, with its status and what the page says to do about it.
+CODES = re.findall(r"^\| (\d{3}) \| `([a-z0-9_]+)` \|.*\| (soon|fix it|look first) \|$", FORMAT, re.M)
+# These can only be about a query, so the library has no words for them in a reply to a change.
+ONLY_QUERIES = set("""json_name_twice json_int_too_big json_too_many_digits bad_write_id write_id_too_new time_limit_too_long not_read_only bad_parameter
+    bad_parameter_name repeated_parameter wrong_type bad_text overflow underflow inexact out_of_range no_time_zone too_long write_id_too_old write_id_reused
+    delete_blocked out_of_time too_many_rows too_many_parameters row_too_big reply_too_big damaged_reply structure_busy structure_changed""".split())
+
+
+def by_code(p):
+    """Refuses with the code and the status that the role is called."""
+    status, code = json.loads(p.body)["role"].split(" ")
+    p.reply(error(False, False, code), int(status))
+    return True
+
+
+def as_in_the_table(run):
+    lines = re.findall(r"^\| [45]\d\d \| `", FORMAT, re.M)
+    assert len(CODES) == len(lines) > 80, f"it only found {len(CODES)} codes on the page, and there are {len(lines)}"
+    for (status, code, advice), got in zip(CODES, sorted(run.said, key=lambda s: s["id"])):
+        copies = sum(json.loads(s[4])["role"] == f"{status} {code}" for s in run.server.seen)
+        assert copies == (2 if advice == "soon" else 1), f"{code} was sent {copies} times"
+        assert got["code"] == ("unknown_refusal" if code in ONLY_QUERIES else code), f"{code} came out as {got['code']}"
+        assert got["outcome"] == ("unknown" if advice == "look first" or status == "500" else "refused"), f"{code} ended as {got['outcome']}"
+
+
+def by_code_and_unsure(p):
+    status, code = json.loads(p.body)["role"].split(" ")
+    p.reply(error(False, True, code), int(status))
+    return True
+
+
+# Only an error that knows that nothing happened may say any of this.
+SURE = ("refused", "Refused", "othing changed", "othing was sent", "never started", "o answer", "didn't happen")
+
+
+def all_unsure(run):
+    for (status, code, _), got in zip(CODES, sorted(run.said, key=lambda s: s["id"])):
+        copies = sum(json.loads(s[4])["role"] == f"{status} {code}" for s in run.server.seen)
+        assert (got["outcome"], copies) == ("unknown", 1), f"{code} ended as {got['outcome']}, and was sent {copies} times"
+
+
+def managed_cases():
+    unknown = both(ends("unknown", tries=1), sent(1), says("may or may not have happened"), never_says("write ID", "exactly the same", *SURE))
+    refused = lambda code, tries=1: both(ends("refused", code, tries), sent(tries), never_says("may or may not"))
+    # Whatever came back wasn't a refusal of this very request, so it may have happened. It's never sent a second time.
+    for what, step in [
+        ("nothing", hang_up), ("half a reply", lambda p: p.reply(EMPTY, length=len(EMPTY) + 9)), ("a proxy's page", reply(b"<html>Bad gateway</html>", 502)),
+        ("no end", reply(b"{}")), ("someone else's reply", raw(b"HTTP/1.1 200 OK\r\nContent-Length: 17\r\nHemolith-Request: x-1\r\n\r\n" + EMPTY)),
+        ("a reply with no name", raw(nameless(200, EMPTY))), ("a refusal with no name", raw(nameless(409, error(False, False, "name_taken")))),
+        ("a full server", raw(nameless(503, FULL))), ("a settled refusal of something else", raw(nameless(409, SETTLED, b"Hemolith-Request: x-1\r\n"))),
+        ("maybe_done", reply(error(False, True, "not_saved"), 500)), ("maybe_done and busy", reply(error(False, True, "management_busy"), 503)),
+        ("a 500 that's sure", reply(error(False, False), 500)), ("no marks", reply(b'{"error":{"code":"name_taken","message":"Taken."}}', 409)),
+        ("an answer to a list", reply(b'{"roles":[],"complete":true}')), ("an error with the status 200", reply(error(False, False, "name_taken"))),
+    ]:
+        yield f"a change that gets {what}", Server(step, reply(EMPTY)), [CHANGE], [], unknown
+    yield "a change that gets nothing in time", Server(silent), [CHANGE], ["time_limit_ms=200", "extra_wait_ms=100", "total_ms=1000"], both(unknown, within(0.2, 15))
+    # These surely did nothing, so another try is safe.
+    yield "a change that meets a busy server", Server(reply(error(False, False, "management_busy"), 503), reply(error(False, False, "too_busy"), 503), reply(EMPTY)), [CHANGE], [], both(ends("worked"), sent(3), gives({}))
+    yield "a change that waits as long as it's told", Server(reply(error(False, False, "management_busy"), 503, b"Retry-After: 1\r\n"), reply(EMPTY)), [CHANGE], [], both(ends("worked"), gap(1.0, 10))
+    yield "a change that's busy, and then lost", Server(reply(error(False, False, "management_busy"), 503), hang_up, reply(EMPTY)), [CHANGE], [], both(ends("unknown", "lost_connection", 2), sent(2))
+    yield "a change that meets a busy server every time", Server(reply(error(False, False, "management_busy"), 503)), [CHANGE], ["tries=3"], refused("management_busy", 3)
+    for code in ["not_saved", "ids_run_out", "random_failed", "no_users"]:
+        yield f"a change that gets {code}", Server(reply(error(False, False, code), 503)), [CHANGE], [], refused(code)
+    yield "a change that's refused", Server(reply(error(False, False, "name_taken"), 409)), [CHANGE], [], both(refused("name_taken"), says("a role called 'orders'"), never_says("Odd."))
+    yield "a change that's cut before all of it went", Server(hang_up, whole=False), [manage("create_user", user="app", roles=["r" * 5000] * 1000)], ["tries=2"], ends("no_answer", "lost_connection", 2)
+    yield "a change with a code from a later version", Server(reply(error(False, False, "brand_new"), 409)), [CHANGE], [], both(refused("unknown_refusal"), never_says("brand_new"))
+    yield "a change never uses a kept connection", Server(OK, reply(EMPTY)), [write(), answered(1), CHANGE], [ONE], both(in_turn("worked", "worked"), connections(2))
+    # No later change would use it, so a client that only makes changes would fill the server by itself.
+    yield "a change's connection isn't kept", Server(OK, *[reply(EMPTY)] * 2, reply(error(False, False, "name_taken"), 409), OK), [write(), answered(1), CHANGE, CHANGE, CHANGE, answered(4), let_go, write()], [ONE], both(in_turn("worked", "worked", "worked", "refused", "worked"), connections(4), left_open(1))
+    yield "every code in the format's table", Server(by_code), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2", "longest_wait_ms=20"], as_in_the_table
+    yield "every code in the format's table, when it may have happened", Server(by_code_and_unsure), [manage("create_role", role=f"{status} {code}") for status, code, _ in CODES], ["tries=2"], both(all_unsure, never_says(*SURE))
+    # A list is a read.
+    yield "a list that's cut", Server(hang_up, lambda p: p.reply(b'{"roles":[]', length=99), reply(b'{"roles":[],"complete":true}')), [manage("list_roles")], [], both(ends("worked"), gives({"roles": []}), sent(3))
+    yield "a list that nobody answers", Server(hang_up), [manage("list_users")], ["tries=3"], ends("no_answer", "lost_connection", 3)
+    yield "a manager with nothing about what it hands out", Server(reply(b'{"users":[{"name":"m","kind":"manager","roles":[]}],"complete":true}')), [manage("list_users")], ["tries=2"], ends("no_answer", "bad_answer", 2)
+    yield "a list that's the wrong one", Server(reply(b'{"users":[],"complete":true}')), [manage("list_roles")], ["tries=2"], ends("no_answer", "bad_answer", 2)
+    # A password that Hemolith made.
+    yield "a password that was made", Server(reply(json.dumps({"password": MADE, "complete": True}).encode())), [MAKE], [], both(ends("worked"), gives({"password": MADE}))
+    for what, body in [("half of one", {"password": MADE[:12], "complete": True}), ("one with a line break", {"password": MADE + "\n" + MADE, "complete": True}), ("one that has no end", {"password": MADE}),
+                       ("an empty one", {"password": "", "complete": True}), ("none", {"complete": True}), ("one that's a number", {"password": 1, "complete": True}), ("someone else's removal", {"removed": ["x"], "complete": True})]:
+        yield f"a password that was made, and {what} came", Server(reply(json.dumps(body).encode())), [MAKE], [], both(unknown, never_says(MADE[:12]))
+    yield "a removal of someone else", Server(reply(b'{"removed":["other"],"complete":true}')), [manage("remove_user", user="app")], [], unknown
+    for how, status, text in ECHOES:
+        yield f"a password that comes back {how}", Server(echoes(status, text)), [OWN], [], both(sent(1), never_says("rombone", "enoppelin", "eppelin", "rmalad", "ROMBONE", PASSWORD))
+
 
 # What the case is, what the server does, what's asked, the settings, and what has to be true.
 # The longest times are generous, for a busy machine. What they rule out takes longer still.
@@ -472,6 +641,7 @@ CASES = [
     # The rest arrives while the app is busy with the first rows, and that lasts until long after the time is up.
     ("an app that's slow over its rows", Server(in_two(SIZED_SLOW, SLOW_ROWS, 72_000)), [read("read_each", {"pause_ms": 150}, time_limit_ms=200)], [ONE, "time_limit_ms=200", "extra_wait_ms=100", "total_ms=300"], both(ends("worked"), rows(11), within(1, 15))),
     ("a cut after some rows", Server(cut_rows), [read("read_each")], [], both(ends("no_answer", "incomplete_answer", 1), rows_before(1, 20_000))),
+    *managed_cases(),
 ]
 
 
@@ -496,6 +666,7 @@ def watch(process, seconds):
 class Run:
     def __init__(self, driver, folder, case):
         self.name, self.server, asks, settings, check = case
+        self.manages = any(isinstance(a, dict) and a["do"] == "manage" for a in asks)
         password = Path(folder) / f"{id(self)}"
         password.write_bytes(PASSWORD.encode() + b"\r\n")
         # Anything else among them is something to wait for, and it can give back one more to ask.
@@ -522,7 +693,7 @@ class Run:
         self.problem = ""
         try:
             assert process.returncode == 0, f"the driver ended with {process.returncode}: {wrong['x'].decode()[-600:]}"
-            for secret in (PASSWORD.encode(), base64.b64encode(b"ann:" + PASSWORD.encode())):
+            for secret in (PASSWORD.encode(), base64.b64encode(b"ann:" + PASSWORD.encode()), NEW_PASSWORD.encode(), base64.b64encode(NEW_PASSWORD.encode())):
                 assert secret not in everything, "the password is in what it wrote"
             self.said = [json.loads(line) for line in self.lines]
             assert len(self.said) == len(asks), f"{len(self.said)} lines came back"
