@@ -961,6 +961,7 @@ class Failures(unittest.TestCase):
         state = bench.read_json(os.path.join(self.dir, "all.json"))
         self.assertEqual(state["failed"], ["small, gen", "large, check"])
         self.assertTrue(state["finished"])
+        self.assertEqual(state["preset"], b.args.preset)
         self.assertEqual(self.failure("gen")["why"], "OSError: no space left")
 
     def test_the_page_is_up_to_date_whenever_a_run_is_stopped(self):
@@ -1219,6 +1220,16 @@ class Page(unittest.TestCase):
         top = self.page().split("- **Machine:**")[0]
         self.assertNotIn("only a trial", top)
         self.assertNotIn("isn't finished", top)
+        self.assertTrue(top.startswith("# Results\n"))
+
+    def test_a_rehearsal_says_so_before_anything_is_timed(self):
+        run = {"started": "2026-12-31T08:00:00+00:00", "finished": None, "failed": []}
+        bench.write_json(self.path("all.json"), run | {"preset": "try"})
+        self.assertTrue(self.page().startswith("# Rehearsal, not results\n\n**This is a rehearsal"))
+        bench.write_json(self.path("all.json"), run | {"preset": "final"})
+        self.assertNotIn("ehearsal", self.page())
+        self.timed("a", "order_by_id", preset="try")  # one trial figure is enough
+        self.assertTrue(self.page().startswith("# Rehearsal, not results\n"))
 
     def test_comparing_leaves_out_a_database_with_a_wrong_answer(self):
         def compared():
