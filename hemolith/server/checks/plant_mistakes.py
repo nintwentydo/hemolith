@@ -575,6 +575,8 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "Head { status, length: .Some(body.len()), keep, allow", "Head { status, length: .Some(if c.head_only { 0 } else { body.len() }), keep, allow", attack("HEAD never has a body")),
     ("a HEAD that there's no room for gets a body", S + "connection.blood",
      "            c.head_only = asks_for_head(c.rx.view_of())\n            put_error(", "            put_error(", attack("too many connections")),
+    ("nobody hears that accepting couldn't start", S + "server.blood",
+     "{ failed = .Some(cannot(\"accept connections\", e)) }", "{ say(shared.log, \"Can't accept connections: ${e.kind.message()}\") }", attack("accepting can't start")),
     ("a web page can ask for /health", S + "head.blood",
      "let from_page = h.origin.is_some() || ", "let from_page = !health && h.origin.is_some() || ", attack("health with an Origin")),
     ("a byte that no character has counts as cut short", W + "scan.blood",

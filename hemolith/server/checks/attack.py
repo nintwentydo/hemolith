@@ -15,6 +15,7 @@ import json
 import os
 import random
 import re
+import resource
 import signal
 import socket
 import subprocess
@@ -1178,6 +1179,32 @@ def head_has_no_body(server, ann):
     expect(first.startswith(b"HTTP/1.1 200 ") and rest.startswith(b"HTTP/1.1 200 ") and rest.endswith(b'{"status":"up"}'), f"HEAD and then GET got {got!r}")
 
 
+def accepting_cannot_start(server, ann):
+    """If the server can't even begin to accept connections, whoever started it has to see it fail."""
+    for _ in range(8):
+        said = server.folder / "cannot-accept"
+        with open(said, "wb") as log:
+            starting = subprocess.Popen([server.program, "serve", server.folder / "users", "port=0", "connections=500"], stdout=log, stderr=log)
+        try:
+            # It has opened and closed all the files it could need once its threads start, and it only watches for connections once they
+            # all have. A limit that comes between the two leaves it no file for that.
+            while starting.poll() is None and len(os.listdir(f"/proc/{starting.pid}/task")) < 50:
+                pass
+            expect(starting.poll() is None, f"it ended before its threads started: {said.read_text(errors='replace')!r}")
+            resource.prlimit(starting.pid, resource.RLIMIT_NOFILE, (3, resource.getrlimit(resource.RLIMIT_NOFILE)[1]))
+            code = starting.wait(5)
+        except subprocess.TimeoutExpired:
+            continue  # It was accepting already.
+        finally:
+            starting.kill()
+            starting.wait()
+        # The stand-in has nowhere to write its notes either, and ends with 1 for that too. What `serve` failed with comes first.
+        text = said.read_text(errors="replace")
+        expect(code == 1 and text.splitlines()[-2:] == ["Stopped", "Can't accept connections: Too many open files"], f"it ended with {code}, and said {text!r}")
+        return
+    raise Wrong("the limit on files came too late 8 times in a row")
+
+
 def few_files(server, ann):
     """A server that isn't allowed enough open files says so and doesn't start. One that runs out later,
     because the database has too many open, keeps accepting once some are free."""
@@ -1682,6 +1709,7 @@ SLOW_ATTACKS = [
     ("memory is used again", memory_is_used_again, {}, 0),
     ("too many open files", few_files, {}, 0),
     ("files for every connection", files_for_every_connection, {}, 0),
+    ("accepting can't start", accepting_cannot_start, {}, 0),
     ("the table of open files stays as long", table_stays_as_long, {}, 0),
     ("no open files left", says_it_has_no_files, {}, 0),
     ("every file is closed again", files_are_closed, {"piped": True, "idle_time_ms": 60_000}, 0),

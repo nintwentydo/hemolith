@@ -226,6 +226,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
     let waiting: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(settings.connections)
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
     let all_started = false
+    let failed: Option<StartError> = .None
     say_limits(shared.log, ready.has_limits)
     scope {
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -239,7 +240,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         if all_started {
             say_listening(shared, address.with_port(port))
             let accepting = try accept_until_told(listener, ready.signals, waiting, extra, shared)
-            if accepting is .Err(e) { say(shared.log, "Can't accept connections: ${e.kind.message()}") }
+            if accepting is .Err(e) { failed = .Some(cannot("accept connections", e)) }
         }
         shared.phase.store(FINISHING, .Release)
         // New clients get a refusal from the machine rather than a wait.
@@ -267,6 +268,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }
+    // Whoever started the server has to hear that it never served anyone.
+    if move failed is .Some(e) { fail e }
 }
 
 /// What [[get_ready]] did. Close it once every thread has ended.
