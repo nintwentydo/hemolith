@@ -108,22 +108,22 @@ priv fn list_databases(folder: str) needs { std.sys.Fs, std.sys.Random, std.sys.
 
 /// How long the databases get to finish their upkeep and close, once no request is running, and how much more for each of them. That's one
 /// or two flushes for each, so it only takes this long when a disk doesn't answer.
-priv const CLOSE_MS: i64 = 20_000
-priv const CLOSE_EACH_MS: i64 = 1_000
+priv const CLOSE_NS: u64 = 20_000_000_000
+priv const CLOSE_EACH_NS: u64 = 1_000_000_000
 
-/// Ends the program if closing takes too long. The server does the same for requests.
-priv fn see_it_close(closed: std.sync.Semaphore, most_ms: i64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
-    if closed.acquire_timeout(1, std.time.millis(most_ms)) { return }
+/// Ends the program if closing isn't done by then. The server does the same for requests.
+priv fn see_it_close(closed: std.sync.Semaphore, until: u64) needs { std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
+    if closed.acquire_timeout(1, std.time.nanos(until.saturating_sub(std.sys.Clock.now()))) { return }
     hemolith.server.say_last("Ended without closing every database, because a disk doesn't answer or is very slow. Everything that was answered as saved is saved.")
     std.sys.Process.exit(1)
 }
 
 /// Closes everything, but doesn't wait for ever.
-priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, most_ms: i64)
+priv fn close_all(move shared: std.sync.Shared<hemolith.engine.Engine>, until: u64)
     needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Poll, std.sys.Process, std.tasks.Tasks } {
     let closed = std.sync.Semaphore.new(0)
     scope {
-        let watcher = fork { see_it_close(closed, most_ms) }
+        let watcher = fork { see_it_close(closed, until) }
         std.sync.Shared.release_with(move shared) { move e => e.close() }
         closed.release(1)
         std.tasks.Task.join_ok(move watcher)
@@ -141,26 +141,26 @@ priv fn serve(folder: str)
     let signals = match move ready {
         .Ok(signals) => signals,
         .Err(why) => {
-            close_all(move shared, CLOSE_MS)
+            close_all(move shared, std.sys.Clock.now() + CLOSE_NS)
             fail Failed { text: why.message.clone() }
         },
     }
     let served: Option<str> = .None
     let kept = std.sync.Semaphore.new(0)
-    let most_ms = CLOSE_MS
+    let until: u64 = 0
     scope {
         let keepers = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         for _ in 0..KEEPERS { keepers.push_linear(fork { shared.with { e => e.look_after() } }) }
         let ended = provide { hemolith.engine.Databases(shared) } { try hemolith.server.serve(settings) }
         if ended is .Err(why) { served = .Some(why.message.clone()) }
-        most_ms += shared.with { e => e.stop(); e.databases().len().to_i64() * CLOSE_EACH_MS }
-        // Only now. If Blood can't start a thread for it, it runs right here, and there has to be something to wait for.
-        let watcher = fork { see_it_close(kept, most_ms) }
+        until = std.sys.Clock.now() + CLOSE_NS + shared.with({ e => e.stop(); e.databases().len() }) * CLOSE_EACH_NS
+        // Not any earlier. If Blood can't start a thread for this, it runs right here, and then it would wait for ever.
+        let watcher = fork { see_it_close(kept, until) }
         for k in move keepers { std.tasks.Task.join_ok(move k) }
         kept.release(1)
         std.tasks.Task.join_ok(move watcher)
     }
-    close_all(move shared, most_ms)
+    close_all(move shared, until)
     // Only now. Without this, a second signal would end the program while a database closes.
     std.sys.Signals.close(move signals) ?? ()
     if served is .Some(text) { fail Failed { text: text.clone() } }
