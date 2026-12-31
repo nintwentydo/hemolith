@@ -96,11 +96,13 @@ MISTAKES = [
     ("an update that points at a missing row isn't noted", "change.blood",
      "if !numbers.is_empty() { mark_changed(mut r, targets.all_there) }", "if !numbers.is_empty() { mark_changed(mut r, look) }"),
     ("a delete that leaves something pointing at the rows isn't noted", "change.blood",
-     "mark_changed(mut r, look && !s.leaves_links)", "mark_changed(mut r, look)"),
-    ("only links to the table itself count, and not to one that a delete goes on to", "writes.blood",
-     ".Restrict => leaves_links = true,", ".Restrict => if next == 0 { leaves_links = true },"),
-    ("a second delete from the same table forgets that it leaves links", "writes.blood",
-     "return (c.reached[i].cleared.clone(), c.reached[i].leaves_links)", "return (c.reached[i].cleared.clone(), false)"),
+     "mark_changed(mut r, look && !pointed_from.any({ t => !has_number(r.unseen, t) }))", "mark_changed(mut r, look)"),
+    ("a delete ends the shortcuts even if nothing points at the rows", "change.blood",
+     "mark_changed(mut r, look && !pointed_from.any({ t => !has_number(r.unseen, t) }))", "mark_changed(mut r, false)"),
+    ("a row in a hidden table that points at a deleted one shows in the work", "change.blood",
+     "mark_changed(mut r, look && !pointed_from.any({ t => !has_number(r.unseen, t) }))", "mark_changed(mut r, look && pointed_from.is_empty())"),
+    ("only what points at the first deleted row is found", "memory_changes.blood",
+     "        for user in mem_users(s, row, .Restrict)? {", "        if row != gone[0] { continue }\n        for user in mem_users(s, row, .Restrict)? {"),
     ("a step runs as if every row was there, though one may not be", "change.blood",
      "match step_at(ready, i, careful) {", "match step_at(ready, i, r.allowed is .Carefully | .OnlyPlainly) {"),
     ("a later step that's fine takes the note back", "change.blood",
@@ -305,12 +307,21 @@ TESTS = ("blood", "test", "hemolith.run", "hemolith.graph", "-x", "-k", "shortcu
 
 
 def run(folder, seconds, *command):
+    """Gives the exit code and what it said. The code is None if it ran out of time."""
     env = dict(os.environ, BLOOD_JOBS=os.environ.get("BLOOD_JOBS", "4"), BLOOD_TEST_TIMEOUT_MS="60000")
-    try:
-        done = subprocess.run(command, cwd=folder, env=env, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=seconds)
-        return done.returncode, done.stdout
-    except subprocess.TimeoutExpired as e:
-        return None, (e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else e.stdout or ""
+    with subprocess.Popen(command, cwd=folder, env=env, text=True, errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as started:
+        try:
+            said, _ = started.communicate(timeout=seconds)
+            return started.returncode, said
+        except subprocess.TimeoutExpired:
+            # `blood` stops its test program only if it's asked to end. If it's killed, a mistake that never ends would run for ever.
+            started.terminate()
+        try:
+            said, _ = started.communicate(timeout=30)
+        except subprocess.TimeoutExpired:
+            started.kill()
+            said, _ = started.communicate()
+        return None, said
 
 
 def fresh_copy(folder):
