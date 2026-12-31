@@ -466,7 +466,10 @@ priv const PATIENCE: u64 = 1_000_000_000
 /// **Memory:** there's more room after each batch of pages, so writes only have to stop short of the end.
 ///
 /// **If no tidy-up is running, nobody waits unless one is due.** Otherwise nobody would start one. So both limits here have to be above
-/// those in `is_due`, however small they are. And if none has come for `OVERDUE`, there's nothing to wait for.
+/// those in `is_due`, however small they are.
+///
+/// **Once writes do the tidy-ups themselves, nobody waits for one to start.** Only a write that ends starts one, so if everyone waited, nobody
+/// would. While it runs, they keep in step with it as always.
 ///
 /// **Nobody is overtaken for ever.** The last quarter of a limit is only for sessions that have been held back. The longer that was, the more
 /// of it they can use, up to all of it after a second. New writes can't take it from them.
@@ -479,7 +482,7 @@ fn Session.is_behind(s: Session) -> bool {
     let patience = std.num.min(s.waited.load(.Relaxed), PATIENCE) / (PATIENCE / 1024)
     s.store.with_desk { mut d =>
         let p = d.pace
-        let nobody_comes = p.idle >= OVERDUE && !p.is_running
+        let nobody_comes = (p.idle >= OVERDUE || p.is_overdue) && !p.is_running
         let done = std.num.min(p.done, p.work) * 1024 / (p.work + end)
         let most = if p.is_running { limit / 2 + limit / 1024 * done / 4 * 5 } else { limit / 4 * 7 }
         let is_behind = used > most + limit / 4 / 1024 * patience || d.unwritten.len() > s.store.most_unwritten * 15 / 16 + s.store.most_unwritten * patience / 1024 / 32
