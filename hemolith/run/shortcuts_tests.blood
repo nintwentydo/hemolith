@@ -597,13 +597,15 @@ test "shortcuts: a request says when it starts from the other side" {
 test "shortcuts: a reference to several tables only leads to the rows of one of them" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let parts: Vec<str> = ["create table Shop (name text); create table Person (name text); create table Note (about references Shop | Person inverse notes, n int); create index on Note (n)"]
-        for i in 1..=30u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'; insert into Person set id = ${crowd_id(500 + i)}, name = 'p$i'") }
-        for i in 1..=30u64 { parts.push("insert into Note set about = one(${if i % 2 == 0 { "Shop" } else { "Person" }} where id = ${crowd_id(if i % 2 == 0 { i } else { 500 + i })}), n = ${i % 3}") }
+        for i in 1..=30u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'") }
+        // There are more people than shops, so the notes about people lead to numbers that no shop has.
+        for i in 1..=60u64 { parts.push("insert into Person set id = ${crowd_id(500 + i)}, name = 'p$i'") }
+        for i in 1..=30u64 { parts.push("insert into Note set about = one(${if i % 2 == 0 { "Shop" } else { "Person" }} where id = ${crowd_id(if i % 2 == 0 { i } else { 530 + i })}), n = ${i % 3}") }
         let store = store_with(std.text.join(parts, "; "))?
         defer MemoryStore.release(move store)
         for (text, found) in [
             ("select name from Shop where exists(notes where n = 1) order by name", "s10"),
-            ("select name from Person where exists(notes where n = 1) order by name", "p13"),
+            ("select name from Person where exists(notes where n = 1) order by name", "p43"),
             ("select count(*) as c from Shop where exists(notes where n = 1)", " | 5"),
             ("select name, count(notes) as c from Shop as s where exists(Note where about = s and n = 2) order by name", "s14"),
         ] {

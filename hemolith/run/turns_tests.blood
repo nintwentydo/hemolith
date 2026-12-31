@@ -123,12 +123,22 @@ test "shortcuts: a turn that's lost gives back everything it held" {
                 Rows.structure(mut known)?
                 let ready = check(request, text, known, Params.new(), 0, anything)?
                 let .Read(s) = ready.steps[0] else { assert false; return }
-                for work in [1u64, 3, 8, 15, 30, 60, 90] {
+                for (work, ran_before) in [(1u64, false), (3, false), (8, false), (15, false), (30, false), (60, false), (90, false), (3, true), (15, true), (60, true)] {
                     for allowed in [Allowed.LeadCutAt(work), .PlainCutAt(work)] {
-                        ready.allowed = allowed
+                        ready.allowed = .OnlyByLead
                         let r = new_runner(ready, PLENTY, .None)?
+                        let empty = r.loop_bytes
+                        if ran_before {
+                            // As a small table's loop does for one row after another. What it holds by now was counted before the turn.
+                            let _ = first_turn(ready.plan, mut r, s.body)
+                            start(ready.plan, mut r, s.body)?
+                            while next(ready.plan, mut r, s.body)? { }
+                            assert r.loop_bytes > empty
+                        }
+                        r.allowed = allowed
+                        let left = r.work_left
                         let turns = first_turn(ready.plan, mut r, s.body)
-                        let (at, states, rows, left) = (mark(r), r.loop_bytes, r.followed.rows.len(), PLENTY.work)
+                        let (at, rows) = (mark(r), r.followed.rows.len())
                         let failed = (try {
                             start(ready.plan, mut r, s.body)?
                             while next(ready.plan, mut r, s.body)? {
@@ -141,7 +151,18 @@ test "shortcuts: a turn that's lost gives back everything it held" {
                         if !another_turn(ready.plan, mut r, mut turns, failed) { assert !failed; continue }
                         lost += 1
                         let now = mark(r)
-                        assert (now.items, now.bytes, now.other) == (at.items, at.bytes, at.other) && r.loop_bytes == states && r.followed.rows.len() == rows
+                        assert (now.items, now.bytes, now.other) == (at.items, at.bytes, at.other) && r.followed.rows.len() == rows
+                        // The loop and the ones that lead to it hold nothing. If others ran before, they can still hold what they did then.
+                        let n = s.body
+                        while true {
+                            assert r.states[n.to_u64()].counted == 0
+                            match ready.plan.loops[n.to_u64()].way {
+                                .Lead(x) => n = x.from,
+                                .Each(x) => n = x.from,
+                                _ => break,
+                            }
+                        }
+                        assert ran_before || r.loop_bytes == empty
                         // Its work is the only thing that isn't given back.
                         assert r.work_left == left - work && r.problem.is_none()
                     }
@@ -403,7 +424,7 @@ test "shortcuts: a write with an ID that starts over looks again for a copy that
 test "shortcuts: an index that gives the start of an order never gets a request refused" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let parts: Vec<str> = ["create table Kind (name text, n int); create table Post (a int, b int, at int, score int, kind references Kind);
-            create index on Post (at desc); create index on Post (a, score); create index on Post (b, at); create index on Post (kind, at)"]
+            create index on Post (at desc); create index on Post (a); create index on Post (b, at)"]
         for i in 1..=2u64 { parts.push("insert into Kind set id = ${crowd_id(i)}, name = 'k$i', n = $i") }
         for i in 0..300u64 {
             parts.push("insert into Post set id = ${crowd_id(100 + i)}, a = ${i % 100}, b = 1, at = ${i * 7 % 300}, score = ${i % 10}, kind = ${crowd_id(if i % 100 == 1 { 2 } else { 1 })}")
@@ -419,8 +440,8 @@ test "shortcuts: an index that gives the start of an order never gets a request 
             ("select name, list(at from Post where score = 77 + s.n * 0 order by at desc, score limit 3) as l from Kind as s order by name", 700),
             // Three rows have this `a`, and every row has this `b`.
             ("select at from Post where a = 1 and b = 1 and score = 77 order by at, score limit 2", 30),
-            // The other index is the one for rows of this kind.
-            ("select at from Post where a = 1 and kind.id = ${crowd_id(1)} and score = 77 order by at, score limit 2", 30),
+            // Three rows are of this kind, and it's the reference's own index that finds them.
+            ("select at from Post where kind.id = ${crowd_id(2)} and b = 1 and score = 77 order by at, score limit 2", 30),
         ] {
             let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
             if work > most { dbg("$text takes $work") }
@@ -434,7 +455,7 @@ test "shortcuts: an index that gives the start of an order never gets a request 
             }
             assert going(store, watch, text, .Both, Limits { work: work - 1, ..PLENTY }).0 == "work_limit"
         }
-        if again < 6 { dbg("Only $again of them started over") }
-        assert again >= 6
+        if again < 8 { dbg("Only $again of them started over") }
+        assert again >= 8
     }
 }

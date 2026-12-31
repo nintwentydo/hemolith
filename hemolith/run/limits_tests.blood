@@ -984,8 +984,8 @@ test "copying, comparing or hashing something long costs work by its length" {
             ("select count(*) as c from T where one(X).words = one(X).more", 3_000, 3_000),
             ("select max(one(X).words) = '' as c from T", 2_000, 2_000),
             ("select one(X).words as w from T", 2_000, 2_000),
-            // It also compares the first 18 before it drops any, and they're all the same.
-            ("select n from T order by one(X).words limit 1", 2_150, 2_400),
+            // From the second row on, it's compared with the best one so far. They're all the same, so only the first is ever kept.
+            ("select n from T order by one(X).words limit 1", 2_000, 2_020),
             // A copy while it makes the list, one to use again for the next row, and one for the answer.
             ("select list(one(X).words from T) as c from X", 3_990, 4_000),
             // It's hashed for every row, and copied for the only group.
@@ -1123,8 +1123,8 @@ test "sorting long values costs work for every comparison" {
             assert more >= least + plain
         }
         // Lists that are packed together when rows are dropped count as well. Each of these 64 holds 64 numbers.
-        // It drops some after 56 rows if it only wants 20, and never if it wants 40.
-        let (drops, keeps) = (least_work(store, "select list(n from T) as l from T order by n limit 20"), least_work(store, "select list(n from T) as l from T order by n limit 40"))
+        // It drops some after 56 rows if it only wants 20, and never if it wants 40. Each row is better than all before it, or it wouldn't be kept.
+        let (drops, keeps) = (least_work(store, "select list(n from T) as l from T order by n desc limit 20"), least_work(store, "select list(n from T) as l from T order by n desc limit 40"))
         let size = 20 * 64 * std.mem.size_of<Cell>() / BYTES_PER_UNIT
         if drops < keeps + size * 3 / 4 { dbg("$drops units if it drops rows, and $keeps if it doesn't. The lists are $size.") }
         assert drops >= keeps + size * 3 / 4
