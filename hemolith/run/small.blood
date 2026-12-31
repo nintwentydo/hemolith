@@ -13,7 +13,6 @@ priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell ne
     if fixed {
         let kept = keep(p, mut r, found, .Known)?
         r.known[number.to_u64()] = .Some(kept)
-        r.known_order.push(number)
         return kept
     }
     found

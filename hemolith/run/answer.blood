@@ -138,8 +138,8 @@ pub struct Limits {
     /// One unit for each row, link or index entry read, for each step of a walk, for each row that's sorted, and
     /// for every 1,024 bytes that are copied, compared or hashed. So does working out 64 parts of an expression.
     ///
-    /// Some requests can also start from another table, which is a shortcut. What that takes isn't counted here. It has
-    /// an allowance of its own, as big as this limit, so a request never does more than twice as much.
+    /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over and only goes
+    /// the plain way. So a request can do up to twice as much as this.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count. More than 32 GiB counts
     /// as 32 GiB.

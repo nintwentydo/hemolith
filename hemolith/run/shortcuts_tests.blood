@@ -387,7 +387,7 @@ test "shortcuts: a request that can go two ways never reads much more than the b
     }
 }
 
-test "shortcuts: turns that run out never take more than the request's own limit, and the plain way comes last with all of it" {
+test "shortcuts: turns that run out never take more than the request's own limit" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = lopsided_store()?
         defer MemoryStore.release(move store)
@@ -401,21 +401,17 @@ test "shortcuts: turns that run out never take more than the request's own limit
             for limit in [0u64, 1, 63, 64, 65, 319, 320, 321, 1_000, 5_000, 100_000, 10_000_000, std.u64.MAX / 2] {
                 let r = new_runner(ready, Limits { work: limit, ..PLENTY }, .None)?
                 let t = first_turn(ready.plan, mut r, step.body)
-                // With less than the first look takes, it couldn't be paid for if it was lost.
-                assert t.has_choice || limit < LEAD_LOOK
-                assert limit < LEAD_LOOK || (r.states[step.body.to_u64()].going is .ByLead) == likely
-                let (spent, turns, last): (u64, u64, u64) = (0, 0, 0)
+                assert t.has_choice && (r.states[step.body.to_u64()].going is .ByLead) == likely
+                let (spent, turns): (u64, u64) = (0, 0)
                 while true {
-                    last = r.work_left
-                    spent += last
+                    spent += r.work_left
                     turns += 1
                     // Each one uses all that it's given, and that isn't enough.
                     let _ = out_of_work(mut r)
                     if !another_turn(ready.plan, mut r, mut t, true) { break }
                 }
-                if spent > limit * 2 || last != limit { dbg("$text with $limit: $spent in $turns turns, and $last in the last one") }
-                assert spent <= limit * 2 && last == limit && turns <= 60
-                assert r.states[step.body.to_u64()].going is .Plainly && r.work_left == 0
+                if spent != limit { dbg("$text with $limit: $spent in $turns turns") }
+                assert spent == limit && turns <= 60 && r.work_left == 0 && ran_short(r)
             }
         }
     }
