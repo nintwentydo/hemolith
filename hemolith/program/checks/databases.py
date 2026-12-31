@@ -914,6 +914,8 @@ def little_memory(program):
         check("cache_mb" not in made.stderr, f"a command can't know which cache_mb the server gets, and it said {made.stderr}")
         server.start()
         check(warnings(server) == [(7, 16, 112, 64)], f"after a new start it said {warnings(server)}")
+        # If there isn't enough, Linux can stop the server while it opens the databases. So it's said before that, also after a warning about the disk.
+        check(server.log().index("lower cache_mb") < server.log().index("Listening on"), f"it was said too late: {server.log()}")
         check(server.client().ask("select n from T", database="g")["complete"], "it warned, and then it didn't work")
         server.stop()
         server.settings["cache_mb"] = 8

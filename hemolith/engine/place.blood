@@ -46,7 +46,7 @@ fn Engine.look_at_disk(e: Engine, o: Opened) {
 /// - A disk that this wasn't tested on. It's said whenever something on it is opened.
 /// - The caches of all the databases could take more memory than there is. That's said after the start and after each new database. The
 ///   commands don't know which `cache_mb` the server will get.
-fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
+pub fn Engine.warning(e: Engine) -> Option<str> needs { std.sys.Fs } {
     let disk = e.disks.with { mut all => try all.remove(0) }
     if disk is .Ok(text) { return .Some(text) }
     if !e.has_more.swap(false, .AcqRel) { return .None }
