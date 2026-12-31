@@ -28,6 +28,8 @@ After each, this is what has to be true:
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
     can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every write with an ID is sent again after that,
     and has to get its first answer without changing anything.
+  - No folder of a database is without its data file. After a lie, one that was being made or removed can be left with only its logs, or with a
+    data file that has lost its start, if the server says so in its log.
   - The files pass a full check: every page, link and index, by `hemolith/tables-check`, and every page and log block by
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
@@ -395,6 +397,32 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
     for change in sorted(undone, key=lambda c: -c.at):
         plug.undo_name(change, [r for r in renames if r.at not in gone_too])
     return gone, robbed
+
+
+# How the server says that it leaves something of a database that it was removing: its logs, or everything.
+STAYS = re.compile(r"The folder databases/(\d+) stays, because (?:what's still in it may not be the server's: (log[01](?:, log1)?)\. The rest is gone"
+                   r"|the server can't be sure that the file called (data(?:\.new)?) in it is from this database)\. No database on the list uses it now")
+
+
+def left_behind(said, folder, forgives, shut):
+    """The folders that a lie left behind, of databases that were being made or removed. Only the start of a data file says whose the files are, and an
+    honest disk has that before anything else is in them. If it lied, the start can be blank. Then the server leaves the logs, or all of it if
+    there's more in the data file, and says so.
+
+    Nothing else explains a folder like that. `shut` are the databases on the list that didn't open."""
+    left = set()
+    for number, logs, data in STAYS.findall(said):
+        there = sorted(p.name for p in (folder / number).iterdir())
+        need(number in forgives, f"databases/{number} stays with {there}, and only {sorted(forgives)} lost something")
+        need(number not in shut, f"databases/{number} stays, and a database on the list uses it")
+        if logs:
+            need(there == logs.split(", "), f"it said that only {logs} is left in databases/{number}, and there's {there}")
+        else:
+            need(data in there, f"it said that it can't be sure of {data} in databases/{number}, and there's {there}")
+            with open(folder / number / data, "rb") as f:
+                need(not any(f.read(512)), f"it can't be sure of {data} in databases/{number}, and that has its start")
+        left.add(number)
+    return left
 
 
 # What the clients know
@@ -1100,6 +1128,9 @@ class Case:
         # After a lie there can be folders that nobody knows, and the server has to say so. They needn't be whole.
         unknown = re.search(r"on the server's list: ([\d, ]+)", said)
         unknown = set(unknown[1].split(", ")) if unknown else set()
+        if left := left_behind(said, self.root / "data/databases", forgives, shut):
+            self.found["a database that was being made or removed left something, and the server said so"] += 1
+            unknown |= left
         # The list can be older than the folder, or a folder that was removed can be back.
         need("users" in forgives or unknown <= set(forgives), f"it doesn't know the folders {unknown}, and only {forgives} lost something")
         self.check_files(shut.union(unknown, *(self.names.folders_of(name, forgives) for name in self.refused)))
