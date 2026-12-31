@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"math"
 	"math/rand/v2"
 	"os"
@@ -418,14 +419,14 @@ func TestARequestWithNoAnswerIsCounted(t *testing.T) {
 	work.pool.Orders.Rows = make([]Point[int64], 1)
 	b := &Bench{name: "deaf", db: &deaf{answers: true}, work: work, limit: time.Second}
 	began := time.Now()
-	ts, _, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
+	s, err := b.burst(context.Background(), "order_by_id", 2, 20*time.Millisecond)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if took := time.Since(began); took < 150*time.Millisecond || took > 5*time.Second {
 		t.Errorf("it gave up after %v", took)
 	}
-	first, second := ts[0], ts[1]
+	first, second := s.tallies[0], s.tallies[1]
 	if first.timeouts+second.timeouts != 1 || first.errors+second.errors != 1 {
 		t.Errorf("one request got no answer, and it counted %d and %d timeouts, %d and %d errors", first.timeouts, second.timeouts, first.errors, second.errors)
 	}
@@ -498,5 +499,69 @@ func TestAServerThatStopsAnsweringIsNoticed(t *testing.T) {
 	var ended *exec.ExitError
 	if !errors.As(err, &ended) || ended.ExitCode() != exitHung || time.Since(began) > 8*time.Second {
 		t.Fatalf("%v after %v: %s", err, time.Since(began), out)
+	}
+}
+
+func TestPlantedMistakesHappenOnASlowServer(t *testing.T) {
+	c := &plantedClient{p: &plantedDB{name: "half-order"}}
+	var made []int
+	for i := 1; i <= 400; i++ {
+		if c.now("half-order", 200) {
+			made = append(made, i)
+		}
+		if c.now("lost-write", 1) {
+			t.Fatal("a mistake that wasn't asked for")
+		}
+	}
+	if fmt.Sprint(made) != "[10 200 400]" {
+		t.Fatalf("mistakes at %v", made)
+	}
+}
+
+func TestATableThatFailsStopsTheOthers(t *testing.T) {
+	why := errors.New("orders: out_of_time")
+	waits := func(ctx context.Context) error {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(20 * time.Second):
+			return nil
+		}
+	}
+	began := time.Now()
+	fails := func(context.Context) error { return why }
+	if err := untilOneFails(context.Background(), []func(context.Context) error{waits, fails, waits}); err != why {
+		t.Fatalf("got %v, and not why the first one failed", err)
+	}
+	if time.Since(began) > 10*time.Second {
+		t.Fatal("it waited for the others")
+	}
+	fine := func(context.Context) error { return nil }
+	if err := untilOneFails(context.Background(), []func(context.Context) error{fine, fine}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestStops(t *testing.T) {
+	near := func(got, want float64) bool { return math.Abs(got-want) < 0.4 }
+	beats := make([]beat, 2)
+	told := 0
+	finish := watchForStops("no such disk", beats, func(Stop) { told++ })
+	pause := func(d time.Duration, client int) {
+		time.Sleep(d)
+		beats[client].now(time.Now())
+	}
+	pause(100*time.Millisecond, 0)
+	pause(600*time.Millisecond, 1) // too short to count
+	pause(600*time.Millisecond, 0) // the first client waited 1.2 s, but the second one got an answer meanwhile
+	pause(1500*time.Millisecond, 1)
+	time.Sleep(1200 * time.Millisecond) // it ends while nobody gets an answer
+	found := finish()
+	if len(found) != 2 || told != 2 || !near(found[0].Seconds, 1.5) || !near(found[1].Seconds, 1.2) || found[0].Disk != nil {
+		t.Fatalf("found %v, and told of %d", found, told)
+	}
+	busy := diskCounters{time.Unix(100, 0), 0, 0, 0}.until(diskCounters{time.Unix(102, 0), 4e6, 8e6, time.Second})
+	if *busy != (DiskUse{0.5, 2e6, 4e6}) {
+		t.Fatalf("the disk's figures are %v", *busy)
 	}
 }

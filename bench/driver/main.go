@@ -109,7 +109,7 @@ func run(command string, args []string) error {
 	if err != nil {
 		return err
 	}
-	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1]})
+	d, err := openDB(ctx, *db, Config{DataDir: *data, PoolDir: *pool, Settings: *settings, Options: opts, Clients: counts[len(counts)-1], Disk: *disk})
 	if err != nil {
 		return err
 	}
@@ -135,7 +135,13 @@ func run(command string, args []string) error {
 		}
 		return fmt.Errorf("not ready: %w", err)
 	case "load":
-		return d.Load(ctx, *csv)
+		if err := d.Load(ctx, *csv); err != nil {
+			return err
+		}
+		if d, ok := d.(interface{ LoadStops() []Stop }); ok {
+			return printJSON(map[string]any{"stops": d.LoadStops()})
+		}
+		return nil
 	case "totals", "changes":
 		count := d.Totals
 		if command == "changes" {
@@ -248,16 +254,15 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 	if _, err := b.connect(ctx, slices.Max(counts)); err != nil {
 		return err
 	}
-	settling := map[string][]Stretch{}
+	settling, stops := map[string][]Stretch{}, map[string][]Stop{}
 	var mem runtime.MemStats
 	runtime.GC()
 	runtime.ReadMemStats(&mem) // the questions and answers are nearly all of this
 	for _, w := range workloads {
-		s, err := b.settle(ctx, w, slices.Max(counts), secs(settleFor)) // the most clients warm it up the fastest
-		if err != nil {
+		var err error
+		if settling[w], stops[w], err = b.settle(ctx, w, slices.Max(counts), secs(settleFor)); err != nil { // the most clients warm it up the fastest
 			return fmt.Errorf("settling %s: %w", w, err)
 		}
-		settling[w] = s
 	}
 	runtime.GC()
 	stdin := bufio.NewReader(os.Stdin)
@@ -291,7 +296,7 @@ func timeAll(ctx context.Context, b *Bench, workloads []string, counts []int, re
 			if err != nil {
 				return fmt.Errorf("%s with %d clients: %w", w, n, err)
 			}
-			m.Settling, m.PoolBytes, m.Flush = settling[w], int64(mem.HeapAlloc), flush
+			m.Settling, m.SettlingStops, m.PoolBytes, m.Flush = settling[w], stops[w], int64(mem.HeapAlloc), flush
 			results = append(results, m)
 			fmt.Printf("RESULT %s %d clients: %.0f/s, p50 %.0f us, p99 %.0f us, wrong %d, errors %d\n", w, n, median(m.Repeats), m.P50, m.P99, m.Wrong, m.Errors)
 			if m.StoppedEarly {

@@ -584,13 +584,31 @@ class Bench:
         try:
             why = self.one_question(db)
         except (Exception, SystemExit) as e:
-            say(f"{self.size}, {db['name']}: this server doesn't work here at all, so what's loaded stays as it is. It {trouble_of(e).kind}. {trouble_of(e).why}")
-            return True
+            # A server that refuses another format may not start at all. One that can't start with nothing in it either is broken, and could load nothing.
+            t, broken = trouble_of(e), self.why_not_even_empty(db)
+            if broken:
+                say(f"{self.size}, {db['name']}: this server doesn't work here at all, so what's loaded stays as it is. With nothing in it, it {broken.kind}. {broken.why}")
+                return True
+            why = f"it {t.kind}. {t.why}. With nothing in it, it does start"
         if why:
             say(f"{self.size}, {db['name']}: this server can't use what's loaded, so it has to be loaded again: {why}")
             return False
         write_json(self.done("load", db["name"]), kept | {"read_by": [*filter(None, by), made["id"]]})
         return True
+
+    def why_not_even_empty(self, db):
+        """Start this server with nothing in it. Returns the trouble, if there's any."""
+        data = os.path.join(self.home, db["name"], f"empty-{os.getpid()}")
+        self.remove(data)
+        os.makedirs(data)
+        try:
+            self.prepare(db, data)
+            with self.server(db, data, self.args.quiet_cores):
+                return None
+        except (Exception, SystemExit) as e:
+            return trouble_of(e)
+        finally:
+            self.remove(data)
 
     def one_question(self, db):
         """Ask the shortest question we have an answer for. Returns what's wrong with the answer, if anything is."""
@@ -610,7 +628,29 @@ class Bench:
         self.remove(data)
         os.makedirs(data)
         plain = self.plain_csv() if db.get("plain_csv") else None
-        # Loading isn't timed, so it may use more memory and cores than the measurements do.
+        self.prepare(db, data)
+        if plain:
+            shutil.rmtree(plain)
+        if db.get("embedded"):
+            said = self.drive(db, "load", "-csv", "/csv", "-disk", self.disk, data=data, cores=self.args.work_cores, memory=5 << 30)
+            got = json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores))
+        else:
+            with self.server_for_loading(db, data):
+                said = self.drive(db, "load", "-csv", self.csv, "-disk", self.disk, cores=self.args.work_cores)
+                got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
+        want = read_json(os.path.join(self.pool, "totals.json"))
+        if got != want:
+            off = {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
+            raise Trouble("has the wrong rows", f"totals after loading are off by {off}")
+        size = folder_size(data)
+        logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
+        took = time.time() - began
+        say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
+        found = json.loads(said) if (said or "").strip() else {}  # some say when the server stopped answering for a while
+        self.mark("load", db, result={"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got, "program": self.program_made(db)} | found)
+
+    def prepare(self, db, data):
+        """What a new folder needs before its server can start. Loading isn't timed, so it may use more memory and cores than the measurements do."""
         for step in db.get("prepare") or []:
             c = self.docker_args(db, data, self.args.work_cores, 5 << 30) + ["--rm", "--cpus", "8", "-v", f"{self.csv}:/csv:ro"]
             c[c.index("--name") + 1] += f"-prepare-{self.size}"
@@ -627,24 +667,6 @@ class Bench:
                 said = text_of(log)[-3000:]
                 print(said, file=sys.stderr)
                 raise Trouble("never started", f"preparing it failed with exit code {code}. The last it said: {(said.strip().splitlines() or ['nothing'])[-1][:200]}")
-        if plain:
-            shutil.rmtree(plain)
-        if db.get("embedded"):
-            self.drive(db, "load", "-csv", "/csv", data=data, cores=self.args.work_cores, memory=5 << 30)
-            got = json.loads(self.drive(db, "totals", data=data, cores=self.args.work_cores))
-        else:
-            with self.server_for_loading(db, data):
-                self.drive(db, "load", "-csv", self.csv, cores=self.args.work_cores)
-                got = json.loads(self.drive(db, "totals", cores=self.args.work_cores))
-        want = read_json(os.path.join(self.pool, "totals.json"))
-        if got != want:
-            off = {k: got.get(k, 0) - want.get(k, 0) for k in sorted({*got, *want}) if got.get(k, 0) != want.get(k, 0)}
-            raise Trouble("has the wrong rows", f"totals after loading are off by {off}")
-        size = folder_size(data)
-        logs = sum(folder_size(found) for p in db.get("log_dirs") or [] for found in glob.glob(os.path.join(glob.escape(data), p)))
-        took = time.time() - began
-        say(f"{db['name']}: loaded in {took:.0f} s, {size / 1e9:.2f} GB, of which {logs / 1e9:.2f} GB is its log. Totals agree with the CSV")
-        self.mark("load", db, result={"seconds": round(took), "bytes": size, "log_bytes": logs, "totals": got, "program": self.program_made(db)})
 
     @contextlib.contextmanager
     def server_for_loading(self, db, data):
@@ -1192,14 +1214,14 @@ def real_databases(args):
     return args.db or ",".join(d["name"] for d in Bench(args).databases(only_real=True))
 
 
-def do_all(args, sizes):
+def do_all(args, sizes, timing=True):
     """Everything, from an empty folder to a results page. Steps that are already done are skipped, and one that fails doesn't stop the others.
-    Returns whether all of it worked."""
+    Without `timing` it's all that doesn't need a quiet machine, and a whole run finds that done. Returns whether all of it worked."""
     state = {"started": now().isoformat(timespec="seconds"), "finished": None, "failed": []}
     path = os.path.join(Bench(argparse.Namespace(**vars(args) | {"size": sizes[0]})).results, "all.json")
     write_json(path, state)
     do(args, "build", sizes[0])
-    say(estimate(args, sizes))
+    say(estimate(args, sizes, timing))
     say(room_on_disk(args, sizes))
     plan = []
     # tiny goes first. It has the cases that would catch a slightly wrong query, and planting mistakes proves that the checks work.
@@ -1207,7 +1229,8 @@ def do_all(args, sizes):
     for size in dict.fromkeys(["tiny", *sizes]):
         plan += [(size, step) for step in ("gen", "answers", "load", "check")]
         plan += [("tiny", "plant")] if size == "tiny" else []
-        plan += [(size, "safety"), (size, "time")] if size in sizes else []
+        plan += [(size, "safety")] if size in sizes else []
+        plan += [(size, "time")] if size in sizes and timing else []
     useless = set()  # sizes with no data or no answers, where nothing else can be done
     with heartbeat() as beat:
         for n, (size, step) in enumerate(plan, 1):
@@ -1275,7 +1298,7 @@ def usual_seconds(size, step, name):
     return took.get(name, took.get("any", 15)) if isinstance(took, dict) else took
 
 
-def estimate(args, sizes):
+def estimate(args, sizes, with_timing=True):
     """About how long `all` takes for what isn't done yet, from what each step really took."""
     preset, total, parts = PRESETS[args.preset], 0, []
     for size in dict.fromkeys(["tiny", *sizes]):
@@ -1288,7 +1311,7 @@ def estimate(args, sizes):
         for step in ("load", "check", "plant" if size == "tiny" else "safety"):
             took = [usual_seconds(size, step, db["name"]) for db in dbs if todo(step, db)]
             steps += max(took, default=0) if step == "plant" else sum(took)
-        if size in sizes:
+        if size in sizes and with_timing:
             for turn in b.turns() if have else Bench(argparse.Namespace(**vars(b.args) | {"again": True})).turns():
                 timing += s["start"] + s["finish"] + max(len(ws) for _, ws in turn) * min(s["settle"], args.settle or preset["settle"])
                 timing += sum(len(ws) for _, ws in turn) * b.workload_seconds()
@@ -2012,7 +2035,7 @@ def render(folder, spec, now):
         for what, have in (("Answers", raw_checks), ("Flushes", safety)):
             if missing := [n for n in names if n not in have]:
                 out += [f"**{what} not checked on this size:** {', '.join(missing)}.", ""]
-        out += memory_table(files)
+        out += memory_table(files) + stops_table(files, loads)
         clones = os.path.join(raw, "clone-test.json")
         if os.path.exists(clones):
             out += clone_table(read_json(clones))
@@ -2141,6 +2164,30 @@ def memory_table(files):
     return [*out, "", "Reaching the cap is normal for a database that leaves its files to Linux. Linux then drops the ones that were read longest ago.", ""]
 
 
+def stops_table(files, loads):
+    """Every time that no client got an answer for a while. An average hides these, and the people who are waiting don't get an average."""
+    found = [(name, "loading", "", s) for name, v in loads.items() for s in v.get("stops") or []]
+    for f in files:
+        for i, m in enumerate(f["measurements"]):
+            # Settling comes once, before the first measurement. One client that asks something slow isn't a stop.
+            for doing, stops in ((f"{f['workload']}, warming up", (m.get("settling_stops") or []) if i == 0 else []), (f["workload"], m.get("stops") or [])):
+                found += [(f["label"], doing, f"{m['clients']}" if doing == f["workload"] else "", s) for s in stops if s["seconds"] * 1e6 >= 10 * (m.get("p50_us") or 0)]
+    if not found:
+        return []
+    groups = {}
+    for name, doing, clients, s in found:
+        groups.setdefault((name, doing, clients), []).append(s)
+    out = ["**Stops: when no client got an answer for a second or more.** The speeds and times on this page include them, apart from loading and warming up.", "",
+           "| Database | Doing | Clients | Stops | Longest | It began, in UTC | Disk busy meanwhile | Disk writes meanwhile |",
+           "| --- | --- | ---: | ---: | ---: | --- | ---: | ---: |"]
+    for (name, doing, clients), stops in groups.items():
+        worst = max(stops, key=lambda s: s["seconds"])
+        disk = worst.get("disk")
+        out.append(f"| {name} | {doing} | {clients} | {len(stops)} | {worst['seconds']:.1f} s | {worst['began'][:19].replace('T', ' ')} | "
+                   + (f"{100 * disk['busy']:.0f}% | {disk['write_bytes_per_second'] / 1e6:.0f} MB/s |" if disk else "- | - |"))
+    return [*out, "", "The disk's figures are for the longest stop, and count everything on that disk. Each stop is in the raw results.", ""]
+
+
 def clone_table(speeds):
     out = ["Each write workload starts from a new copy of the loaded database: a full copy on small, and a clone on large, where a full copy "
            "takes too long. This is how much that matters. Each figure is the median of every repeat, and the two took turns, on cores that "
@@ -2194,7 +2241,7 @@ def compare(a, b):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    steps = ["all", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "compare"]
+    steps = ["all", "prepare", "build", "gen", "answers", "load", "check", "safety", "clone-test", "plant", "time", "report", "compare"]
     p.add_argument("step", choices=steps)
     p.add_argument("folders", nargs="*", help="for compare: two results folders")
     p.add_argument("--size", help="tiny, small or large, or several with commas. The usual is small, and small,large for all")
@@ -2240,7 +2287,7 @@ def main():
         return
     if a.folders:
         p.error("only compare takes folders")
-    sizes = (a.size or ("small,large" if a.step == "all" else "small")).split(",")
+    sizes = (a.size or ("small,large" if a.step in ("all", "prepare") else "small")).split(",")
     a.size = sizes[0]
     if not set(sizes) <= set(SIZES):
         p.error(f"--size takes {', '.join(SIZES)}")
@@ -2249,9 +2296,9 @@ def main():
     os.environ["PORT_SHIFT"] = str(a.port_shift)  # for the driver
     os.makedirs(a.work, exist_ok=True)
     atexit.register(clean_up)
-    claimed = None if a.step == "report" else claim(a.work, a.step == "all")  # noqa: F841, it's let go when this ends
-    if a.step == "all":
-        if not do_all(a, sizes):
+    claimed = None if a.step == "report" else claim(a.work, a.step in ("all", "prepare"))  # noqa: F841, it's let go when this ends
+    if a.step in ("all", "prepare"):
+        if not do_all(a, sizes, timing=a.step == "all"):
             sys.exit(1)
     else:
         for size in sizes[:1] if a.step in ("build", "report") else sizes:

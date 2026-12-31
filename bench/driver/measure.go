@@ -66,8 +66,11 @@ type Measurement struct {
 	Wrong        int64    `json:"wrong"`
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
-	ClientLimit  int      `json:"client_cores_allowed"`
-	PoolBytes    int64    `json:"client_pool_bytes"` // the client's own memory, before it asked anything
+	// When no client got an answer for a second or more, in the repeats that count and while settling.
+	Stops         []Stop `json:"stops,omitempty"`
+	SettlingStops []Stop `json:"settling_stops,omitempty"`
+	ClientLimit   int    `json:"client_cores_allowed"`
+	PoolBytes     int64  `json:"client_pool_bytes"` // the client's own memory, before it asked anything
 	// Warming up, before the lock was taken.
 	Settling []Stretch `json:"settling"`
 	// One small write and flush on this disk, just before a workload that writes was timed.
@@ -277,6 +280,13 @@ type tally struct {
 	none                    bool
 }
 
+// seen is what one burst found out.
+type seen struct {
+	tallies []tally
+	start   time.Time
+	stops   []Stop
+}
+
 func (t *tally) example(s string) {
 	if len(t.examples) < 3 {
 		t.examples = append(t.examples, s)
@@ -298,11 +308,11 @@ func (b *Bench) stillThere(ctx context.Context) string {
 	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds())
 }
 
-// burst runs one workload with n clients for a while, and returns what each saw.
-func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) ([]tally, time.Time, error) {
+// burst runs one workload with n clients for a while, and returns what each saw, and when none of them saw anything.
+func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) (*seen, error) {
 	clients, err := b.connect(ctx, n)
 	if err != nil {
-		return nil, time.Time{}, err
+		return nil, err
 	}
 	b.seed++
 	limited := slowKind(workload)
@@ -322,6 +332,8 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		os.Exit(exitHung)
 	})
 	defer watchdog.Stop()
+	beats := make([]beat, n)
+	stops := watchForStops(b.meter.disk, beats, nil)
 	start := time.Now()
 	end := start.Add(length)
 	for i := range n {
@@ -345,6 +357,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 				}
 				switch {
 				case err == nil:
+					beats[i].now(after)
 					t.took.add(after.Sub(before))
 					if wrong != "" {
 						t.wrong++
@@ -376,10 +389,11 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 		})
 	}
 	wg.Wait()
+	found := &seen{tallies, start, stops()}
 	if e := fatal.Load(); e != nil {
-		return nil, start, fmt.Errorf("reconnecting: %w", *e)
+		return nil, fmt.Errorf("reconnecting: %w", *e)
 	}
-	return tallies, start, nil
+	return found, nil
 }
 
 // Stretch is a few seconds of settling, and what each request cost. Speed alone can't show whether a database is warm, because
@@ -398,17 +412,17 @@ const (
 )
 
 // settle runs a workload until each request costs the same as before, or until most.
-func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) ([]Stretch, error) {
-	var out []Stretch
+func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (out []Stretch, stops []Stop, err error) {
 	began := time.Now()
 	from, requests, seconds := b.meter.now(), int64(0), 0.0
 	for {
-		ts, start, err := b.burst(ctx, workload, n, time.Second)
+		s, err := b.burst(ctx, workload, n, time.Second)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		last, none := start, false
-		for _, t := range ts {
+		stops = append(stops, s.stops...)
+		last, none := s.start, false
+		for _, t := range s.tallies {
 			requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
@@ -421,7 +435,7 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			}
 			none = none || t.none
 		}
-		seconds += last.Sub(start).Seconds()
+		seconds += last.Sub(s.start).Seconds()
 		now := b.meter.now()
 		cpu := now.server - from.server
 		if b.meter.embedded || b.meter.cgroup == "" { // the database is in this program, or there isn't one
@@ -434,7 +448,7 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 			from, requests, seconds = now, 0, 0
 		}
 		if over || level(out) {
-			return out, nil
+			return out, stops, nil
 		}
 	}
 }
@@ -462,12 +476,12 @@ func level(s []Stretch) bool {
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores}
-	ts, _, err := b.burst(ctx, workload, n, warm)
+	warming, err := b.burst(ctx, workload, n, warm)
 	if err != nil {
 		return nil, err
 	}
 	// Nothing here is timed, but a failure still matters. It can leave a write with an unknown outcome.
-	for _, t := range ts {
+	for _, t := range warming.tallies {
 		for _, e := range t.examples {
 			if strings.HasPrefix(e, "error") {
 				fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
@@ -479,11 +493,12 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		retries, refused := b.db.Retries(), b.ledger.Refused
 		before := b.meter.now()
 		watch := watchForFreezes()
-		ts, start, err := b.burst(ctx, workload, n, length)
+		s, err := b.burst(ctx, workload, n, length)
 		frozen := watch.stop()
 		if err != nil {
 			return nil, err
 		}
+		ts, start := s.tallies, s.start
 		after := b.meter.now()
 		last := start
 		r := Repeat{Load1: load1(), FrozenSeconds: frozen}
@@ -532,7 +547,7 @@ func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, wa
 		for _, t := range ts {
 			all.merge(t.took)
 		}
-		m.Repeats = append(m.Repeats, r)
+		m.Repeats, m.Stops = append(m.Repeats, r), append(m.Stops, s.stops...)
 		m.Requests += r.Requests
 		m.Retries += b.db.Retries() - retries
 		m.Refused += b.ledger.Refused - refused

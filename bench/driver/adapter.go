@@ -107,6 +107,7 @@ type Config struct {
 	Clients  int
 	Settings string // bench/settings
 	Options  map[string]string
+	Disk     string // major:minor of the disk that the database is on, to see how busy it was when the server stopped answering
 }
 
 // Step is a command run in a throwaway container, before the server starts.

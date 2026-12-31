@@ -132,9 +132,14 @@ type plantedClient struct {
 	p *plantedDB
 }
 
-// now is true once every so many calls, for the mistake it's asked about.
+// now is true once every so many calls, for the mistake it's asked about. It's also true for the 10th call. A slow server may not
+// get to the 200th, and then there'd be no mistake to notice.
 func (c *plantedClient) now(name string, every int64) bool {
-	return c.p.name == name && c.p.n.Add(1)%every == 0
+	if c.p.name != name {
+		return false
+	}
+	n := c.p.n.Add(1)
+	return n == 10 || n%every == 0
 }
 
 func (c *plantedClient) OrderByID(ctx context.Context, id int64) (Order, bool, error) {

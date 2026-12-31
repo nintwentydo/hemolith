@@ -52,6 +52,7 @@ type hemolithDB struct {
 	queries   map[string]string
 	login     string
 	loadBatch int
+	loadStops []Stop
 }
 
 func openHemolith(_ context.Context, c Config) (DB, error) {
@@ -318,6 +319,10 @@ func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
 // It loads 1.6 times as fast as with 250. A request can have 10,000 parameters at most, so 4,000 rows don't fit.
 const usualLoadBatch = 1000
 
+// Loading and adding everything up may take the longest that the server allows for one request, in milliseconds. Its usual 30 seconds
+// wasn't enough: while its log was being cleared on a busy disk, no write finished for 41 seconds. What gets timed keeps the usual limit.
+const longestRequest = 600_000
+
 type hemolithTable struct {
 	file, insert string
 	ids          []int // which CSV columns are IDs
@@ -348,26 +353,48 @@ func (d *hemolithDB) Load(ctx context.Context, csvDir string) error {
 	if _, err := c.ask(ctx, hemolithRequest{Query: string(schema)}); err != nil {
 		return err
 	}
+	const most = 3 // tables in a group
+	beats := make([]beat, most*loadersEach)
+	stops := watchForStops(d.cfg.Disk, beats, func(s Stop) { fmt.Fprintf(os.Stderr, "  STOP: %s\n", s) })
+	defer func() { d.loadStops = stops() }()
 	for _, group := range hemolithTables {
-		var wg sync.WaitGroup
-		errs := make(chan error, len(group))
-		for _, t := range group {
-			wg.Go(func() { errs <- d.loadTable(ctx, csvDir, t) })
+		jobs := make([]func(context.Context) error, len(group))
+		for i, t := range group {
+			jobs[i] = func(ctx context.Context) error {
+				return d.loadTable(ctx, csvDir, t, beats[i*loadersEach:][:loadersEach])
+			}
 		}
-		wg.Wait()
-		close(errs)
-		var all []error
-		for e := range errs {
-			all = append(all, e)
-		}
-		if err := errors.Join(all...); err != nil {
+		if err := untilOneFails(ctx, jobs); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTable) error {
+// loadersEach is how many connections load one table.
+const loadersEach = 4
+
+// LoadStops says when no table got a row in for a second or more.
+func (d *hemolithDB) LoadStops() []Stop { return append([]Stop{}, d.loadStops...) }
+
+// untilOneFails does all of these side by side, stops the rest as soon as one fails, and returns why that one did. On the large data
+// the others can have an hour to go, and what they load by then is no use to anyone.
+func untilOneFails(ctx context.Context, jobs []func(context.Context) error) error {
+	ctx, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	var wg sync.WaitGroup
+	for _, job := range jobs {
+		wg.Go(func() {
+			if err := job(ctx); err != nil {
+				stop(err) // only the first one counts
+			}
+		})
+	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTable, beats []beat) error {
 	began := time.Now()
 	parts := strings.Split(t.insert, "$")
 	width := len(parts) - 1
@@ -394,13 +421,13 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 	}
 
 	batches := make(chan values, 8)
-	errs := make(chan error, 5)
+	errs := make(chan error, len(beats)+1)
 	ctx, stop := context.WithCancel(ctx)
 	defer stop()
 	var wg sync.WaitGroup
 	var heard answers
 	defer heard.watch("loading " + t.file)()
-	for range 4 {
+	for i := range beats {
 		wg.Go(func() {
 			c := d.client()
 			defer c.Close()
@@ -409,12 +436,13 @@ func (d *hemolithDB) loadTable(ctx context.Context, csvDir string, t hemolithTab
 				if len(v) < len(names) {
 					q = text(len(v) / width)
 				}
-				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v}); err != nil {
+				if _, err := c.ask(ctx, hemolithRequest{Query: q, Parameters: v, TimeLimit: longestRequest}); err != nil {
 					errs <- fmt.Errorf("%s: %w", t.file, err)
 					stop()
 					return
 				}
 				heard.came()
+				beats[i].now(time.Now())
 			}
 		})
 	}
@@ -493,7 +521,7 @@ func (d *hemolithDB) count(ctx context.Context, changes bool) (map[string]int64,
 		if failed != nil {
 			return
 		}
-		if err := c.eachRowOf(ctx, hemolithRequest{Query: query, TimeLimit: 600_000}, row); err != nil {
+		if err := c.eachRowOf(ctx, hemolithRequest{Query: query, TimeLimit: longestRequest}, row); err != nil {
 			failed = fmt.Errorf("%s: %w", query, err)
 		}
 	}

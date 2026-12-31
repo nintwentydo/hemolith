@@ -627,7 +627,8 @@ class Failures(unittest.TestCase):
             return one_question
 
         b.mark("load", db, result={"program": {"id": "old"}})
-        b.one_question = answer(bench.Trouble("never started", "exit code 1"))  # it can't load anything either, so don't lose what's there
+        b.one_question = answer(bench.Trouble("never started", "exit code 1"))
+        b.why_not_even_empty = lambda db: bench.Trouble("never started", "exit code 2")  # it can't load anything either, so don't lose what's there
         b.load()
         self.assertEqual((loaded, asked), ([], ["a"]))
         b.one_question = answer(None)
@@ -641,6 +642,11 @@ class Failures(unittest.TestCase):
         self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
         b.load()
         self.assertEqual((loaded, asked), (["a"], ["a"] * 3))
+        b.mark("load", db, result={"program": {"id": "old"}})
+        b.one_question = answer(bench.Trouble("never started", "this file is in format 1"))  # it won't start with these files, but it does with none
+        b.why_not_even_empty = lambda db: None
+        b.load()
+        self.assertEqual((loaded, asked), (["a"] * 2, ["a"] * 4))
 
     def test_a_whole_run_has_its_folder_to_itself(self):
         one = bench.claim(self.dir, False)
@@ -745,6 +751,19 @@ class Failures(unittest.TestCase):
         self.assertTrue(state["finished"])
         self.assertEqual(self.failure("gen")["why"], "OSError: no space left")
 
+    def test_preparing_is_everything_but_timing(self):
+        def steps(timing):
+            done, b = [], self.bench()
+            with unittest.mock.patch.object(bench, "do", lambda args, step, size, part=None: done.append((step, size))), \
+                    unittest.mock.patch.object(bench, "estimate", lambda *_: ""), unittest.mock.patch.object(bench, "room_on_disk", lambda *_: ""), \
+                    unittest.mock.patch.object(bench.Bench, "spec", b.spec):
+                self.assertTrue(bench.do_all(b.args, ["small", "large"], timing))
+            return [d for d in done if d[0] != "report"]
+
+        whole = steps(True)
+        self.assertEqual([d for d in whole if d[0] == "time"], [("time", "small"), ("time", "large")])
+        self.assertEqual(steps(False), [d for d in whole if d[0] != "time"])
+
     def test_a_command_that_never_ends_is_stopped(self):
         b = self.bench()
         with unittest.mock.patch.dict(bench.MOST_MINUTES, {"totals": (0, 0.01, 0)}), self.assertRaises(bench.Trouble) as e:
@@ -811,6 +830,23 @@ class Page(unittest.TestCase):
     def page(self):
         now = {db: {"image": "i", "loading": "l", "settings": "s", "client": "c"} for db in "ab"}
         return bench.render(self.dir, self.spec, now)
+
+    def test_stops_are_on_the_page(self):
+        self.assertNotIn("Stops:", self.page())
+        disk = {"busy": 0.97, "read_bytes_per_second": 0, "write_bytes_per_second": 1.5e8}
+        stop = lambda seconds, **more: {"began": "2026-12-31T03:26:10.6Z", "seconds": seconds} | more
+        one = self.measured("a", "insert_order") | {"p50_us": 2000, "stops": [stop(1.2), stop(41.2, disk=disk), stop(3)], "settling_stops": [stop(5)]}
+        self.timed("a", "insert_order", measurements=[one, one | {"clients": 8, "stops": []}])  # settling came once, before both
+        # Each request here takes 2 s, so there's nothing odd about a second without an answer.
+        self.timed("b", "order_by_id", measurements=[self.measured("b", "order_by_id") | {"p50_us": 2e6, "stops": [stop(2.1)]}])
+        bench.write_json(self.path("small", "load-a.json"), {"seconds": 9, "bytes": 1, "log_bytes": 0, "program": self.program("a"), "stops": [stop(12)]})
+        rows = [line for line in self.page().splitlines() if "2026-12-31 03:26:10" in line]
+        self.assertEqual(rows, ["| a | loading |  | 1 | 12.0 s | 2026-12-31 03:26:10 | - | - |",
+                                "| A | insert_order, warming up |  | 1 | 5.0 s | 2026-12-31 03:26:10 | - | - |",
+                                "| A | insert_order | 1 | 3 | 41.2 s | 2026-12-31 03:26:10 | 97% | 150 MB/s |"])
+
+    def measured(self, db, workload):
+        return bench.read_json(self.path("small", f"time-{db}-{workload}.json"))["measurements"][0]
 
     def row(self, workload):
         """What the first table shows for A and then for B."""

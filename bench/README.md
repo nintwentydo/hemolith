@@ -25,12 +25,16 @@ python3 bench/bench.py compare RESULTS_FOLDER ANOTHER_FOLDER
 checks work. Then it takes one size at a time: it makes the data, loads it, checks every answer, counts flushes and times everything. It writes the
 results page again after each step.
 
+`prepare` is the same without the timing. Nothing in it needs a quiet machine, so it can run in the day, and `all` finds it done in the night. Give
+both the same folders and options.
+
 Each step also runs alone: `build`, `gen`, `answers`, `load`, `check`, `safety`, `clone-test`, `plant`, `time` and `report`. Finished steps are
 skipped, so an interrupted run picks up where it stopped. A step runs again if something it rests on has changed, such as the data, the settings,
 the preset or Hemolith's server, and it says what changed. It doesn't notice changes to the client's own code, so use `--again` after those. `--help` lists the rest, such as folders and cores.
 
 **A new Hemolith server doesn't load its data again.** It's checked and timed again, but with the files that an older one loaded, and the results say
-which build that was. `load` asks a new server one question first. If it can't read the files, because their format has changed, they're loaded again.
+which build that was. `load` asks a new server one question first. If it can't use the files, because their format has changed, they're loaded again.
+A server that doesn't start even with nothing in it is broken, so then the files stay.
 
 **To see that everything works,** `all --size tiny --preset try` does every step in minutes. Its page starts by saying that nobody should
 use its figures.
@@ -117,6 +121,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
   processor time. It gets up to 4 minutes in all, and `delete_order` stops once a quarter of the orders are gone. If requests were still getting cheaper
   at the end, the result says so.
 - **Never more than three settling at once,** each on its own cores.
+- **Stops are shown.** When no client gets an answer for a second or more, the results say when, for how long, and how busy the disk was. An average
+  would hide it.
 - **IDs are whole numbers**, because that's what an expert would pick for these three. Hemolith's IDs are UUIDv7, so its adapter makes one from each number.
 
 ### Differences you should know about
