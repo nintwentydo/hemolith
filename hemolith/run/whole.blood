@@ -27,7 +27,7 @@ pub fn table_rules(known: view Structure, table: u32) -> TableRules from { known
     let c = new_checker(false)
     c.effort_left = NO_LIMIT
     let planned = try table_plan(mut c, Asked { request, text: [], everything: known.schema, hidden: [], may_restructure: true, params, now: 0 }, t)
-    let result: Result<(Vec<Step>, Option<hemolith.schema.Schema>), Stop> = match planned { .Ok(_) => .Ok(([], .None)), .Err(why) => .Err(why) }
+    let result: Result<Statements, Stop> = match planned { .Ok(_) => .Ok(Statements { steps: [], quicker: [], next: .None }), .Err(why) => .Err(why) }
     TableRules { ready: make_ready(move c, move result, known, false)?, has_any: !t.checks.is_empty() }
 }
 

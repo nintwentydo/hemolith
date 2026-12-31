@@ -754,6 +754,39 @@ class Page(unittest.TestCase):
         text, _ = bench.page(a_run(100), a_run(200))
         self.assertIn("**Careful: the machine or the client isn't as it was.** The other databases haven't changed, and there was postgres order_by_id with 1 client -50%", text)
 
+    def feeds(self, speed, *ways):
+        """A run that also asked for friend_feed. Beside every figure of Hemolith's, also for other questions, its client says in which of these ways it asks for
+        that, or nothing about it. There's one for each number of clients."""
+        run = a_run(speed)
+        for db in run["wanted"]:
+            run["wanted"][db] = [*run["wanted"][db], "friend_feed"]
+            run["results"] += [measurement([speed], database=db, workload="friend_feed", clients=n) for n in run["clients"]]
+        for m in run["results"]:
+            way = ways[run["clients"].index(m["clients"])]
+            m["settings"] = {"saves writes": "always"} | ({"friend_feed": way} if way and m["database"] == "hemolith" else {})
+        return run
+
+    def test_a_question_that_was_asked_in_another_way_is_not_compared(self):
+        old, one, other = (None, None), ("one request",) * 2, ("the client picks",) * 2
+        for before, now, was, is_ in ((old, one, "nobody kept a note", "one request"), (one, old, "one request", "nobody kept a note"), (other, one, "the client picks", "one request")):
+            text, good = bench.page(self.feeds(150, *now), self.feeds(100, *before))
+            self.assertFalse(good)
+            self.assertEqual(text.count(f"- hemolith: friend_feed can't be compared, because it was asked in another way. Before: {was}. Now: {is_}\n"), 1, text)
+            self.assertEqual([r[1:5] for r in rows_of(text, "friend_feed")], [["100", "150", "–", ""]] * 2)
+            self.assertIn("Of 4 speeds, 2 are faster", text)  # those of the other two questions
+        text, good = bench.page(self.feeds(150, "one request", "the client picks"), self.feeds(100, *one))  # only one of its two figures
+        self.assertFalse(good)
+        self.assertEqual([r[3] for r in rows_of(text, "friend_feed")], ["+50%", "–"])
+
+    def test_everything_that_was_asked_in_the_same_way_is_compared(self):
+        for before, now in (((None, None), ("one request",) * 2), (("one request",) * 2,) * 2, ((None, None),) * 2):  # also when friend_feed isn't
+            text, good = bench.page(self.feeds(150, *now), self.feeds(100, *before))
+            self.assertEqual(good, before == now, text)
+            for name in ("order_by_id", "insert_order", *(["friend_feed"] if good else [])):
+                self.assertEqual([(r[3], r[7]) for r in rows_of(text, name)][:2], [("+50%", "+50%")] * 2, name)  # hemolith's and the other one's
+            self.assertEqual([r[7] for r in rows_of(text, "friend_feed")], ["+50%"] * 2)  # the other one never had two ways
+            self.assertEqual("can't be compared" in text, not good)
+
     def test_what_a_reader_has_to_know_is_beside_the_figure(self):
         run = a_run()
         run["results"][0]["notes"] = ["unsteady (99% spread)"]
@@ -846,6 +879,29 @@ class Runs(Quiet):
             self.assertTrue(all(len(ws) == 1 for ws in jobs if set(ws) & set(WRITES)), jobs)
             self.assertEqual([d[2] for d in self.did if d[:2] == ("check", db)], ["tiny", "small"])
         self.assertEqual((run["program"]["commit"], self.left.count("work")), ("0123456789abcdef", 0))
+
+    def test_it_can_wait_for_a_quiet_machine_before_it_times(self):
+        def sleep(seconds):
+            self.did.append(("waits",))
+            if len([d for d in self.did if d == ("waits",)]) == 3:
+                bench.write(os.path.join(self.dir, "run-0", "go"), "")
+
+        self.patch(bench.time, "sleep", sleep)
+        code, run, text = self.go("--wait")
+        self.assertEqual(code, 0, text)
+        did = [d[0] for d in self.did if isinstance(d, tuple)]
+        first = did.index("waits")
+        self.assertEqual(did[first:first + 4], ["waits"] * 3 + ["time"])
+        self.assertEqual({"load", "check", "count_flushes", "time"} & set(did[:first]), {"load", "check", "count_flushes"})
+        self.assertEqual(set(did[first + 3:]), {"time"})
+        self.assertIn("READY TO TIME. Failed steps so far: 0.", self.said.getvalue())
+
+        def broken(*_):
+            raise bench.Trouble("failed", "it's broken")
+
+        self.did.clear()
+        self.assertEqual(self.go("--wait", steps={"load": broken})[0], 1)  # there's nothing to time, so there's nothing to wait for
+        self.assertNotIn(("waits",), self.did)
 
     def test_no_turn_with_the_lock_is_too_long(self):
         for preset, size in (("again", "small"), ("final", "small"), ("again", "large")):

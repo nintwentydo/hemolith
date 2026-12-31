@@ -50,7 +50,8 @@ func init() {
 				"In a second pair, 256 MB saved 3.39 million and 4,096 MB saved 3.34 million. The disk was much busier during the first pair, so the " +
 				"two pairs can't be compared with each other.",
 			"It has no way to turn saving off, so the safety check can't be shown one that does.",
-			"`friend_feed` is one request for the 10 newest posts of each friend. The client then picks the 10 newest of them all, and that's in the time."},
+			"`friend_feed` is one request that gives the 10 posts. Until 31 December 2026 it asked for the 10 newest of each friend, and the client picked from " +
+				"those. So older figures for it can't be compared with newer ones."},
 	}, openHemolith)
 }
 
@@ -71,11 +72,11 @@ func openHemolith(_ context.Context, c Config) (DB, error) {
 		q[fmt.Sprintf("place_order_%d", items)] = placeOrderText(items)
 	}
 	switch c.Options["feed"] {
-	case "", "client": // the driver does the last step
-	case "plain":
-		q["friend_feed"] = q["friend_feed_plain"]
+	case "", "plain":
+	case "client": // the driver does the last step
+		q["friend_feed"] = q["friend_feed_each"]
 	default:
-		return nil, fmt.Errorf("feed is client or plain, not %q", c.Options["feed"])
+		return nil, fmt.Errorf("feed is plain or client, not %q", c.Options["feed"])
 	}
 	batch := usualLoadBatch
 	if text, given := c.Options["batch"]; given {
@@ -319,7 +320,12 @@ func (d *hemolithDB) Settings(ctx context.Context) (map[string]string, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status %d", resp.StatusCode)
 	}
-	return map[string]string{"saves writes": "always, before it answers"}, nil
+	// A workload's name here says in which way it was asked. bench.py only compares figures for it if that's the same.
+	feed := "one request that gives the 10 posts"
+	if d.cfg.Options["feed"] == "client" {
+		feed = "the client picks from the 10 newest of each friend"
+	}
+	return map[string]string{"saves writes": "always, before it answers", "friend_feed": feed}, nil
 }
 
 // Rows go in with ordinary requests, because Hemolith has no faster way yet. This many are in each, unless `--opt batch=` says otherwise.
@@ -759,7 +765,7 @@ func (c *hemolithClient) FilteredRoute(context.Context, int64, int64, int64) ([]
 func (c *hemolithClient) FriendFeed(ctx context.Context, person int64) ([]FeedItem, error) {
 	a, err := c.named(ctx, "friend_feed", values{"id": hemolithID(person)})
 	var out []FeedItem
-	if c.db.cfg.Options["feed"] == "plain" {
+	if c.db.cfg.Options["feed"] != "client" {
 		for _, r := range a.Rows {
 			var f FeedItem
 			if err == nil {

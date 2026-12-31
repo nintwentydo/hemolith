@@ -26,6 +26,7 @@ from pathlib import Path
 from real import WORKSPACE, Real, Refused, build
 
 sys.path.insert(0, str(WORKSPACE))
+from conformance import generate  # noqa: E402
 from conformance.reader import BadQuestion, add_tables  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
 from conformance.reference.check import Checker  # noqa: E402
@@ -37,6 +38,15 @@ from conformance.reference.structure import is_change  # noqa: E402
 # like any other code. `questions.py` says which questions they're in.
 NOT_YET = "no_text_indexes"
 MAKES_ONE = re.compile(r"\bcreate\s+text\s+index\b", re.I)
+
+
+class WithoutTextIndexes(generate.Maker):
+    """Random requests for this server. They still have vectors."""
+
+    def text_indexes(self, create):
+        return []
+
+
 READY = 3  # databases made ahead, because making one is slow on a busy disk
 
 

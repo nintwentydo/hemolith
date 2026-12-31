@@ -322,7 +322,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     if source_target(table.source) is .Some(target) {
         inside.push(target)
         // After a change, the row that a reference leads to might be gone, and then it's refused.
-        can_fail = can_fail || (c.changed && !(c.plan.nodes[target.to_u64()].op is .Row(_)))
+        if could_miss(mut c, target) { can_fail = true }
     }
     for i in 0..nodes.len() { inside.push(nodes[i]) }
     for i in 0..order.len() { inside.push(order[i].value) }
@@ -334,7 +334,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     }
     if reads != NOTHING && reads >= level { reads = NOTHING }
     if oldest_first { settle_ties(mut c, mut order, level, at) }
-    let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(c.plan, order, nodes, limit.is_some(), c.changed)
+    let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(mut c, order, nodes, limit.is_some())
     let can_stop = limit.is_some()
     for i in 0..nodes.len() { if c.plan.nodes[nodes[i].to_u64()].can_fail { can_stop = false } }
     let wanted = if work is .List { wanted_order(c.plan, order, [], level, can_stop, lazy) } else { any_order() }

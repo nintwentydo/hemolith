@@ -128,7 +128,7 @@ MISTAKES = [
     ("the highest row number is the lowest one", ROWS, (READS, ".Backwards, 1, 1) { key, _value => last", ".Forwards, 1, 1) { key, _value => last")),
     ("the highest row number isn't given once the request has changed the table", ROWS,
      (READS, "    let last: Option<u64> = .None\n    let is_bad", "    if d.work.changed.keys_view().any({ r => r.table == table }) { return .None }\n    let last: Option<u64> = .None\n    let is_bad")),
-    ("trees from the last moment are used again", ROWS, (OPEN, "                s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
+    ("trees from the last moment are used again", ROWS, (OPEN, "    s.desk.with { mut d => if d.len_linear() > 0 { d[0].forget_moment() } }\n", "")),
 
     # Keys and older rows
     ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),
