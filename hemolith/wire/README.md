@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up and every database can be used, as far as it knows. `{"status":"partly_up"}` if a database is still being opened, or something is wrong with a disk. The server's log usually says what. A disk that stops answering while a database is in use doesn't show here. Both have the HTTP status 200, because starting the server again wouldn't help. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 

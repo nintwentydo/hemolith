@@ -107,6 +107,7 @@ type Config struct {
 	Clients  int
 	Settings string // bench/settings
 	Options  map[string]string
+	Disk     string // major:minor of the disk that the database is on, to see how busy it was when the server stopped answering
 }
 
 // Step is a command run in a throwaway container, before the server starts.
@@ -128,17 +129,18 @@ type Spec struct {
 	Env        map[string]string `json:"env,omitempty"`
 	Prepare    []Step            `json:"prepare,omitempty"`
 	NeedsPool  bool              `json:"needs_pool,omitempty"`  // the server reads the expected answers
-	LogDirs    []string          `json:"log_dirs,omitempty"`    // under /data. These get real copies, not clones
+	LogDirs    []string          `json:"log_dirs,omitempty"`    // files or folders under /data, and `*` and `?` work. These get real copies, not clones
 	PlainCSV   bool              `json:"plain_csv,omitempty"`   // also wants the CSV files without their header line
 	UnsafeArgs []string          `json:"unsafe_args,omitempty"` // turns saving off, to prove the safety check notices
-	LoadFiles  []string          `json:"load_files,omitempty"`  // its settings files that shape the loaded data. Changing one means loading again
 	// For a server that's built from this repository: its package, which goes in the container as /program, and the file under /data
 	// that has the password. The driver gets that in BENCH_PASSWORD.
-	Program      string            `json:"program,omitempty"`
-	PasswordFile string            `json:"password_file,omitempty"`
-	Cannot       map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
-	Isolation    string            `json:"isolation"`
-	Notes        []string          `json:"notes,omitempty"`
+	Program      string `json:"program,omitempty"`
+	PasswordFile string `json:"password_file,omitempty"`
+	// Stopping leaves its log as it is, and starting goes through it and clears it. So after loading it's started once more.
+	StartClearsLog bool              `json:"start_clears_log,omitempty"`
+	Cannot         map[string]string `json:"cannot,omitempty"` // workloads it can't do yet, and why
+	Isolation      string            `json:"isolation"`
+	Notes          []string          `json:"notes,omitempty"`
 }
 
 type adapter struct {
