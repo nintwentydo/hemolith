@@ -1082,6 +1082,39 @@ class Failures(unittest.TestCase):
             b.within({"name": "a"}, "totals", ["sleep", "20"])
         self.assertEqual(e.exception.kind, "stopped answering")
 
+    def test_a_command_that_waits_for_the_disk_is_given_up(self):
+        for name, script in (("sync", "exec sleep 8"), ("docker", "sleep 8 & echo x; wait"), ("good", "echo out; echo err >&2; exit ${1:-0}")):
+            path = os.path.join(self.dir, name)
+            with open(path, "w") as f:
+                f.write(f"#!/bin/sh\n{script}\n")
+            os.chmod(path, 0o755)
+        source = os.path.join(self.dir, "source")
+        os.makedirs(source)
+        b, began, said, stuck = self.bench(work=self.dir), time.time(), io.StringIO(), []
+        kill = subprocess.Popen.kill  # one that waits for the disk doesn't end when it's killed
+        with unittest.mock.patch.dict(os.environ, {"PATH": self.dir + ":" + os.environ["PATH"]}), contextlib.redirect_stdout(said), \
+                unittest.mock.patch.dict(bench.MOST_SECONDS, {"sync": 0.3, "docker": 0.3}), unittest.mock.patch.object(subprocess.Popen, "kill", lambda p: stuck.append(p)):
+            with self.assertRaises(bench.Trouble) as e:  # before a timing
+                b.copy(source, os.path.join(self.dir, "timing"), [])
+            self.assertEqual(e.exception.kind, "wasn't tried")
+            self.assertIn("`sync -f` wasn't done after", e.exception.why)
+            with self.assertRaises(bench.Trouble) as e:  # its output stays open, because something it started has it too
+                bench.capture(["docker", "ps", "-a"], check=False)
+            self.assertIn("`docker ps` wasn't done after", e.exception.why)
+        self.assertLess(time.time() - began, 5)
+        self.assertEqual(len(stuck), 2)
+        for p in stuck:
+            kill(p)
+            p.wait()
+            for pipe in filter(None, (p.stdout, p.stderr)):
+                pipe.close()
+        self.assertEqual(said.getvalue().count("STUCK: "), 2)
+        good = os.path.join(self.dir, "good")
+        self.assertEqual(bench.capture([good]), "out\n")
+        self.assertEqual(bench.run([good, "3"], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode, 3)
+        with self.assertRaises(subprocess.CalledProcessError):
+            bench.capture([good, "3"])
+
     def test_a_driver_that_waits_for_ever_is_stopped(self):
         p = subprocess.Popen(["sleep", "20"], stdout=subprocess.PIPE, text=True)
         guard = bench.Guard(p, 0.2)

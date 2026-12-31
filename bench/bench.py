@@ -113,9 +113,30 @@ def now():
     return datetime.datetime.now(datetime.timezone.utc)
 
 
-def run(command, **kw):
-    kw.setdefault("check", True)
-    return subprocess.run(command, text=True, **kw)
+# The longest that a command may take, in seconds. On a quiet disk these need seconds, but Docker and `sync` wait for whatever else is being written.
+MOST_SECONDS = {"docker": 900, "sync": 600, "everything else": 3600}
+
+
+def run(command, check=True, capture_output=False, **kw):
+    """Run a command, but not for ever. `subprocess.run` can't do this: it waits for what it killed, and a command that waits for the disk can't be killed."""
+    if capture_output:
+        kw |= {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+    name = os.path.basename(command[0])
+    most = MOST_SECONDS["everything else" if name not in MOST_SECONDS or "build" in command[:2] else name]
+    p = subprocess.Popen(command, text=True, **kw)
+    try:
+        out, err = p.communicate(timeout=most)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        what = f"`{' '.join([name, *command[1:2]])}` wasn't done after {most / 60:.0f} minutes, so the disk or Docker is stuck"
+        say(f"STUCK: {what}")
+        raise Trouble("wasn't tried", what) from None
+    except BaseException:
+        p.kill()
+        raise
+    if check and p.returncode:
+        raise subprocess.CalledProcessError(p.returncode, command, out, err)
+    return subprocess.CompletedProcess(command, p.returncode, out, err)
 
 
 def capture(command, **kw):

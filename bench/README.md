@@ -58,7 +58,8 @@ use its figures.
 - **It ends with `ALL DONE`,** and with exit code 1 if anything failed or any result is void.
 - **One command says how it went:** `python3 bench/bench.py outcome --results FOLDER`. It says whether the run finished, then lists everything that failed
   and every void result, with the reason. Its exit code is 0 only if the run finished and all of it is right.
-- **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed.
+- **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed. If the disk or Docker is stuck, the log says `STUCK:`
+  after 10 or 15 minutes. What needed it counts as a failure and isn't timed, and the run goes on.
 - **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
 
 ### When something goes wrong
