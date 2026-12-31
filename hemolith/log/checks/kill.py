@@ -21,10 +21,10 @@ import tempfile
 import time
 import zlib
 
-BLOCK, HEADER = 4096, 80
+BLOCK, HEADER = 4096, 88
 # The checksum, then the magic number, version, kind and bytes used, then generation, index, safe blocks, the blocks in the
-# generation before, base, root and the ID of the database.
-HEAD = struct.Struct('<IIHHI6Q16s')
+# generation before, base, root, the ID of the database and the number of the opening.
+HEAD = struct.Struct('<IIHHI6Q16sQ')
 # The one in log_check/main.blood.
 DATABASE = bytes(range(1, 17))
 RECORD = struct.Struct('<IQq')
@@ -52,27 +52,29 @@ def read_root(folder):
     raw = open(folder + '/root', 'rb').read()
     best = None
     for at in (0, BLOCK):
-        piece = raw[at:at + 32]
-        if len(piece) == 32 and struct.unpack_from('<I', piece)[0] == zlib.crc32(piece[4:]):
-            root = struct.unpack('<QQQI', piece[4:])
+        piece = raw[at:at + 40]
+        if len(piece) == 40 and struct.unpack_from('<I', piece)[0] == zlib.crc32(piece[4:]):
+            root = struct.unpack('<QQQQI', piece[4:])
             best = max(best or root, root)
     return best
 
 
-def read_generation(folder, database, generation, base, newest_root):
+def read_generation(folder, database, generation, base, newest_root, opening):
     """The bytes of every record in one generation, up to the first block that isn't part of it, and how many blocks there are.
 
-    `base` is the number of the last record before it. Every whole block has to be from this database, whichever generation it's from."""
+    `base` is the number of the last record before it. Every whole block has to be from this database, whichever generation it's from. From the
+    newest root's generation on, it also has to be from the opening that saved that root."""
     raw = open(f'{folder}/log{generation % 2}', 'rb').read()
     joined, blocks, safe, befores = bytearray(), 0, 0, set()
     for at in range(0, len(raw), BLOCK):
         block = raw[at:at + BLOCK]
         if len(block) < BLOCK:
             break
-        crc, magic, version, kind, used, gen, index, safe_blocks, before, base_here, root, its = HEAD.unpack_from(block)
+        crc, magic, version, kind, used, gen, index, safe_blocks, before, base_here, root, its, its_opening = HEAD.unpack_from(block)
         if crc != zlib.crc32(block[4:]):
             break
         assert (magic, version, index, its) == (0x474C4D48, 2, at // BLOCK, database), 'a block has the wrong header'
+        assert gen < newest_root or its_opening == opening, 'a block goes with another copy of this database'
         if gen != generation:
             break
         assert (kind == 1 and 0 < used <= BLOCK - HEADER) or (kind == 2 and used == 0), 'a block is an unknown kind'
@@ -90,10 +92,10 @@ def read_generation(folder, database, generation, base, newest_root):
 def read_records(folder):
     """The root, and every whole record after it."""
     root = read_root(folder)
-    _, generation, number, _ = root
+    _, generation, number, opening, _ = root
     records, blocks = [], 0
     for g in (generation, generation + 1):
-        raw, more, befores = read_generation(folder, DATABASE, g, number, generation)
+        raw, more, befores = read_generation(folder, DATABASE, g, number, generation, opening)
         # The second one began when this many blocks of the first were flushed.
         assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
         blocks += more
@@ -151,7 +153,7 @@ def kill_again_and_again(program, parent, seed, kills):
             digests.append(zlib.crc32(struct.pack('<IQq', digests[-1], n, when) + body))
             counts['bytes'] += len(body)
             counts['big'] += len(body) > 900_000
-        assert root[3] == digests[root[2]], 'the root covers the wrong records'
+        assert root[4] == digests[root[2]], 'the root covers the wrong records'
         for n, when, body in records:
             digest = zlib.crc32(struct.pack('<IQq', digests[n - 1], n, when) + body)
             assert digest == digests[n], f'record {n} is wrong'

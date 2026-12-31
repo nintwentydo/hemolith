@@ -4,7 +4,7 @@
 namespace hemolith.log
 
 priv const BLOCK: u64 = 4096
-priv const HEADER: u64 = 80
+priv const HEADER: u64 = 88
 /// How many bytes of records fit in one block.
 priv const ROOM: u64 = BLOCK - HEADER
 /// "HMLG" when the bytes are read in order.
@@ -32,6 +32,8 @@ priv struct Header {
     priv root: u64,
     /// The database that the log belongs to.
     priv database: std.Uuid,
+    /// The number of the opening that wrote it.
+    priv opening: u64,
 }
 
 @derive(Copy)
@@ -67,6 +69,7 @@ priv fn build_blocks(first: Header, records: [u8]) -> std.bytes.Bytes {
         // In the order that people write it in, as in the data file.
         out.push_u64_be(first.database.hi)
         out.push_u64_be(first.database.lo)
+        out.push_u64_le(first.opening)
         out.push_bytes(part)
         out.resize(start + BLOCK, 0)
         let sum = std.hash.crc32(out.view_range(start + 4, start + BLOCK))
@@ -97,5 +100,6 @@ priv fn read_block(block: [u8]) -> Block {
         base: std.bytes.load_u64_le(block, 48),
         root: std.bytes.load_u64_le(block, 56),
         database: database_of(block),
+        opening: std.bytes.load_u64_le(block, 80),
     } }
 }

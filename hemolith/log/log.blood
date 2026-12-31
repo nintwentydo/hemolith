@@ -6,7 +6,12 @@ namespace hemolith.log
 
 /// The caller keeps this in its root. The root has to hold everything up to and including record `number`.
 @derive(Copy, Eq, Show)
-pub struct Mark { pub generation: u64, pub number: u64 }
+pub struct Mark {
+    pub generation: u64,
+    pub number: u64,
+    /// Which opening began this generation. Every opening has a number of its own, and so do its blocks. See [[Options.opening]].
+    pub opening: u64 = 0,
+}
 
 @derive(Copy, Eq, Show)
 pub enum Error {
@@ -18,6 +23,8 @@ pub enum Error {
     OtherVersion { version: u64 },
     /// This one of `log0` and `log1` has a block from another database's log, so somebody put it here. Nothing has been changed.
     OtherDatabase { file: u64, database: std.Uuid },
+    /// This one of `log0` and `log1` goes with a newer root, or with another copy of the database. Nothing has been changed.
+    OtherCopy { file: u64 },
     /// `start` was called before `next` had handed over every record.
     NotAllRead,
     /// A write or flush failed, or a new root couldn't be made safe. The log has to be opened again.
@@ -39,6 +46,7 @@ pub fn Error.code(e: Error) -> str {
         .BadMark => "log_bad_mark",
         .OtherVersion { .. } => "log_other_version",
         .OtherDatabase { .. } => "log_other_database",
+        .OtherCopy { .. } => "log_other_copy",
         .NotAllRead => "log_not_all_read",
         .Stopped => "log_stopped",
         .DiskFull => "disk_full",
@@ -60,6 +68,9 @@ pub struct Options {
     pub kept_back: u64 = 2_097_152,
     /// How much can wait in memory for a flush. `append` waits when there's more. One record can always go in alone.
     pub pending_limit: u64 = 67_108_864,
+    /// The number of this opening. Make it a new random one each time. Two copies of a database have the same ID, and only this tells their
+    /// logs apart. Without one, it only differs from every other that this program has made.
+    pub opening: Option<u64> = .None,
 }
 
 priv struct Files { priv log0: std.os.Fd, priv log1: std.os.Fd }
@@ -67,6 +78,8 @@ priv struct Files { priv log0: std.os.Fd, priv log1: std.os.Fd }
 priv struct State {
     /// Every block says which database it belongs to.
     priv database: std.Uuid,
+    /// And which opening wrote it.
+    priv opening: u64,
     /// Set once and for good.
     priv stopped: bool,
     priv why: Option<std.sys.IoError>,
@@ -217,7 +230,7 @@ priv fn pass_on(log: Log) {
 
 /// The header for the next block, which also says what's safe so far.
 priv fn next_header(s: State, kind: Kind) -> Header {
-    Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root, database: s.database }
+    Header { kind, used: 0, generation: s.generation, index: s.next_block, safe_blocks: s.safe_blocks, previous_blocks: s.previous_blocks, base: s.base, root: s.root, database: s.database, opening: s.opening }
 }
 
 /// Takes the turn, with everything that's pending as its batch.
@@ -401,7 +414,7 @@ pub fn Log.switch(log: Log) -> Switch needs { std.sys.Fs } fails { Error } {
             s.safe_blocks = 0
             s.switching = true
             s.no_room_for = std.u64.MAX
-            mark = .Some(Mark { generation: s.generation, number: s.last })
+            mark = .Some(Mark { generation: s.generation, number: s.last, opening: s.opening })
             .Write { turn }
         }
     }?

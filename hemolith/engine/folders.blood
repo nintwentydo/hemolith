@@ -112,7 +112,8 @@ fn delete_folder(folder: str, d: Listed) -> Option<str> needs { std.sys.Fs } fai
         }
         // Once a database has had a name, it has no `data.new` any more. And the store never has both.
         let main = if is_there("$folder/${named_mark(d.id)}")? || is_there("$folder/data")? { "data" } else { "data.new" }
-        // A log that was never used is empty, so it doesn't say whose it is. If someone put their data file here, it can belong with that.
+        // A log that was never used is empty, so it doesn't say whose it is. If someone put their data file here, it can belong with that. One
+        // that lost its first sector in a power cut doesn't say it either, and that one stays, because a person can still delete it.
         if is_there("$folder/$main")? && !is_likely_own(folder, main, d.id)? { return .Some("the server can't be sure that the file called $main in it is from this database") }
         for name in hemolith.store.FILES {
             // Deleting a big file takes a while, and someone can have put another folder here since.

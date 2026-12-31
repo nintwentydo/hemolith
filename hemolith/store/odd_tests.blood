@@ -16,6 +16,14 @@ test "odd: only one can open it at a time" {
     }
 }
 
+test "odd: a database can't be made without an ID" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        assert (try create("/db", Options { id: .None, ..small() })) == .Err(Error.NoId)
+        assert !Drive.exists("/db/lock") && !Drive.exists("/db/data")
+        create("/db", small())?
+    }
+}
+
 test "odd: what isn't there can't be opened" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         match (try open<Error>("/db", small(), again)) { .Ok(db) => { db.close(); assert false }, .Err(e) => assert e == Error.NotThere }
@@ -452,10 +460,23 @@ test "odd: a log says whose it is as soon as anything is in it" {
             defer db.close()
             let s = db.open_session()?
             defer s.close()
+            // A tidy-up with nothing to move wouldn't go on to the other file.
+            save(s, 1, "a", "a")?
             s.tidy()?
             save(s, 1, "a", "b")?
         }
         for name in ["log0", "log1", "data"] { assert is_likely_own("/db", name, OURS)? && !is_likely_own("/db", name, THEIRS)? }
+    }
+}
+
+/// An older or newer program has to stop at the first page of the data file, and never halfway. So whoever is here because they changed how
+/// a root or a block of the log is saved: give `hemolith.pages.FORMAT` the next number too, and then change this.
+test "odd: how the root and the log are saved goes with the data file's format" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        create("/db", small())?
+        open<Error>("/db", small(), again)?.close()
+        let block = std.sys.Fs.read("/db/log1")?
+        assert (hemolith.pages.FORMAT, EXTRA, std.bytes.load_u16_le(block, 8)) == (3, 3, 2)
     }
 }
 

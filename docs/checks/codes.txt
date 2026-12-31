@@ -731,7 +731,7 @@ mistake: another part checks this first, so the storage would have to be asked f
 never: a change to the structure is more work than the request has left, and a client gets work_limit for that.
 --- bad_root
 never: when a database is opened, a client gets database_unavailable or not_saved, with this in its words. While the store saves or tidies up, the database stops instead, and that has codes of its own.
---- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, unproven_disk, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_database, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size, wrong_data_file
+--- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, unproven_disk, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_copy, log_other_database, log_other_version, no_id, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size, wrong_data_file
 never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
 --- too_many_sessions, no_seats
 never: it's sent as too_busy.

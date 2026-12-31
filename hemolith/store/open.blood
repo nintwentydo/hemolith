@@ -50,6 +50,7 @@ pub const MOST_SESSIONS: u64 = hemolith.cache.MOST_SEATS - 1
 ///
 /// It refuses on a file system where Hemolith hasn't been tested, unless `options.allow_unproven_disk` is set.
 pub fn create(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+    let .Some(id) = options.id else { fail Error.NoId }
     // Look before anything is made, and again once nobody else can be making one. If the lock is there already, taking it makes nothing,
     // and it says whether somebody has this open.
     if !exists("$folder/lock")? { check_free(folder)? }
@@ -63,7 +64,7 @@ pub fn create(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct
     let _ = std.sys.Fs.write_at(lock, 0, std.bytes.of_str(IN_LOCK)) catch { e => fail disk_error(e) }
     std.sys.Fs.sync(lock, .Stable) catch { e => fail disk_error(e) }
     for name in ["log0", "log1"] { if exists("$folder/$name")? { std.sys.Fs.remove("$folder/$name") catch { e => fail disk_error(e) } } }
-    make_files(folder, options)?
+    make_files(folder, id, options)?
 }
 
 /// Refuses a disk that [[create]] would refuse. The folder doesn't have to be there yet, and this makes nothing.
@@ -161,7 +162,7 @@ priv fn take_lock(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Error }
     lock
 }
 
-priv fn make_files(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+priv fn make_files(folder: str, id: std.Uuid, options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     let data = std.sys.Fs.open("$folder/data.new", .ReadWriteCreate) catch { e => fail disk_error(e) }
     defer std.sys.Fs.close_quiet(move data)
     let dir = std.path.OsPath.from_str(folder)
@@ -169,7 +170,7 @@ priv fn make_files(folder: str, options: Options) needs { std.sys.Fs, hemolith.d
     // disk keeps names in order, so no test notices when this is gone.
     std.sys.Fs.sync_dir_os(dir) catch { e => fail disk_error(e) }
     let layout = hemolith.pages.Layout { gap: std.num.max(options.slot_gap / hemolith.pages.PAGE, 1) }
-    hemolith.pages.create_file(data, id_bytes(options.id ?? std.Uuid.nil()), layout) catch { e => fail write_error(e) }
+    hemolith.pages.create_file(data, id_bytes(id), layout) catch { e => fail write_error(e) }
     // From here on, `check_free` can tell that the log's files are ours.
     std.sys.Fs.sync(data, .Stable) catch { e => fail disk_error(e) }
     // Only now is there a file that can show how this disk is read. Linux never refuses to read an empty one, and ext4 can keep a tiny one

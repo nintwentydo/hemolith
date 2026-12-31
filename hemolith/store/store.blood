@@ -25,8 +25,8 @@ pub struct Options {
     /// How far apart the root slots of a new database are. Some SSDs lose a whole megabyte around what they were writing when the power goes.
     /// Only a test should make this smaller.
     pub slot_gap: u64 = 1_048_576,
-    /// Which database this is. `create` puts it in the data file, and `open` refuses a data file with another one. Without it, `open` takes
-    /// any. See [[Store.id]].
+    /// Which database this is. `create` needs it, and puts it in the data file and in the log. `open` refuses a data file with another one,
+    /// and without it, `open` takes any. See [[Store.id]].
     pub id: Option<std.Uuid> = .None,
 }
 
@@ -37,6 +37,8 @@ pub enum Error {
     AlreadyThere,
     /// There's no database in this folder. If someone started making one, it was never finished.
     NotThere,
+    /// `create` was called without [[Options.id]]. Two databases without one couldn't tell each other's files from their own.
+    NoId,
     /// Another program has this database open, or this one has it open twice.
     InUse,
     /// The data file has another ID than [[Options.id]], so somebody put it here from another database. Nothing has been changed.
@@ -77,6 +79,7 @@ pub fn Error.code(e: Error) -> str {
     match e {
         .AlreadyThere => "database_exists",
         .NotThere => "database_not_found",
+        .NoId => "no_id",
         .InUse => "database_in_use",
         .WrongDataFile => "wrong_data_file",
         .BadRoot => "bad_root",
@@ -102,6 +105,7 @@ impl Show for Error {
         match e {
             .AlreadyThere => s.push("this folder already has a database in it, or a file with a name that one needs (data, data.new, log0, log1 or lock). If the power went while one was being made, data.new may be left from that, and you can delete it"),
             .NotThere => s.push("this folder doesn't have a finished database in it"),
+            .NoId => s.push("a new database needs an ID"),
             .InUse => s.push("this database is already open"),
             .WrongDataFile => s.push("the file called data is from another database. Put back the one that was here, or a backup of the whole folder"),
             .BadRoot => s.push("the start of the data file is damaged"),
@@ -121,7 +125,9 @@ impl Show for Error {
             .Page { error } => s.push("$error"),
             .LogEndsEarly { last, saved } => s.push("the log is damaged: it ends after record $last, and record $saved was saved"),
             .Log { error: .OtherDatabase { file, database } } => s.push("the file called log$file is from another database, with the ID $database. Put back the one that was here, or a backup of the whole folder"),
+            .Log { error: .OtherCopy { file } } => s.push("the file called log$file doesn't go with the one called data. One of them is from another copy of this database, or from another time. Put back the ones that belong together, or a backup of the whole folder"),
             .Log { error: .OtherVersion { .. } } => s.push("a file of the log is from another version of Hemolith than the data file. Put back the one that was here, or a backup of the whole folder"),
+            .Log { error: .Damaged { file, block } } => s.push("the file called log$file is damaged from its block $block on, or it has lost its end"),
             .Log { error } => s.push("the log: $error"),
             .Cache { error } => s.push("$error"),
             .Disk { kind } => s.push("the disk said: ${std.sys.IoKind.message(kind)}"),

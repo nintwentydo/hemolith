@@ -74,6 +74,18 @@ MISTAKES = [
         (OPEN, 'if h.database != database { fail Error.OtherDatabase', 'if h.database != database && makes_sense(h, index, generation % 2, newest_root) { fail Error.OtherDatabase')]),
     ("doesn't put the ID in its blocks", 'ordinary', [(BLOCK, 'out.push_u64_be(first.database.hi)', 'out.push_u64_be(0)')]),
 
+    # Which copy of the database it is.
+    ("takes a wrong number for the end of the log", 'damage', [(OPEN, 'if is_from_other_copy(h, root) { fail Error.OtherCopy { file: generation % 2 } }', 'if is_from_other_copy(h, root) { w.ended = true; continue }')]),
+    ("takes the blocks of another copy", 'damage', [(OPEN, '&& h.opening != root.opening', '&& false')]),
+    ("doesn't look at the opening's number when it reads a block again", 'damage', [(OPEN, 'if is_from_other_copy(h, o.mark) { o.refused = .Some(Error.OtherCopy { file: generation % 2 }); return }', '')]),
+    ("only looks at half of the opening's number", 'damage', [(OPEN, 'h.opening != root.opening', 'h.opening >> 32 != root.opening >> 32')]),
+    ("only looks at the opening's number in the root's own generation", 'damage', [(OPEN, 'h.generation >= root.generation && h.opening', 'h.generation == root.generation && h.opening')]),
+    ("refuses the old blocks of every earlier opening", 'power', [(OPEN, 'h.generation >= root.generation && h.opening', 'h.opening')]),
+    ("gives each opening the same number", 'ordinary', [(OPEN, 'options.opening ?? another(old.opening)', 'options.opening ?? 5')]),
+    ("doesn't use the number that the caller chose", 'ordinary', [(OPEN, 'options.opening ?? another(old.opening)', 'another(old.opening)')]),
+    ("a switch forgets the opening's number", 'ordinary', [(LOG, 'number: s.last, opening: s.opening }', 'number: s.last }')]),
+    ("doesn't put the opening's number in its blocks", 'ordinary', [(BLOCK, 'out.push_u64_le(first.opening)', 'out.push_u64_le(0)')]),
+
     # Waiting and turns.
     ('a waiter is told by the flush before its own', 'threads', [(LOG, 's.safe = t.last', 's.safe = s.last')]),
     ("doesn't check for a stop after a flush", 'ordinary', [
@@ -129,13 +141,13 @@ MISTAKES = [
     ("a switch doesn't flush the old file", 'power', [(LOG, FLUSH, 'if !t.records.is_empty() && !t.switched { flush(fd)? }')]),
     ("finishes another log's switch", 'ordinary', [(LOG, 'if from != log.id { stop(log, .None) }', 'let _ = from')]),
     ('starts writing before the new root is safe', 'ordinary', [
-        (OPEN, '    make_safe(Mark { generation, number: last })?\n\n', ''),
-        (OPEN, '    std.sys.Fs.sync(files.log1, .Stable)?\n', '    std.sys.Fs.sync(files.log1, .Stable)?\n    make_safe(Mark { generation, number: last })?\n')]),
+        (OPEN, '    make_safe(Mark { generation, number: last, opening })?\n\n', ''),
+        (OPEN, '    std.sys.Fs.sync(files.log1, .Stable)?\n', '    std.sys.Fs.sync(files.log1, .Stable)?\n    make_safe(Mark { generation, number: last, opening })?\n')]),
 
     # What opening checks.
     ('always says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { true }')]),
     ('never says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { false }')]),
-    ("only looks for the newest root in one of the files", 'damage', [(OPEN, 'mark.generation + 1, mark.generation, mut after, mut root_proven)?', 'mark.generation + 1, mark.generation, mut after, mut ignored)?'), (OPEN, '    let after = new_joiner(joiner.last, false)\n', '    let after = new_joiner(joiner.last, false)\n    let ignored = false\n')]),
+    ("only looks for the newest root in one of the files", 'damage', [(OPEN, 'mark.generation + 1, mark, mut after, mut root_proven)?', 'mark.generation + 1, mark, mut after, mut ignored)?'), (OPEN, '    let after = new_joiner(joiner.last, false)\n', '    let after = new_joiner(joiner.last, false)\n    let ignored = false\n')]),
     ("says that the last record is the last one in the first file", 'ordinary', [(OPEN, 'root_proven, last: after.last,', 'root_proven, last: joiner.last,')]),
     ('makes the first root before the files', 'power', [
         (OPEN, '    make_safe(Mark { generation: 1, number: 0 })?\n', ''),

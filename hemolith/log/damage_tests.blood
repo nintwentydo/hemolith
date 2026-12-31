@@ -201,10 +201,12 @@ test "damage: a record that looks like the log's own blocks is only a record" {
         let a = new_app(1)
         let log = fresh(mut a, small())?
         // Blocks that would end this log or damage it if anything read them: from the next generations, with counts that don't fit.
+        let root: Option<Root> = try newest_root()
+        let now = match root { .Some(r) => r.mark.opening, .None => 0 }
         let fake = std.bytes.Bytes.new()
         for g in 1u64..7 {
-            for (safe, database) in [(0u64, OURS), (900, OURS), (0, THEIRS)] {
-                let h = Header { kind: .Note, used: 0, generation: g, index: fake.len() / BLOCK % 8, safe_blocks: safe, previous_blocks: safe, base: 5, root: g, database }
+            for (safe, database, opening) in [(0u64, OURS, now), (900, OURS, now), (0, THEIRS, now), (0, OURS, now ^ 1)] {
+                let h = Header { kind: .Note, used: 0, generation: g, index: fake.len() / BLOCK % 8, safe_blocks: safe, previous_blocks: safe, base: 5, root: g, database, opening }
                 fake.push_bytes(build_blocks(h, []).view_of())
             }
         }
@@ -256,6 +258,8 @@ priv fn nonsense(seed: u64, file: u64, place: u64) -> Vec<u8> {
     let database = if stir(seed + 36) % 40 == 0 { THEIRS } else { OURS }
     b.put_u64_be(64, database.hi)
     b.put_u64_be(72, database.lo)
+    // The same goes for the opening. The mark has 0.
+    b.put_u64_le(80, if stir(seed + 37) % 40 == 0 { nasty(seed + 38) } else { 0 })
     // A record's length, number and time.
     b.put_u32_le(HEADER, if stir(seed + 30) % 2 == 0 { nasty(seed + 31).to_u32() } else { (stir(seed + 32) % 9000).to_u32() })
     b.put_u64_le(HEADER + 4, if stir(seed + 33) % 2 == 0 { nasty(seed + 34) } else { 1 })
@@ -277,7 +281,7 @@ test "damage: a good log with one lie in it never causes a trap" {
         for file in 0u64..2 {
             for block in 0u64..last_block(files[file]) + 1 {
                 // Every header field after the checksum and magic, then the first record's.
-                for field in [(8u64, 2u64), (10, 2), (12, 4), (16, 8), (24, 8), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8), (72, 8), (80, 4), (84, 8), (92, 8)] {
+                for field in [(8u64, 2u64), (10, 2), (12, 4), (16, 8), (24, 8), (32, 8), (40, 8), (48, 8), (56, 8), (64, 8), (72, 8), (80, 8), (88, 4), (92, 8), (100, 8)] {
                     for n in 0u64..40 {
                         let b = std.bytes.Bytes.from_vec(files[file].clone())
                         let at = block * BLOCK + field.0

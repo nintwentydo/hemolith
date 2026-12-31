@@ -422,7 +422,8 @@ def left_behind(said, folder, forgives, shut):
     """The folders that a lie left behind, of databases that were being made or removed. Only the start of a file says whose it is. If the disk
     lied, that can be blank though there's more after it. Then the server leaves that log, or everything if it's the data file, and says so.
 
-    Nothing else explains a folder like that. `shut` are the databases on the list that didn't open."""
+    `shut` are the databases on the list that didn't open. On a healthy disk, a power cut can do that to a log as well, in the moment when a
+    tidy-up moves on to it. That's so rare that this still counts it as a problem there."""
     left = set()
     for number, logs, data in STAYS.findall(said):
         there = sorted(p.name for p in (folder / number).iterdir())

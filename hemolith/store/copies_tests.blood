@@ -1,0 +1,165 @@
+/// The files of two copies of one database, mixed up by a person, or by a tool that copied them at different times.
+///
+/// Both copies have the same ID, and their logs can fit each other in every way but one: each opening has a number of its own. What a mix
+/// may never do is open with anything but exactly what the copy that the data file is from had saved.
+namespace hemolith.store
+
+/// The files that hold something, in the order that these tests keep them.
+priv const PARTS: [str; 3] = ["data", "log0", "log1"]
+
+/// One of the two copies: its files, and the app that has saved in them.
+priv struct Twin { files: Vec<Vec<u8>>, app: App }
+
+priv fn same_app(a: App) -> App { App { steps: a.steps.clone(), said: a.said, salt: a.salt } }
+
+priv fn files_there() -> Vec<Vec<u8>> needs { Drive } { [Drive.bytes(Drive.find(name), false) for name in PARTS] }
+
+/// Puts these files in a folder that has some already.
+priv fn put_files(files: Vec<Vec<u8>>) needs { Drive } { for i in 0u64..3 { Drive.replace(Drive.find(PARTS[i]), files[i].view_of()) } }
+
+/// What's there after one or two more days with these files. The power or the program can go at any moment, also while it opens.
+priv fn lives_on(t: Twin, seed: u64) -> Twin needs { std.sys.Fs } fails { Wrong } {
+    provide { DriveState, DiskFs, DiskItself } {
+        new_folder()?
+        put_files(t.files)
+        let a = same_app(t.app)
+        for n in 0u64..1 + seed % 2 {
+            let pick = stir(seed * 7 + n)
+            let has_cut = pick % 3 == 0
+            Drive.set_faults(Faults { power: if has_cut { 1 + pick / 3 % 70 } else { 0 } })
+            let _ = live_until(mut a, small(), seed + n, 2 + pick / 11 % 10, false)?
+            if has_cut { Drive.cut(pick / 7) } else { Drive.all_let_go() }
+        }
+        Twin { files: files_there(), app: a }
+    }
+}
+
+/// How the mixes went.
+@derive(Copy)
+priv struct Mixes { opened: u64 = 0, other_copy: u64 = 0, ends_early: u64 = 0, damaged: u64 = 0 }
+
+/// Opens these files as the app that the data file belongs to.
+priv fn try_mix(files: Vec<Vec<u8>>, app: App, mut m: Mixes) needs { std.sys.Fs } fails { Wrong } {
+    provide { DriveState, DiskFs, DiskItself } {
+        new_folder()?
+        put_files(files)
+        let a = same_app(app)
+        let opened = try come_back(mut a, small())
+        match move opened {
+            .Ok(.Some(db)) => { db.close(); m.opened += 1 },
+            // Nothing is wrong with this disk.
+            .Ok(.None) => fail Wrong.Unreadable,
+            .Err(e) => {
+                match e {
+                    .WontOpen { error: .Log { error: .OtherCopy { .. } } } => m.other_copy += 1,
+                    .WontOpen { error: .LogEndsEarly { .. } } => m.ends_early += 1,
+                    .WontOpen { error: .Log { error: .Damaged { .. } } } => m.damaged += 1,
+                    _ => fail e,
+                }
+                // And nobody has lost anything by trying.
+                if files_there() != files { fail Wrong.Damaged }
+            },
+        }
+    }
+}
+
+test "copies: any mix of two copies' files is refused, or is exactly what one of them saved" (seed: u64) {
+    let m = Mixes {}
+    provide { std.sys.MemFs } {
+        for round in 0u64..24 {
+            let n = stir(seed * 100 + round)
+            let blank = provide { DriveState, DiskFs, DiskItself } { new_folder()?; files_there() }
+            let first = lives_on(Twin { files: blank, app: new_app() }, n)?
+            // A copy often does exactly the same as the other one, or it was put away and never used again. The app's own number in every value
+            // shows which copy it's from.
+            let there = Twin { files: first.files.clone(), app: same_app(first.app) }
+            there.app.salt += 1000
+            let one = lives_on(first, n + 1)?
+            let two = match n % 4 { 0 => move there, 1 => lives_on(there, n + 2)?, _ => lives_on(there, n + 1)? }
+            let twins = [move one, move two]
+            for own in 0u64..2 {
+                for which in 1u64..4 {
+                    let files: Vec<Vec<u8>> = [twins[own].files[0].clone()]
+                    for log in 0u64..2 { files.push(twins[if which >> log & 1 == 1 { 1 - own } else { own }].files[1 + log].clone()) }
+                    let tried = try try_mix(files, twins[own].app, mut m)
+                    if tried is .Err(e) { let _ = dbg((round, own, which, e)); assert false }
+                }
+            }
+        }
+    }
+    let _ = dbg("${m.opened} opened, ${m.other_copy} were of another copy, ${m.ends_early} ended early, ${m.damaged} looked damaged")
+    assert m.other_copy > 40 && m.opened > 0
+}
+
+/// Everything in this folder but the lock.
+priv fn copy_folder(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(to)?
+    for name in PARTS { std.sys.Fs.write("$to/$name", std.sys.Fs.read("$from/$name")?)? }
+}
+
+test "copies: a log from another copy is refused before anything is changed, wherever it begins" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        create("/0", small())?
+        // Both files have been used before somebody makes the copy, so both have old blocks in them.
+        {
+            let db = open<Error>("/0", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "who", "nobody")?
+            s.tidy()?
+            save(s, 1, "and", "nobody")?
+        }
+        copy_folder("/0", "/1")?
+        // They do exactly the same after that, so nothing but the number of the opening can tell their logs apart.
+        for i in 0u64..2 {
+            let db = open<Error>("/$i", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "who", "$i")?
+            s.tidy()?
+            for _ in 0u64..3 { save(s, 1, "and", "$i")? }
+        }
+        let files = [all_files("/0")?, all_files("/1")?]
+        for mine in 0u64..2 {
+            let own = files[mine].clone()
+            let other = files[1 - mine].clone()
+            let refusals: u64 = 0
+            for log in 0u64..2 {
+                let blocks = own[1 + log].len() / LOG_BLOCK
+                // From each block on, the file is the other copy's. At 0 that's all of it, and in the end it's none.
+                for from in 0u64..blocks + 1 {
+                    let mixed = own[1 + log].slice(0, from * LOG_BLOCK)
+                    mixed.append_move(other[1 + log].slice(from * LOG_BLOCK, other[1 + log].len()))
+                    // The tidy-up moved to `log1`, so nothing in `log0` counts any more. What was in `log1` before the copy is the same in both.
+                    let is_wrong = log == 1 && mixed != own[2]
+                    std.sys.Fs.write("/$mine/log$log", mixed)?
+                    let before = all_files("/$mine")?
+                    if is_wrong {
+                        for _ in 0u64..2 {
+                            let .Some(e) = refused(try open<Error>("/$mine", small(), again)) else { assert false; return }
+                            assert e == Error.Log { error: hemolith.log.Error.OtherCopy { file: 1 } }
+                            assert e.code() == "log_other_copy" && "$e".contains("log1") && "$e".contains("another copy of this database") && "$e".contains("a backup of the whole folder")
+                        }
+                        assert all_files("/$mine")? == before
+                        refusals += 1
+                    } else {
+                        let db = open<Error>("/$mine", small(), again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        assert value_of(s, 1, "who")? == .Some("$mine") && value_of(s, 1, "and")? == .Some("$mine")
+                    }
+                    for i in 0u64..3 { std.sys.Fs.write("/$mine/${PARTS[i]}", own[i].clone())? }
+                }
+            }
+            // One for each block that the newest generation has: a note, a record of the store's own, and three saves.
+            assert refusals >= 4
+            // Both logs from the other copy.
+            for i in 0u64..2 { std.sys.Fs.write("/$mine/log$i", other[1 + i].clone())? }
+            assert refused(try open<Error>("/$mine", small(), again)) == .Some(Error.Log { error: hemolith.log.Error.OtherCopy { file: 1 } })
+            for i in 0u64..3 { std.sys.Fs.write("/$mine/${PARTS[i]}", own[i].clone())? }
+        }
+    }
+}

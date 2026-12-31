@@ -360,6 +360,7 @@ def files_from_elsewhere(program):
             c = server.client()
             got = answer("two")
             check(advice in got and got.startswith("database_unavailable: "), f"a database from {by} versions on: {got}")
+            check(advice in server.log(), f"the log about a database from {by} versions on: {server.log()[-900:]}")
             check(answer("one") == rows["one"], f"beside a database from {by} versions on: {answer('one')}")
             check(server.stop() == 0, "it didn't stop")
             put_back()
@@ -373,6 +374,61 @@ def files_from_elsewhere(program):
         c = server.client()
         check({d: answer(d) for d in rows} == rows, f"with their own files again: {({d: answer(d) for d in rows})}")
         check(server.stop() == 0, "it didn't stop")
+
+
+def files_of_two_copies(program):
+    """Somebody copies a server's folder, and both copies go their own way. If files of the two are mixed up after that, the server refuses
+    them, or it has exactly what the copy had that the data file is from. That goes for the small database too, which says who can log in."""
+    with Real(program, ("one",)) as server:
+        server.start()
+        c = server.client()
+        c.ask("create table T (n int)", database="one")
+        make_user(server, c, "both")
+        check(server.stop() == 0, "it didn't stop")
+        first = server.folder / "first"
+        shutil.copytree(server.data, first)
+        copies = {}
+        for number in (100, 200):
+            shutil.rmtree(server.data)
+            shutil.copytree(first, server.data)
+            # The same changes of the same sizes, in a program that has only just begun. So nothing but the number of the opening differs.
+            server.start()
+            c = server.client()
+            for n in range(number, number + 20):
+                c.ask("insert into T set n = $n", {"n": n}, database="one")
+            make_user(server, c, f"only-{number}")
+            check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
+            copies[number] = server.folder / f"copy-{number}"
+            shutil.copytree(server.data, copies[number])
+
+        advice, refused = "from another copy of this database", collections.Counter()
+        for own, other in ((100, 200), (200, 100)):
+            for where in ("databases/1", "users"):
+                for files in (["log0", "log1"], ["log0"], ["log1"], []):
+                    shutil.rmtree(server.data)
+                    shutil.copytree(copies[own], server.data)
+                    for name in files:
+                        shutil.copyfile(copies[other] / where / name, server.data / where / name)
+                    what = f"{files} of the other copy in {where}"
+                    try:
+                        server.start()
+                    except SystemExit as e:
+                        check(where == "users" and files and advice in str(e), f"{what}: {e}")
+                        refused[own, where] += 1
+                        continue
+                    c = server.client()
+                    names = sorted(u["name"] for u in c.manage("list_users")["users"])
+                    check(names == sorted(["ann", "both", f"only-{own}"]), f"{what}: the users are {names}")
+                    try:
+                        got = [row[0] for row in c.ask("select n from T order by n", database="one")["rows"]]
+                        check(got == list(range(own, own + 20)), f"{what}: {got}")
+                    except Refused as e:
+                        check(where != "users" and files and e.code == "database_unavailable" and advice in e.error["message"] and advice in server.log(), f"{what}: {e.error} {server.log()[-900:]}")
+                        refused[own, where] += 1
+                    check(server.stop() == 0, "it didn't stop")
+        # Nothing has moved to the other file since the copy, so that one is the same in both.
+        check(len(refused) == 4 and set(refused.values()) == {2}, f"how many were refused: {dict(refused)}")
+        print(f"  {sum(refused.values())} of 12 mixes were refused, and the others had exactly their own rows and users")
 
 
 def failed_at_the_stop(program):
@@ -1513,7 +1569,7 @@ def any_disk(program):
         shutil.rmtree(folder, ignore_errors=True)
 
 
-CHECKS = [any_disk, stays_shut, busy_disk, never_finished, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, files_from_elsewhere, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
+CHECKS = [any_disk, stays_shut, busy_disk, never_finished, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, files_from_elsewhere, files_of_two_copies, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():

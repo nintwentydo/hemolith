@@ -92,6 +92,10 @@ MISTAKES = [
         (LOG_OPEN, 'if second.safe_blocks > second.found { fail damaged_at(second) }', '')]),
     ('16. says a note is safe before a flush covers it', 'power: any', '0:16', [(LOG, 'index: s.next_block, safe_blocks: s.safe_blocks,', 'index: s.next_block, safe_blocks: s.next_block,')]),
     ("a log from another database is taken for its own", 'odd: a log from', '', [(LOG_OPEN, 'if h.database != database { fail', 'if false { fail'), (LOG_OPEN, 'if h.database != o.database { o.refused', 'if false { o.refused')]),
+    ("takes another copy's log for the end of its own", 'copies: a log', '', [(LOG_OPEN, 'if is_from_other_copy(h, root) { fail Error.OtherCopy { file: generation % 2 } }', 'if is_from_other_copy(h, root) { w.ended = true; continue }')]),
+    ("takes the log of another copy", 'copies: any', '0:2', [(LOG_OPEN, '&& h.opening != root.opening', '&& false')]),
+    ("the root doesn't keep the number of the opening", 'copies: a log', '', [(TIDY, 's.mark.opening, ', '0, ')]),
+    ("makes a database that has no ID", 'odd: a database', '', [(OPEN, 'let .Some(id) = options.id else { fail Error.NoId }', 'let id = options.id ?? std.Uuid.nil()')]),
     ("the log isn't told whose it is", 'odd: a log from', '', [(OPEN, 'hemolith.log.open(folder, file_id,', 'hemolith.log.open(folder, std.Uuid.nil(),')]),
     ("17. the log names a root that isn't safe yet", 'errors:', '', [(LOG, 'base: s.base, root: s.root,', 'base: s.base, root: s.generation,')]),
     # With this one, an opening on a disk that keeps failing never ends. So the tests in there run out of time.
@@ -249,8 +253,8 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, '? { .Some(s.begin_in_turn()) }', '? { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
     ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 's.save_last(Saved { generation: last.generation + 1, ..last }, known, 1)?', 's.save_last(last, known, 1)?')]),
     ("opens a data file from another database", 'odd: a data file', '', [(OPEN, 'if own != file_id {', 'if own != file_id && false {')]),
-    ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'id_bytes(options.id ?? std.Uuid.nil())', 'id_bytes(std.Uuid.nil())')]),
-    ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'std.Uuid.nil()), layout) catch { e => fail write_error(e) }', 'std.Uuid.nil()), layout) catch { e => fail page_error(e) }')]),
+    ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'id_bytes(id)', 'id_bytes(std.Uuid.nil())')]),
+    ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'id_bytes(id), layout) catch { e => fail write_error(e) }', 'id_bytes(id), layout) catch { e => fail page_error(e) }')]),
     # Reading values a page at a time. The rest of that call's mistakes are in the pages package.
     ("a tree takes how many and how much the other way round", 'ordinary: values read', '', [(SESSION, 't.root, from, most, full, mut into', 't.root, from, full, most, mut into')]),
     ("a write takes how many and how much the other way round", 'ordinary: values read', '', [(WRITE, 'i.part_onto(tree, from, limit, full,', 'i.part_onto(tree, from, full, limit,')]),

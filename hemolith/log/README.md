@@ -46,6 +46,9 @@ log.close()
 `database` is the ID of the database that the log belongs to. Every block has it, so `open` refuses if somebody put another database's
 `log0` or `log1` there, and says whose it is.
 
+**Give `options.opening` a new random number each time.** Two copies of a database have the same ID, and that number is what tells their
+logs apart. It goes in the mark and in every block. If they differ, `open` refuses, and it never takes that for the end of the log.
+
 `write_root` stands for the store's own code, and it has to do two things before it returns:
 
 1. Make sure the data file holds every record up to and including `mark.number`, and flush that.
@@ -73,6 +76,10 @@ Only one program can use a folder at a time. The log doesn't check that, so the 
 There are two files, `log0` and `log1`. Records go into one of them. `switch` sends new records to the other, and once a new root is
 safe, the first can be used again from the start. Each turn at a file is a **generation**, and generation 5 goes in `log1` because 5 is
 odd. Opening always starts a new generation, two on from the root's, so nothing left on the disk can pass for it.
+
+It also has a number of its own, and that's in the new root before any block is written. So after a crash at any moment, every block from
+the root's generation or a later one has the root's number. A block that doesn't is from another copy of the database, or goes with a
+newer root than this one. Older blocks can have any number. They're only there because nothing has been written over them yet.
 
 One caller at a time works on the files. While it's flushing, everyone else's records gather in memory, and one of the callers who
 are waiting takes them all in the next flush.
@@ -108,7 +115,7 @@ would have.
 
 ## The bytes
 
-Everything is little-endian, apart from the ID. A file is a row of 4,096-byte blocks, and each has an 80-byte header:
+Everything is little-endian, apart from the ID. A file is a row of 4,096-byte blocks, and each has an 88-byte header:
 
 | Bytes | What they are |
 | --- | --- |
@@ -116,7 +123,7 @@ Everything is little-endian, apart from the ID. A file is a row of 4,096-byte bl
 | 4 to 7 | The magic number `0x474C4D48`, which is `HMLG` |
 | 8 to 9 | The version, 2 |
 | 10 to 11 | 1 for records, 2 for a note |
-| 12 to 15 | How many bytes of records there are, up to 4,016 |
+| 12 to 15 | How many bytes of records there are, up to 4,008 |
 | 16 to 23 | The generation |
 | 24 to 31 | Which block of the file this is, from 0 |
 | 32 to 39 | How many blocks of this generation were already flushed when this one was written |
@@ -124,15 +131,16 @@ Everything is little-endian, apart from the ID. A file is a row of 4,096-byte bl
 | 48 to 55 | The number of the last record before this generation |
 | 56 to 63 | The generation of the newest root that was safe |
 | 64 to 79 | The database's ID, in the order that people write it in |
+| 80 to 87 | The number of the opening that wrote it |
 
 The rest is records, one after another. A record is its length (4 bytes), its number (8), its time (8, signed) and then its bytes. One
 can carry on from block to block, and only the last block of a batch has room to spare. The next batch always starts a new block.
 
 A generation ends at the first block that isn't whole or belongs to another one. Every whole block after that still has to make sense,
 and if any block says more was safe than there is, `open` refuses. It also refuses if any whole block has another database's ID, because
-nothing ever copies a block from one database to another.
+nothing ever copies a block from one database to another, and if one that isn't older than the root has another opening's number.
 
-Version 1 had no ID, and a header of 64 bytes. `open` refuses it with `log_other_version`. To keep what's in an older database, export it
+Version 1 had neither of those, and a header of 64 bytes. `open` refuses it with `log_other_version`. To keep what's in an older database, export it
 with the old program and [load that with the new one](../../docs/server.md#move-to-a-newer-version).
 
 ## What it can't notice
@@ -141,6 +149,8 @@ with the old program and [load that with the new one](../../docs/server.md#move-
   things go quiet.
 - **A whole log file replaced by a blank one, or cut short past its last note.** That also looks like a power cut. Keeping the files'
   sizes in the root would catch the second one.
+- **An older copy of the log from the same opening, with no switch since.** That's what the log was like at the time, so it opens without the
+  records that came later.
 - **A disk that says it flushed and didn't.**
 
 ## Checks

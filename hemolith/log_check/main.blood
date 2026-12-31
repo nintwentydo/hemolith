@@ -48,6 +48,7 @@ priv fn write_root(folder: str, r: Root) needs { std.sys.Fs } fails { std.sys.Io
     body.push_u64_le(r.turn)
     body.push_u64_le(r.mark.generation)
     body.push_u64_le(r.mark.number)
+    body.push_u64_le(r.mark.opening)
     body.push_u32_le(r.digest)
     let all = std.bytes.Bytes.new()
     all.push_u32_le(std.hash.crc32(body.view_of()))
@@ -62,11 +63,11 @@ priv fn read_root(folder: str) -> Root needs { std.sys.Fs } fails { std.sys.IoEr
     let file = std.sys.Fs.read("$folder/root")?
     let best: Option<Root> = .None
     for at in [0u64, PAGE] {
-        if file.len() < at + 32 { continue }
-        let b = file[at..at + 32]
-        if std.bytes.load_u32_le(b, 0) != std.hash.crc32(b[4..32]) { continue }
-        let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 12), number: std.bytes.load_u64_le(b, 20) }
-        let r = Root { turn: std.bytes.load_u64_le(b, 4), mark, digest: std.bytes.load_u32_le(b, 28) }
+        if file.len() < at + 40 { continue }
+        let b = file[at..at + 40]
+        if std.bytes.load_u32_le(b, 0) != std.hash.crc32(b[4..40]) { continue }
+        let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 12), number: std.bytes.load_u64_le(b, 20), opening: std.bytes.load_u64_le(b, 28) }
+        let r = Root { turn: std.bytes.load_u64_le(b, 4), mark, digest: std.bytes.load_u32_le(b, 36) }
         if best is .Some(old) && old.turn > r.turn { continue }
         best = .Some(r)
     }
