@@ -79,6 +79,9 @@ class BadEnd(Exception):
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
 
+    # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
+    pipe, is_stuck = None, False
+
     def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, disk_mb=None, **settings):
         """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords).
 
@@ -92,8 +95,6 @@ class Real:
         self.saves, self.badly_closed = {}, 0  # `badly_closed` is how often a stop said that it couldn't close a database properly
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
         self.env, self.is_mine, self.pretend_mb, self.disk_mb = {}, not there, pretend_mb, disk_mb
-        # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
-        self.pipe, self.is_stuck = None, False
         if there:
             self.passwords = dict(there[1])
             return
