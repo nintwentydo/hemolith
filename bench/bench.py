@@ -865,6 +865,9 @@ class Bench:
         A turn takes every database in order, one running at a time. Each does a few workloads, and never more than one that
         writes, so every write workload starts from a new copy of the loaded data.
 
+        A run may be stopped before the end, and half a comparison is no use to anyone. So the databases stay level: none is ever more than one
+        job ahead of another. The jobs take turns too: something from the shop, a write, and something about friends.
+
         The large data doesn't fit in memory, and settling one workload pushes out what the last one had warmed up. So there,
         every workload gets a server to itself.
         """
@@ -874,31 +877,33 @@ class Bench:
             return []
         room = max(1, int(min(self.args.turn, LONGEST_TURN - 15) // self.workload_seconds()))
         if self.args.no_lock:
-            room = 10**6  # nothing to share, so each database does everything it can in one go
+            room = 10**6  # nothing to share
         # Writing changes the shop, even while warming up, so only questions about friends can share a write's turn.
         writes = [[w] for w in self.workloads(writes=True)]
         shop = [w for w in self.workloads(writes=False) if w not in FRIEND_WORKLOADS]
         friends = [w for w in self.workloads(writes=False) if w in FRIEND_WORKLOADS]
-        share = 1 if alone else max(1, room // len(dbs))
-        jobs = []
+        # Results are only saved after a turn, so with no limit from the lock, a turn that did everything would lose a lot if we were stopped.
+        share = 1 if alone else 3 if self.args.no_lock else max(1, room // len(dbs))
+        writing = []
         for w in writes:
             now, friends = friends[:share - 1], friends[share - 1:]
-            jobs.append(now + w)
-        rest = shop + friends
-        jobs += [rest[i:i + share] for i in range(0, len(rest), share)]
+            writing.append(now + w)
+        in_shares = lambda ws: [ws[i:i + share] for i in range(0, len(ws), share)]
+        jobs = [job for one_of_each in itertools.zip_longest(in_shares(shop), writing, in_shares(friends)) for job in one_of_each if job]
         waiting = {}
         for db in dbs:
             mine = self.workloads(db=db)
-            left = [[w for w in job if w in mine and not self.timed(db, w)] for job in jobs]
-            waiting[db["name"]] = [job for job in left if job]
+            left = [(n, [w for w in job if w in mine and not self.timed(db, w)]) for n, job in enumerate(jobs)]
+            waiting[db["name"]] = [(n, job) for n, job in left if job]
         out = []
         while any(waiting.values()):
             turn, cells = [], 0
-            for db in dbs:
+            # Whoever is furthest behind goes first, and a stand-in only gets a place that no database needs.
+            for db in sorted((db for db in dbs if waiting[db["name"]]), key=lambda db: (waiting[db["name"]][0][0], not db["is_database"])):
                 queue = waiting[db["name"]]
-                if queue and (not turn or cells + len(queue[0]) <= room) and len(turn) < most:
-                    cells += len(queue[0])
-                    turn.append((db, queue.pop(0)))
+                if (not turn or cells + len(queue[0][1]) <= room) and len(turn) < most:
+                    cells += len(queue[0][1])
+                    turn.append((db, queue.pop(0)[1]))
             out.append(turn)
         longest = max((sum(len(ws) for _, ws in t) for t in out), default=0) * self.workload_seconds()
         if longest > LONGEST_TURN and not self.args.no_lock:

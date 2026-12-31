@@ -400,6 +400,30 @@ class Runner(unittest.TestCase):
                 self.assertEqual(len(asked), 3 * 5 + 3)  # the stand-in is asked three of the four it usually gets
                 self.assertEqual(len(asked), len(set(asked)))
 
+    def test_databases_stay_level_in_case_the_run_is_stopped(self):
+        with tempfile.TemporaryDirectory() as d:
+            for args in ({}, {"no_lock": True}, {"size": "large"}, {"size": "large", "no_lock": True}):
+                b = self.bench(d, **args)
+                # As many databases and workloads as there really are, because fewer than a turn has places for would always be level.
+                names = ["order_by_id", "customer_by_email", "customer_orders", "insert_order", "place_order", "update_order", "delete_order", "mixed",
+                         "products_by_category", "friends_of_friends", "reachable_3", "shortest_route", "filtered_route", "friend_feed"]
+                spec = b.spec | {"workloads": names, "writes": names[3:8]}
+                spec["databases"] = [next(x for x in spec["databases"] if x["is_database"]) | {"name": n} for n in "abce"] + [x for x in spec["databases"] if not x["is_database"]]
+                with unittest.mock.patch.object(bench.Bench, "spec", spec):
+                    turns = b.turns()
+                # Results are only saved after a turn, so this is the most that a stop can lose.
+                self.assertLessEqual(max(sum(len(ws) for _, ws in turn) for turn in turns), 9)
+                jobs = {n: [] for n in "abce"}
+                for turn in turns:
+                    for db, ws in turn:
+                        if db["is_database"]:
+                            jobs[db["name"]].append(ws)
+                    ahead, behind = max(jobs.values(), key=len), min(jobs.values(), key=len)
+                    self.assertLessEqual(len(ahead) - len(behind), 1, args)
+                    self.assertEqual(ahead[:len(behind)], behind, args)  # they've done the same ones
+            kind = lambda w: "write" if w in spec["writes"] else "friends" if w in bench.FRIEND_WORKLOADS else "shop"
+            self.assertEqual([kind(ws[0]) for ws in jobs["a"][:3]], ["shop", "write", "friends"])
+
     def test_a_result_is_timed_again_when_anything_changes(self):
         with tempfile.TemporaryDirectory() as d:
             b = self.bench(d)
@@ -668,7 +692,7 @@ class Failures(unittest.TestCase):
             patch = unittest.mock.patch.object(bench, name, new)
             patch.start()
             self.addCleanup(patch.stop)
-        while b"bench.py" not in open(f"/proc/{other.pid}/cmdline", "rb").read():
+        while "bench.py" not in bench.text_of(f"/proc/{other.pid}/cmdline"):
             pass
         with unittest.mock.patch.object(bench, "capture", lambda *a, **k: f"{other.pid}.\n"):
             with self.assertRaises(bench.Trouble):

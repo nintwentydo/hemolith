@@ -45,6 +45,8 @@ use its figures.
 - **It says what it's doing.** Each line has the time in UTC. `=== part 4 of 16` says how far it is, and a line comes every five minutes even if a step has nothing to say.
 - **It checks the disk first.** It stops at once if there might not be enough space.
 - **One database that fails doesn't stop the others.** See below.
+- **It can be stopped at any time.** The databases stay level, so what's finished can be compared. The page is written again after every turn, and a
+  stop loses one turn at most: 25 minutes of `final`. The same command goes on from there.
 - **It ends with `ALL DONE`,** and with exit code 1 if anything failed.
 - **Nothing can hang for ever.** Every command has a time limit, far above what it has ever needed.
 - **It has its folder to itself.** A second run in the same `--work` folder refuses to start, and so does one that would take over a container in use.
