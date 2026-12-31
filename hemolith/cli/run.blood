@@ -1,0 +1,139 @@
+// One request.
+namespace hemolith.cli
+
+/// Far more than a server takes.
+priv const MAX_REQUEST_BYTES: u64 = 67_108_864
+
+priv fn run_one(o: RunOptions) -> u8
+    needs { std.sys.Env, std.sys.Stdio, std.sys.Tty, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } fails { Usage } {
+    // Everything about the command itself is checked before it asks for a password.
+    let query = find_request(o)?
+    let ask = hemolith.client.Ask { query, parameters: read_parameters(o)?, write_id: read_write_id(o.write_id)?, time_limit_ms: .Some(read_time_limit(o.connection)?) }
+    if ask.write_id.is_some() && !o.structure && hemolith.client.only_reads(ask.query) { fail usage("--write-id is for a write, and this request only reads.") }
+    let db = connect(o.connection)?
+    defer hemolith.client.Client.close(move db)
+    let lost: Option<Lost> = .None
+    send(db, ask, o.structure, o.connection, if ask.write_id.is_some() { .CommandWithId } else { .Command }, mut lost)
+}
+
+/// Where a request came from, which settles how to ask about it again.
+@derive(Copy, Eq, Show)
+priv enum Source {
+    Command,
+    /// Its options had `--write-id`.
+    CommandWithId,
+    Shell,
+}
+
+/// Sends one request and writes out its answer, and gives back the exit code. An answer to a request that only
+/// reads can be any size. `lost` gets the ID of a write if nobody knows whether it happened.
+priv fn send(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, o: Connection, source: Source, mut lost: Option<Lost>) -> u8
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll, std.sys.Signals, std.sys.Process, std.sys.Threads, std.tasks.Tasks } {
+    if structure || ask.write_id.is_some() || !hemolith.client.only_reads(ask.query) {
+        // The ID is made here, so that it's known before the write ends. If there's no randomness for one, the
+        // library says so.
+        let named = ask.clone()
+        if ask.write_id.is_none() && (try std.Uuid.v7()) is .Ok(id) { named.write_id = .Some(id); named.write_id_is_new = true }
+        let ended = send_watched(db, named, structure, o, source)
+        lost = ended.lost
+        return ended.code
+    }
+    let p = new_printer(o.format, false, source)
+    let ended = try db.read_each(ask) { row => add_row(mut p, row.columns(), row.cells()) }
+    match move ended {
+        .Ok(last) => finish(mut p, .Some(last.columns), 0),
+        .Err(e) => return say_failure(e, p.shown, source),
+    }
+    let .Some(why) = p.trouble else { return WORKED }
+    say("The answer couldn't be written out: $why. What did come out isn't the whole answer, so don't use it.")
+    NO_ANSWER
+}
+
+/// Sends a write, and says how it ended. `at` is how far it has got. Once a signal has come, that has already
+/// been said, so this says nothing more.
+priv fn send_write(db: hemolith.client.Client, ask: hemolith.client.Ask, structure: bool, format: Format, source: Source, at: std.sync.Atomic<u32>) -> Ended
+    needs { std.sys.Stdio, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Dns, std.sys.Poll } {
+    let p = new_printer(format, true, source)
+    let sent = if structure { try db.change_structure(ask) } else { try db.write(ask) }
+    let done = match move sent { .Ok(done) => move done, .Err(e) => {
+        if !moves(at, SENDING, SAID) { return Ended { code: UNKNOWN, lost: .None } }
+        return Ended { lost: find_lost(e), code: say_failure(e, p.shown, source) }
+    } }
+    if !moves(at, SENDING, HAPPENED) { return Ended { code: UNKNOWN, lost: .None } }
+    print_whole(mut p, done.answer)
+    if !moves(at, HAPPENED, SAID) { return Ended { code: WORKED_UNSEEN, lost: .None } }
+    let .Some(why) = p.trouble else { return Ended { code: WORKED, lost: .None } }
+    say("The write happened, once. But its answer couldn't be written out: $why. Don't send it again as a new write.")
+    Ended { code: WORKED_UNSEEN, lost: .None }
+}
+
+priv fn find_lost(e: hemolith.client.Error) -> Option<Lost> {
+    if e.ending is .Unknown && e.write_id is .Some(id) { .Some(Lost { id, can_ask: e.can_ask_again() }) } else { .None }
+}
+
+priv fn print_whole(mut p: Printer, answer: hemolith.wire.Answer) needs { std.sys.Stdio } {
+    let .Some(table) = answer.table else { finish(mut p, .None, answer.changed); return }
+    let i: u64 = 0
+    while table.row(i) is .Some(cells) {
+        i += 1
+        if add_row(mut p, table.columns(), cells) is .Stop { return }
+    }
+    finish(mut p, .Some(table.columns()), answer.changed)
+}
+
+/// The text of the request, byte for byte. Asking about a write again only works with exactly the same text.
+priv fn find_request(o: RunOptions) -> str needs { std.sys.Fs, std.sys.Stdio } fails { Usage } {
+    if o.request.is_some() && o.file.is_some() { fail usage("Give the request itself or --file, and not both.") }
+    let text = if o.request is .Some(text) { text.clone() }
+        else if o.file is .Some(path) {
+            std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, .. } => fail usage("The request can't be read from $path: ${kind.message()}."),
+                _ => fail usage("$path isn't valid UTF-8."),
+            }
+        } else {
+            if std.sys.Stdio.is_tty(0) { fail usage("There's no request. Put it after run in quotes, or use --file PATH. To type requests one after another, use hemolith-cli shell.") }
+            let bytes = std.sys.Stdio.read_all_bytes(MAX_REQUEST_BYTES) catch { e => fail usage("The request can't be read from standard input: ${e.kind.message()}.") }
+            bytes.to_str() catch { _ => fail usage("The request on standard input isn't valid UTF-8.") }
+        }
+    if hemolith.client.progress(text) is .Empty { fail usage("The request is empty.") }
+    text
+}
+
+priv fn read_write_id(given: Option<str>) -> Option<std.Uuid> fails { Usage } {
+    let .Some(text) = given else { return .None }
+    let id = std.Uuid.parse(text) catch { _ => fail usage("--write-id isn't an ID. Copy it from the message that gave it to you.") }
+    if !hemolith.value.is_v7(id) { fail usage("--write-id isn't the ID of a write. Copy it from the message that gave it to you.") }
+    .Some(id)
+}
+
+/// Values aren't in the messages, because one could be a secret.
+priv fn read_parameters(o: RunOptions) -> Vec<hemolith.wire.Parameter> fails { Usage } {
+    let found: Vec<hemolith.wire.Parameter> = []
+    for given in o.param {
+        let (name, value) = split_parameter("--param", "VALUE", given, found)?
+        found.push(hemolith.wire.Parameter { name, value: .Plain(value) })
+    }
+    for given in o.param_json {
+        let (name, value) = split_parameter("--param-json", "JSON", given, found)?
+        // This makes sure that it's one value, and can't add anything beside it.
+        hemolith.value.check_json(value) catch { _ => fail usage("The value of $name in --param-json isn't JSON. Text needs double quotes inside the shell's own quotes, as in '$name=\"text\"'.") }
+        let request = std.bytes.Bytes.new()
+        request.push_str("{\"database\":\"d\",\"query\":\"q\",\"parameters\":{")
+        std.json.push_str(mut request, name)
+        request.push_str(":")
+        request.push_str(value)
+        request.push_str("}}")
+        let read = hemolith.wire.read_request(request.view_of()) catch { e => fail usage("The parameter $name can't be sent. ${e.message}") }
+        for p in move read.parameters { found.push(p) }
+    }
+    found
+}
+
+priv fn split_parameter(option: str, what: str, given: str, before: Vec<hemolith.wire.Parameter>) -> (str, str) fails { Usage } {
+    let at = given.find("=") ?? 0
+    if at == 0 { fail usage("$option has to be NAME=$what.") }
+    let name = given[0..at].clone()
+    if name.starts_with("$$") { fail usage("Leave the $$ off the name in $option.") }
+    for p in before { if p.name == name { fail usage("The parameter $name is there twice.") } }
+    (name, given[at + 1..given.len()].clone())
+}

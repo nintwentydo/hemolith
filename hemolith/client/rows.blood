@@ -1,0 +1,196 @@
+// Finding the rows in an answer while it's still arriving, so that a big one is never held whole.
+//
+// `hemolith.wire` only reads whole answers. So this finds where rows end, which only takes counting brackets
+// outside text, and gives `wire` a small whole answer made of the real columns and a batch of real rows. At
+// the end it gives `wire` the real answer with its rows taken out. So every byte is checked by the same
+// reader, and nothing passes here that wouldn't pass there.
+namespace hemolith.client
+
+/// The most this holds of any one thing: a row, what comes before the rows, or what comes after them.
+/// It's twice the longest row that Hemolith sends.
+priv const MAX_HELD_BYTES: u64 = 2 * hemolith.wire.MAX_ROW_BYTES
+
+priv struct Splitter {
+    /// What has arrived and isn't finished with.
+    priv held: std.bytes.Bytes,
+    /// The next byte of it to look at.
+    priv at: u64 = 0,
+    priv stage: Stage = .Before,
+    /// How many brackets are open. It counts from the answer's own `{`, or from a row's `[` in `Rows`.
+    priv depth: u64 = 0,
+    priv in_text: bool = false,
+    /// Whether the last byte was a backslash inside text.
+    priv escaped: bool = false,
+    // --- Before the rows ---
+    /// Where the last text began, and where the last key and its value did.
+    priv text_start: u64 = 0,
+    priv key: Option<str> = .None,
+    priv value_start: u64 = 0,
+    /// Everything up to the rows' own `[`, with it.
+    priv before: Vec<u8> = [],
+    /// The columns, as they were sent.
+    priv columns: Vec<u8> = [],
+    // --- In the rows ---
+    priv wants: Wants = .RowOrEnd,
+    /// Where the first row that hasn't been taken starts, and where the last row starts.
+    priv first_start: u64 = 0,
+    priv last_start: u64 = 0,
+    /// How many whole rows are waiting, and where the last of them ends.
+    priv waiting: u64 = 0,
+    priv whole_to: u64 = 0,
+}
+
+@derive(Copy, Eq, Show)
+priv enum Stage { Before, Rows, After }
+
+/// What can come next between two rows.
+@derive(Copy, Eq, Show)
+priv enum Wants { RowOrEnd, CommaOrEnd, Row }
+
+@derive(Copy, Eq, Show)
+priv enum SplitError {
+    /// It isn't an answer.
+    Bad,
+    /// One part of it is longer than Hemolith would send.
+    TooLong,
+}
+
+priv fn new_splitter() -> Splitter { Splitter { held: std.bytes.Bytes.with_capacity(4096) } }
+
+/// What came before the rows, or everything so far if there haven't been any.
+priv fn start_of(s: Splitter) -> [u8] from { s } { if s.stage is .Before { s.held.view_of() } else { s.before } }
+
+/// Looks at everything new in `held`.
+priv fn look(mut s: Splitter) fails { SplitError } {
+    while s.at < s.held.len() {
+        let b = s.held.byte(s.at)
+        s.at += 1
+        if s.in_text {
+            if s.escaped { s.escaped = false }
+            else if b == '\\' { s.escaped = true }
+            else if b == '"' { s.in_text = false }
+            continue
+        }
+        match s.stage {
+            .Before => look_before(mut s, b)?,
+            .Rows => look_in_rows(mut s, b)?,
+            // The end is read all at once, when it's all here.
+            .After => { s.at = s.held.len(); break },
+        }
+    }
+    let part = match s.stage { .Before => s.held.len(), .Rows => s.at - (if s.depth > 0 { s.last_start } else { s.whole_to }), .After => s.held.len() - s.whole_to }
+    if part > MAX_HELD_BYTES { fail SplitError.TooLong }
+}
+
+/// One byte outside text, before the rows.
+priv fn look_before(mut s: Splitter, b: u8) fails { SplitError } {
+    if b == '"' { s.in_text = true; s.text_start = s.at - 1 }
+    else if b == '{' || b == '[' {
+        if b == '[' && s.depth == 1 && s.key is .Some(key) && key == "rows" && is_blank(s.held.view_range(s.value_start, s.at - 1)) {
+            if s.columns.is_empty() { fail SplitError.Bad }
+            s.before = s.held.view_range(0, s.at).to_vec()
+            s.held.consume(s.at)
+            s.at = 0
+            s.depth = 0
+            s.stage = .Rows
+            return
+        }
+        s.depth += 1
+    }
+    else if b == '}' || b == ']' {
+        if s.depth == 0 { fail SplitError.Bad }
+        s.depth -= 1
+    }
+    else if s.depth != 1 { return }
+    else if b == ':' {
+        if s.text_start >= s.at { fail SplitError.Bad }
+        s.key = .Some(key_text(s.held.view_range(s.text_start, s.at - 1))?)
+        s.value_start = s.at
+    }
+    else if b == ',' {
+        if s.key is .Some(key) && key == "columns" { s.columns = s.held.view_range(s.value_start, s.at - 1).to_vec() }
+        s.key = .None
+    }
+}
+
+/// One byte outside text, from the rows' `[` on.
+priv fn look_in_rows(mut s: Splitter, b: u8) fails { SplitError } {
+    if s.depth > 0 {
+        if b == '"' { s.in_text = true }
+        else if b == '[' || b == '{' { s.depth += 1 }
+        else if b == ']' || b == '}' {
+            s.depth -= 1
+            if s.depth == 0 {
+                s.waiting += 1
+                s.whole_to = s.at
+                s.wants = .CommaOrEnd
+            }
+        }
+        return
+    }
+    if is_json_space(b) { return }
+    if b == '[' && !(s.wants is .CommaOrEnd) {
+        s.last_start = s.at - 1
+        if s.waiting == 0 { s.first_start = s.last_start }
+        s.depth = 1
+    }
+    else if b == ',' && s.wants is .CommaOrEnd { s.wants = .Row }
+    else if b == ']' && !(s.wants is .Row) {
+        s.stage = .After
+        // From here on `whole_to` is where the end starts, at this bracket.
+        s.whole_to = s.at - 1
+    }
+    else { fail SplitError.Bad }
+}
+
+/// Takes the whole rows that have arrived, or `.None` if there aren't any.
+priv fn take_rows(mut s: Splitter) -> Option<hemolith.wire.Table> fails { SplitError } {
+    if s.waiting == 0 { return .None }
+    let small = std.bytes.Bytes.with_capacity(s.columns.len() + s.whole_to - s.first_start + 64)
+    small.push_str("{\"columns\":")
+    small.push_bytes(s.columns)
+    small.push_str(",\"rows\":[")
+    small.push_bytes(s.held.view_range(s.first_start, s.whole_to))
+    small.push_str("],\"changed\":0,\"complete\":true}")
+    let answer = hemolith.wire.read_answer(small.view_of()) catch { _ => fail SplitError.Bad }
+    let .Some(table) = answer.table else { fail SplitError.Bad }
+    if table.row_count() != s.waiting { fail SplitError.Bad }
+    let used = s.whole_to
+    s.held.consume(used)
+    s.at -= used
+    s.whole_to = 0
+    s.waiting = 0
+    // Only right while a row is open, and otherwise the next row sets both.
+    s.last_start = s.last_start.saturating_sub(used)
+    s.first_start = s.last_start
+    .Some(table)
+}
+
+/// Reads the answer without its rows, once all of it is here. Rows that haven't been taken yet stay where
+/// they are. It's [[hemolith.wire.AnswerError.Incomplete]] if the rows never ended.
+priv fn read_end(s: Splitter) -> hemolith.wire.Answer fails { hemolith.wire.AnswerError } {
+    match s.stage {
+        .Before => hemolith.wire.read_answer(s.held.view_of())?,
+        .Rows => fail hemolith.wire.AnswerError.Incomplete,
+        .After => {
+            let end = s.held.view_range(s.whole_to, s.held.len())
+            let rest = std.bytes.Bytes.with_capacity(s.before.len() + end.len())
+            rest.push_bytes(s.before)
+            rest.push_bytes(end)
+            hemolith.wire.read_answer(rest.view_of())?
+        },
+    }
+}
+
+/// A key without its quotes and escapes.
+priv fn key_text(raw: [u8]) -> str fails { SplitError } {
+    let p = std.json.Pull.new(raw)
+    p.read_str() catch { _ => fail SplitError.Bad }
+}
+
+priv fn is_json_space(b: u8) -> bool { b == ' ' || b == '\n' || b == '\r' || b == '\t' }
+
+priv fn is_blank(bytes: [u8]) -> bool {
+    for b in bytes { if !is_json_space(b) { return false } }
+    true
+}

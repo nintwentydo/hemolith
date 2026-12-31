@@ -1,0 +1,157 @@
+/// Random requests, with the full check after every one, and the same trees again after a replay.
+///
+/// The full check only says whether the trees agree with each other. The comparison with the in-memory tables says whether the
+/// answers are right.
+namespace hemolith.tables
+
+/// How often each thing happened, so that the test can tell it wasn't about nothing.
+struct Tally { finished: u64 = 0, clash: u64 = 0, blocked: u64 = 0, missing: u64 = 0, taken: u64 = 0, too_many: u64 = 0, undone: u64 = 0, cleared: u64 = 0, opened: u64 = 0, too_long: u64 = 0, reshaped: u64 = 0, slow: u64 = 0 }
+
+/// Tables with every kind of link and rule between them.
+priv fn many_shapes() -> Vec<hemolith.schema.Change> {
+    [
+        new_table("A", [int_field("n"), text_field("t"), ref_field("up", ["A"], .Cascade), text_field("body")], [["n"]], .None),
+        new_table("B", [int_field("k"), ref_field("a", ["A"], .Restrict)], [["k", "a"]], .None),
+        new_table("Pair", [end_field("a", "A", .Cascade), end_field("b", "A", .Restrict), int_field("w")], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
+        new_table("Arrow", [end_field("start", "B", .Cascade), end_field("end", "A", .Cascade)], [], .Some(.From { start: "start", end: "end" })),
+        new_table("Mixed", [ref_field("x", ["A", "B"], .SetNull), ref_field("y", ["B"], .SetNull), text_field("t"), int_field("k")], [["t", "k"]], .None),
+        new_index("Mixed", ["k", "-t"]),
+        new_index("A", ["-t", "n"]),
+    ]
+}
+
+/// A row that this test put in, whether or not it's still there.
+@derive(Copy)
+struct Made { table: u32, number: u64, id: std.Uuid }
+
+priv fn any_row(schema: hemolith.schema.Schema, t: hemolith.schema.Table, made: [Made], own: std.Uuid, mut d: Dice) -> Vec<u8> fails { hemolith.value.Error } {
+    let given: Vec<(str, hemolith.value.Value)> = []
+    for f in t.fields {
+        if f.optional && d.chance(20) { continue }
+        let v: hemolith.value.Value = match f.kind {
+            .Int => .Int(d.pick(if f.name == "n" { 300 } else { 12 }).to_i64()),
+            .Text => .Text(if d.chance(if f.name == "body" { 40 } else { 2 }) { "long".repeat(300 + d.pick(900)) } else { "t${d.pick(6)}" }),
+            .Reference(targets) => {
+                let table = targets[d.pick(targets.len())]
+                point_at(table, any_target(table, table == t.number, made, own, mut d))
+            },
+            _ => .Missing,
+        }
+        given.push((f.name.clone(), v))
+    }
+    row_of(schema, t.name, given)?
+}
+
+/// Mostly a row that was put in lately, and now and then the row itself, or one that was never there.
+priv fn any_target(table: u32, can_be_own: bool, made: [Made], own: std.Uuid, mut d: Dice) -> std.Uuid {
+    if d.chance(1) { return uid(5000 + d.pick(3)) }
+    if can_be_own && d.chance(5) { return own }
+    let there = [x.id for x in made if x.table == table]
+    if there.is_empty() { return own }
+    there[there.len() - 1 - d.pick(std.num.min(there.len(), 25))]
+}
+
+/// One request with a few random changes in it. It can end in any way there is.
+priv fn any_request(mut s: Session, mut made: Vec<Made>, mut d: Dice, mut next_id: u64, mut next_name: u64, mut tally: Tally) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    let schema = m.schema().to_owned()
+    let new: Vec<Made> = []
+    let is_reshaped = false
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let steps = 1 + d.pick(4)
+        let done = try {
+            for _ in 0..steps {
+                let t = schema.tables()[d.pick(schema.tables().len())]
+                let rows = [x for x in made if x.table == t.number]
+                match d.pick(23) {
+                    x if x > 19 => {
+                        let changes = if d.chance(70) { any_change_to(schema, t, mut d, mut next_name) } else { any_change(schema, mut d, mut next_name) }
+                        // The schema package refuses some of these by itself.
+                        let applied: Option<hemolith.schema.Applied> = try hemolith.schema.apply(schema, changes, 777)
+                        if applied is .Some(a) {
+                            hemolith.run.Changes.restructure(a.schema, a.steps, hemolith.run.Cutoff {})?
+                            schema = a.schema.clone()
+                            is_reshaped = true
+                        }
+                    },
+                    x if x < 14 => {
+                        let own = d.chance(50)
+                        // Now and then an ID that has been used before.
+                        let id = if own { if d.chance(4) { uid(d.pick(next_id + 1)) } else { next_id += 1; uid(next_id) } } else { std.Uuid.nil() }
+                        let row = any_row(schema, t, made, id, mut d) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+                        let given: Option<std.Uuid> = if own { .Some(id) } else { .None }
+                        let got = hemolith.run.Changes.insert(t.number, given, row)?
+                        new.push(Made { table: t.number, number: got.number, id: got.id })
+                        made.push(Made { table: t.number, number: got.number, id: got.id })
+                    },
+                    x if x < 18 => if !rows.is_empty() {
+                        let x = rows[d.pick(rows.len())]
+                        let there = hemolith.run.Rows.number_of(t.number, x.id) catch { e => fail read_refusal(e) }
+                        if there == .Some(x.number) {
+                            let row = any_row(schema, t, made, x.id, mut d) catch { hemolith.value.Error { .. } => fail refused("bad_test_row", 0) }
+                            hemolith.run.Changes.update(t.number, x.number, row)?
+                        }
+                    },
+                    _ => if !rows.is_empty() {
+                        let cleared: Vec<hemolith.run.RowAt> = []
+                        let numbers = [rows[d.pick(rows.len())].number for _ in 0..1 + d.pick(2)]
+                        let _ = hemolith.run.Changes.delete(t.number, numbers, if d.chance(8) { 1 } else { 30 }, hemolith.run.Cutoff {}, mut cleared)?
+                        if !cleared.is_empty() { tally.cleared += 1 }
+                    },
+                }
+            }
+            hemolith.run.Changes.finish(.None, hemolith.run.Cutoff {})?
+        }
+        match done {
+            .Ok(_) => { tally.finished += 1; if is_reshaped { tally.reshaped += 1 } },
+            .Err(e) => {
+                match e {
+                    .UniqueClash { .. } => tally.clash += 1,
+                    .DeleteBlocked(_) => tally.blocked += 1,
+                    .MissingRow { .. } => tally.missing += 1,
+                    .IdTaken { .. } => tally.taken += 1,
+                    .TooManyRows => tally.too_many += 1,
+                    .KeyTooLong { .. } => tally.too_long += 1,
+                    .NotEmpty { .. } => {},
+                    .Failed(why) => { if why.code != "change_needs_every_row" { fail e }; tally.slow += 1 },
+                    _ => fail e,
+                }
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+                tally.undone += 1
+                // Rows that were never there are still worth pointing at now and then.
+                if d.chance(98) { made.truncate(made.len() - new.len()) }
+            },
+        }
+    }
+}
+
+test "random: every request leaves the trees agreeing, and a replay makes the same ones" (seed: u64) {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        create("/db", small())?
+        let d = Dice { state: seed * 7919 + 1 }
+        let made: Vec<Made> = []
+        let (next_id, next_name): (u64, u64) = (0, 0)
+        let tally = Tally {}
+        let is_new = true
+        let before: Vec<(u64, u64, u64)> = []
+        for _ in 0u64..8 {
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            if is_new { restructure_now(mut s, many_shapes())?; is_new = false }
+            // What came from the log has to be what was there before, down to the byte.
+            if tally.opened > 0 { assert fingerprint(mut s)? == before }
+            tally.opened += 1
+            for _ in 0u64..25 {
+                any_request(mut s, mut made, mut d, mut next_id, mut next_name, mut tally)?
+                check_all_is_well(mut s)?
+            }
+            before = fingerprint(mut s)?
+        }
+        assert tally.finished > 40 && tally.undone > 10 && tally.reshaped > 5 && tally.slow > 0
+    }
+}

@@ -386,12 +386,16 @@ priv fn mem_earlier(s: MemState, write: WriteKey) -> Earlier fails { ChangeError
 /// What's known about a write ID. An app makes an ID when it first sends the write, so the time in it says
 /// whether a missing record means that the write is new.
 priv fn mem_standing(s: MemState, write: WriteKey) -> Earlier fails { ChangeError } {
-    // The first 48 bits are milliseconds since 1970, so this can't overflow.
-    if !hemolith.value.is_v7(write.id) || (write.id.hi >> 16).to_i64() > s.now.saturating_add(MEM_DAY) / MEM_MILLISECOND { fail .BadWriteId }
-    match s.replies.get_view(MemId { id: write.id }) {
-        .Some(r) => if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different },
-        .None => if s.newest_gone is .Some(last) && !(write.id.cmp(last) is .Greater) { .Expired } else { .New },
+    if !hemolith.value.is_v7(write.id) { fail .BadWriteId }
+    // This comes before anything about the clock. If the clock has gone back, a write that was saved can look as if it's
+    // from too far ahead, and refusing it would make the app send it again with a new ID.
+    if s.replies.get_view(MemId { id: write.id }) is .Some(r) {
+        return if r.saved.write == write { .Same(r.saved.reply.clone()) } else { .Different }
     }
+    if s.newest_gone is .Some(last) && !(write.id.cmp(last) is .Greater) { return .Expired }
+    // The first 48 bits are milliseconds since 1970, so this can't overflow.
+    if (write.id.hi >> 16).to_i64() > s.now.saturating_add(MEM_DAY) / MEM_MILLISECOND { fail .BadWriteId }
+    .New
 }
 
 priv fn mem_forget_old(mut s: MemState) {

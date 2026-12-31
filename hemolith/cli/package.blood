@@ -1,0 +1,10 @@
+Package {
+    name: "hemolith.cli"
+    entry: "hemolith.cli.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "hemolith.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
+        Dep { name: "hemolith.value", caps: [] },
+        Dep { name: "hemolith.wire", caps: [] },
+    ]
+}
