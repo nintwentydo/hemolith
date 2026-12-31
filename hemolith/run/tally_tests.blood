@@ -125,8 +125,13 @@ test "shortcuts: a condition that can be refused sees every route before the one
         for (a, b) in [(1u64, 2u64), (2, 3), (2, 4)] { parts.push("insert into Link set a = ${crowd_id(a)}, b = ${crowd_id(b)}") }
         let setup = std.text.join(parts, "; ")
         let (from, wish, not_three) = ("from paths(Link, 2) where start.id = ${crowd_id(1)}", "6 / end.n > 0", "end.id != ${crowd_id(3)}")
-        for text in ["select end.id as e, count(*) as n $from and $wish and $not_three group by end", "select end.id as e, hops $from and $wish and $not_three"] {
-            assert both_say_afresh(setup, text, Params.new())?.starts_with("divide_by_zero")
+        // A plain comparison, and conditions that aren't one.
+        for one in [wish.clone(), "($wish or end.n = 9)", "not ($wish)", "end.name in ('p4', 'p' || 6 / end.n)"] {
+            for text in ["select end.id as e, count(*) as n $from and $one and $not_three group by end", "select end.id as e, hops $from and $one and $not_three"] {
+                let said = both_say_afresh(setup, text, Params.new())?
+                if !said.starts_with("divide_by_zero") { dbg("$text: $said") }
+                assert said.starts_with("divide_by_zero")
+            }
         }
         // Without the one that can't be worked out, there's an answer.
         let said = both_say_afresh(setup, "select end.name as e, count(*) as n $from and end.n > 0 and $not_three group by end", Params.new())?

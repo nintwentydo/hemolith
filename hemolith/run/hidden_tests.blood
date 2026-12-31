@@ -653,3 +653,21 @@ test "how much a delete counts says nothing about hidden tables" {
         assert effort_of_delete(secret, [])? > plain
     }
 }
+
+test "shortcuts: what a login can't read stays out of a refusal, whatever order the tables are named in" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(std.text.join(["create table $t (n int unique); insert into $t set n = 1" for t in ["A", "B", "C", "D", "E"]], "; "))?
+        defer MemoryStore.release(move store)
+        for order in [["A", "B", "C", "D", "E"], ["E", "D", "C", "B", "A"], ["C", "E", "A", "D", "B"], ["D", "A", "E", "B", "C"], ["B", "C", "D", "E", "A"]] {
+            for clash in order {
+                let text = std.text.join(["insert into $t set n = ${if t == clash { 1u64 } else { 2 }}" for t in order], "; ")
+                let words = "Two rows of $clash have the same n, which has to be unique"
+                // Only someone who can read them hears which two rows.
+                assert say(store, text, Params.new(), anything).contains("$words: ")
+                let said = say(store, text, Params.new(), { need => need.action is .Add })
+                if !said.contains("$words.") { dbg("$text: $said") }
+                assert said.contains("$words.")
+            }
+        }
+    }
+}

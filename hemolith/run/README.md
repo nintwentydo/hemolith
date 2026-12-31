@@ -77,7 +77,7 @@ Nobody has to ask for these. `Ready.explain` says which ones a request gets.
   and only reads the people whose count is high enough to be in the answer.
 
 Each one only chooses which rows to read. Every condition is still checked on every row,
-so a shortcut can find a row too many without harm, but never one too few. Four rules
+so a shortcut can find a row too many without harm, but never one too few. Five rules
 are easy to break:
 
 - **A row past the limit can still refuse the request**, by dividing by zero for
@@ -88,9 +88,12 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So a shortcut can never get a request
-  refused, and it never makes one do more than twice the work it's allowed. `turns.blood`
+  The start of an order is given up like that too. So neither of those can get a request
+  refused, and they never make one do more than twice the work it's allowed. `turns.blood`
   has the details.
+- **An index for a range or a whole order isn't given up.** When most rows match, it can
+  cost up to twice as much as reading the table. A request that's close to its limit can
+  then be refused, though it would have had enough work without the index.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.
