@@ -32,11 +32,11 @@ After each, this is what has to be true:
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
   - The server only ever ended because this ended it.
   - Someone's links to another disk stay when their database is removed, and the log says so.
+  - The server starts while one database's disk hangs, and the others work.
 
-Four things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+Three things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
-  - While one database's disk hangs, the server can't start at all.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
   - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
 
@@ -1619,6 +1619,27 @@ def linked(kit):
         return "Removing a database with its log on another disk left the links there, and the log said so."
 
 
+def starts_beside(kit):
+    """The server starts while one database's disk hangs, and the others work. That one is all there once its disk is back."""
+    with ready(kit, "log | data", "known", 5, random.Random(1)) as c:
+        c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
+        c.server.begin()
+        until = time.monotonic() + 30
+        while not c.disks.hanging() and time.monotonic() < until:
+            need(c.server.alive(), f"it ended while it started: {c.server.log()}")
+            time.sleep(0.01)
+        need(c.disks.hanging(), "no disk hung while it started, so this shows nothing")
+        until = time.monotonic() + c.kit.patience
+        while not c.server.find_port():
+            need(c.server.alive() and time.monotonic() < until, f"one database's disk hangs, and after {c.kit.patience} s the server still doesn't listen: {c.server.log()}")
+            time.sleep(0.01)
+        c.works_beside()
+        c.disks.mend()
+        c.kill()
+        need(c.look() == "all there", "it isn't all there")
+        return "The server started while a database's disk hung, and the others worked."
+
+
 # What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
 
 def known_kills(kit, number, data, log, what):
@@ -1680,33 +1701,6 @@ def known_kills_shop(kit):
     return known_kills(kit, 4, "data/databases/1/data", "far/1/log", "the server refuses to open a database")
 
 
-def known_start(kit):
-    """Whether one database on a hanging disk stops the whole server from starting."""
-    with ready(kit, "log | data", "known", 5, random.Random(1)) as c:
-        c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
-        c.server.begin()
-        until = time.monotonic() + 30
-        while not c.disks.hanging() and time.monotonic() < until:
-            need(c.server.alive(), f"it ended while it started: {c.server.log()}")
-            time.sleep(0.01)
-        need(c.disks.hanging(), "no disk hung while it started, so this shows nothing")
-        until = time.monotonic() + c.kit.patience
-        while not c.server.find_port() and time.monotonic() < until:
-            time.sleep(0.01)
-        is_up = c.server.find_port()
-        if is_up:
-            c.works_beside()
-        c.disks.mend()
-        until = time.monotonic() + 60
-        while not c.server.find_port():
-            need(c.server.alive() and time.monotonic() < until, f"the disk came back, and it still doesn't start: {c.server.log()}")
-            time.sleep(0.01)
-        c.kill()
-        need(c.look() == "all there", "it isn't all there")
-        return None if is_up else f"the server didn't listen after {c.kit.patience} s, because it opens every database first and one was on a hanging disk", (
-            "the server starts while a database's disk hangs")
-
-
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     options.add_argument("--program", help="the server, or it's built first")
@@ -1729,7 +1723,7 @@ def main():
     if given.every is not None and given.every < 1 or given.at_once < 1:
         options.error("--every and --at-once are 1 or more")
     kinds = {kind: count for kind, (_, count) in CASES.items() if not only or kind in only}
-    checks = (linked, known_kills_users, known_kills_shop, known_start) if (not only or "known" in only) and splits[0] == "log | data" else ()
+    checks = (linked, starts_beside, known_kills_users, known_kills_shop) if (not only or "known" in only) and splits[0] == "log | data" else ()
     if not kinds and not checks:
         options.error("the known faults are only looked at in log | data")
     stopped = []
