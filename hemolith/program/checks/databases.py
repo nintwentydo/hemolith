@@ -494,6 +494,52 @@ def odd_names(program):
         c = server.client()
         for i, name in enumerate(names):
             check(c.value("select n from T", database=name) == i, f"{name!r} has something else in it after a restart")
+        server.stop()
+        lines = server.command("databases", server.data).stdout.split("\n")[:-1]
+        check(len(lines) == len(names) and "new\\u{a}line" in lines, f"the {len(names)} databases take {len(lines)} lines: {lines}")
+        ran = subprocess.run([server.program, "setup", os.fsencode(server.folder) + b"/not utf-8 \xff", "ann"], capture_output=True)
+        check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"a folder whose name isn't UTF-8 got {ran.returncode}: {ran.stderr}")
+
+
+def what_stays(program):
+    """Someone has a file of their own in the folders of many databases, and all of those are removed. The log says about each folder that
+    it stays, and why, however many there are and whatever else is going on."""
+    names = [f"d{i}" for i in range(12)]
+    # Each change to the list takes a while. So the files are often gone before their folder can go off the list.
+    with Real(program, names, slow=(150, "users/"), cache_mb=8) as server:
+        folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+        for folder in folders:
+            (folder / "notes.txt").write_text("mine")
+        server.start()
+        c = server.client()
+        for name in names:
+            c.manage("remove_database", database=name)
+        until = time.monotonic() + 60
+        while (missing := [f.name for f in folders if f"databases/{f.name} stays" not in server.log()]) and time.monotonic() < until:
+            time.sleep(0.05)
+        check(not missing, f"the log never said that these stay: {missing}")
+        check("can't be sure" not in server.log(), "the log says that it isn't sure whose folder it was, after it deleted the files in it")
+        check(all([p.name for p in f.iterdir()] == ["notes.txt"] for f in folders), "something else is in the folders now")
+        server.stop()
+        for folder in folders:
+            shutil.rmtree(folder)
+    # The same for databases that can't be opened. There's no room for them all, so the log counts the rest.
+    with Real(program, names, cache_mb=8) as server:
+        for i in range(len(names)):
+            shutil.rmtree(server.data / "databases" / str(i + 1))
+        server.start()
+        until = time.monotonic() + 30
+        while "can't be opened: " not in server.log().split("besides those")[-1] and time.monotonic() < until:
+            time.sleep(0.05)
+        said = server.log()
+        named, others = len(set(re.findall(r"Database (\d+) can't be opened", said))), re.search(r"besides those that can't be opened: (\d+)", said)
+        check(others is not None and named + int(others[1]) == len(names), f"{len(names)} databases can't be opened, and the log says: {said[:1500]}")
+    # `databases` can be a disk of its own, and many of those have this in them from the start.
+    with Real(program, ()) as server:
+        data = server.folder / "on a disk of its own"
+        (data / "databases/lost+found").mkdir(parents=True)
+        ran = server.command("setup", data, "ann", works=False)
+        check(ran.returncode == 0 and (data / "databases/lost+found").is_dir(), f"setup beside a lost+found ended with {ran.returncode}: {ran.stderr}")
 
 
 def busy_disk(program):
@@ -867,7 +913,7 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, odd_settings]
+CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, odd_settings]
 
 
 def main():

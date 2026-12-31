@@ -94,7 +94,12 @@ priv fn is_beheaded(folder: str) -> bool needs { std.sys.Fs } fails { Error } {
     if std.sys.Fs.exists("${own_folder(folder)}/data") catch { e => fail disk_error(e) } { return false }
     if !(std.sys.Fs.exists("$folder/databases") catch { e => fail disk_error(e) }) { return false }
     let found = std.sys.Fs.list("$folder/databases") catch { e => fail disk_error(e) }
-    found.len() > 0
+    // Every database's folder is called after its number. A disk of its own often has a `lost+found` too.
+    for f in found {
+        let number: Option<u64> = try std.text.parse_u64(f.name)
+        if number.is_some() { return true }
+    }
+    false
 }
 
 /// Opens everything in a folder. Only one program can have it open.
