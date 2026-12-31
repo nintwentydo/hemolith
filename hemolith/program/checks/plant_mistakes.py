@@ -96,6 +96,8 @@ MISTAKES = [
     ("a parameter can name a table that's hidden", "hemolith/run/sight.blood",
      "    let .Some(t) = q.everything.table_named(name) else { return .None }\n    if hides(q, t.number) { return .None }\n    .Some(t)",
      "    q.everything.table_named(name)", ("params.py",)),
+    ("a list with more than two things in it loses the rest", E + "words.blood",
+     "for at in 0..place.count {", "for at in 0..std.num.min(place.count, 2) {", ("random_cases.py", "--seeds", "2", "--count", "100")),
     ("settings are used before they're checked", "hemolith/server/server.blood",
      "    let _ = check_settings(settings)?\n    make_room_for_files", "    make_room_for_files", databases("odd_settings")),
     ("SIGTERM can reach a thread that isn't waiting for it", P + "program.blood",

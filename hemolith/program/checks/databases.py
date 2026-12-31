@@ -6,7 +6,7 @@
 
 import argparse
 import collections
-import fcntl
+import itertools
 import json
 import os
 import random
@@ -14,9 +14,7 @@ import re
 import shutil
 import signal
 import statistics
-import struct
 import sys
-import termios
 import threading
 import time
 import traceback
@@ -364,9 +362,15 @@ def stuck_log(program):
         server.is_stuck = True
         for _ in range(1500):
             c.ask("select count(*) as n from T")
-        waiting = struct.unpack("i", fcntl.ioctl(server.pipe, termios.FIONREAD, b"0000"))[0]
-        # A pipe holds 65,536, and the server stops when there may not be room for its next piece of 4,096.
-        check(waiting > 50_000, f"only {waiting} bytes are waiting in the pipe, so this shows nothing")
+        # The server stops before the pipe is quite full. This fills what's left, so that not even one more letter fits.
+        end = os.open(f"/proc/{server.process.pid}/fd/2", os.O_WRONLY | os.O_NONBLOCK)
+        for size in (4096, 1):
+            try:
+                while True:
+                    os.write(end, b"x" * size)
+            except BlockingIOError:
+                pass
+        os.close(end)
 
         def longest(what, ask, seconds=4):
             """The longest that anyone waited, while the flushes of what's in `what` fail."""
@@ -379,7 +383,7 @@ def stuck_log(program):
             server.mend()
             return worst
 
-        names = iter(range(10_000))
+        names = itertools.count()
         got = collections.Counter()
 
         def manage():
@@ -462,18 +466,21 @@ def busy_disk(program):
         threads = [threading.Thread(target=make, args=(name,)) for name in ("a", "b", "c")]
         for t in threads:
             t.start()
-        waits = []
+        waits, together = [], 0
         while any(t.is_alive() for t in threads):
             started = time.monotonic()
-            admin.manage("replace_password", user="cat")
+            # Other programs keep the disk busy too, so one flush of the small database can take seconds.
+            while refusal(admin.manage, "replace_password", user="cat") == "management_busy":
+                pass
             waits.append(time.monotonic() - started)
+            together = max(together, len(list(server.data.glob("databases/*/new.*"))))
             time.sleep(0.05)
         for t in threads:
             t.join()
-        print(f"  3 databases took {min(made):.1f} to {max(made):.1f} s to make, and {len(waits)} new passwords meanwhile took {max(waits):.2f} s at most")
+        print(f"  3 databases took {min(made):.1f} to {max(made):.1f} s to make, and {len(waits)} new passwords meanwhile took {statistics.median(waits):.2f} s, and {max(waits):.2f} s at most")
         check(min(made) > 1.5, "the disk wasn't slow, so this tested nothing")
-        check(max(waits) < min(made) / 4, "a new password had to wait for a database's files")
-        check(max(made) < 2 * min(made), "the databases waited for each other")
+        check(len(waits) >= 8 and statistics.median(waits) < min(made) / 8, "a new password had to wait for a database's files")
+        check(together == 3, f"only {together} databases were being made at the same time")
         check(sorted(admin.manage("list_databases")["databases"]) == ["a", "b", "c"], "they aren't all there")
 
 

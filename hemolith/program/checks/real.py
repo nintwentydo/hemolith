@@ -60,9 +60,9 @@ class Patient(Client):
             raise TimeoutError(f"no answer after {self.http.timeout} s. {self.server.look()}") from None
 
 
-def build(source=WORKSPACE, into=None):
+def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
     into = Path(into or tempfile.mkdtemp(prefix="hemolith-built-", dir=os.environ.get("CHECK_FOLDER"))) / "server"
-    made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", "hemolith.program.main", "--release", "-o", str(into)],
+    made = subprocess.run(["blood", "--db", str(into.parent / "db"), "build", entry, "--release", "-o", str(into)],
                           cwd=source, capture_output=True, text=True, timeout=600)
     if made.returncode:
         raise SystemExit(f"The server didn't build:\n{made.stdout}{made.stderr}")
