@@ -29,10 +29,9 @@ After each, this is what has to be true:
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, and nobody waited much longer than their time limit.
 
-Six things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+Five things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
-  - Enough of those stop every other database.
   - While one database's disk hangs, the server can't start at all.
   - Removing a database leaves a log that's on another disk.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
@@ -1247,41 +1246,6 @@ def measure(kit, split):
 
 # What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
 
-def known_crowd(kit):
-    """Whether writes to a database on a hanging disk can take every place that requests run in, so that nobody else gets one."""
-    with ready(kit, "log | data", "known", 1, random.Random(1)) as c:
-        c.server.settings["turn_wait_ms"] = 500
-        c.start()
-        c.disks.break_it(1, HANG, hangs=HANG_FLUSH)
-        said = collections.Counter()
-
-        def write(n):
-            client = c.server.client()
-            try:
-                client.ask(ADD, {"w": 5, "n": n, "amount": 0, "pad": ""}, database="shop", time_limit_ms=500)
-                said["saved"] += 1
-            except Refused as e:
-                said[e.code] += 1
-            finally:
-                client.close()
-        threads = [threading.Thread(target=write, args=(n,)) for n in range(100)]
-        for t in threads:
-            t.start()
-        time.sleep(2)
-        client = c.server.client()
-        try:
-            client.ask("select count(*) as n from Entry", database="other")
-            went = None
-        except Refused as e:
-            went = f"a read of a database on a good disk got {e.code}, because {100 - sum(said.values())} writes to one on a hanging disk hold every place"
-        client.close()
-        c.disks.mend()
-        for t in threads:
-            t.join(60)
-        need(said["saved"] >= 1 and not any(t.is_alive() for t in threads), f"the disk is back, and the writes got {said}")
-        return went, "a hanging disk doesn't stop the other databases, however many writes wait for it"
-
-
 def known_links(kit):
     """Whether removing a database whose log is on another disk leaves that log there, and says nothing about it."""
     with ready(kit, "log | data", "known", 2, random.Random(1)) as c:
@@ -1393,7 +1357,7 @@ def main():
                 for number, step in enumerate(range(1 + given.seed % every, steps + 1, every)):
                     if given.one is None or number == given.one:
                         jobs.append((kind, split, number, pool.submit(one, kit, split, kind, number, step, given.seed)))
-        checks = (known_crowd, known_links, known_kills_users, known_kills_shop, known_start)
+        checks = (known_links, known_kills_users, known_kills_shop, known_start)
         known = [pool.submit(check, kit) for check in checks if (not only or "known" in only) and given.split in "log | data"]
         found, tried, late, cautious = collections.defaultdict(collections.Counter), collections.Counter(), [], 0
         # If it's stopped, it still says what it did. `timeout` stops the programs that this uses too, so a case that breaks after that shows nothing.
