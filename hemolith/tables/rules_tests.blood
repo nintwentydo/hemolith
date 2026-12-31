@@ -528,3 +528,130 @@ test "rules: a row that points at something deleted is in the way, even if its d
         }
     }
 }
+
+test "rules: a reference that changes while it's waiting only waits for what it points at now" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict)], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        for deletes in [false, true] {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            let link = index_of(schema, "C", "p")
+            // The IDs this turn uses.
+            let base: u64 = if deletes { 100 } else { 0 }
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                if deletes {
+                    let gone = put_row(schema, "P", base + 1, [])?
+                    let _ = remove(schema, "P", [gone], 1)?
+                }
+                // One gives up on a row that never comes, or that has gone.
+                let first = put_row(schema, "C", base + 11, [("p", ref_to(p, base + 1))])?
+                change_it(schema, "C", first, [("p", .Missing)])?
+                // One moves from a row that comes later to another that does too.
+                let second = put_row(schema, "C", base + 12, [("p", ref_to(p, base + 2))])?
+                change_it(schema, "C", second, [("p", ref_to(p, base + 3))])?
+                let old = put_row(schema, "P", base + 2, [])?
+                assert whole_links(link, p, old)? == Vec.new<(u64, u64)>()
+                let new = put_row(schema, "P", base + 3, [])?
+                assert whole_links(link, p, new)? == [(second, 0u64)]
+                assert whole_links(link, p, old)? == Vec.new<(u64, u64)>()
+                save_it()?
+            }
+        }
+        check_database(db)?
+    }
+}
+
+test "rules: the first row that points at nothing is the one that's named" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("a", ["P"], .Restrict), ref_field("b", ["P"], .Restrict)], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (p, c) = (number_of_table(schema, "P"), number_of_table(schema, "C"))
+        provide { Tables.Stored(m) } {
+            // The first row only waits with its second field, and that still comes before anything in a later row. It doesn't matter
+            // which row started to wait first.
+            for backwards in [false, true] {
+                begin_now()?
+                let rows = [put_row(schema, "C", 11, [])?, put_row(schema, "C", 12, [])?, put_row(schema, "C", 13, [])?]
+                for n in 0..3u64 {
+                    let i = if backwards { 2 - n } else { n }
+                    let given: Vec<(str, hemolith.value.Value)> = [("b", ref_to(p, 70 + i))]
+                    if i != 0 { given.push(("a", ref_to(p, 80 - i))) }
+                    change_it(schema, "C", rows[i], given)?
+                }
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.MissingRow { table: c, slot: 1, id: uid(11), target: hemolith.value.RowRef { table: p, id: uid(70) } })
+                hemolith.run.Changes.undo()
+            }
+            // Both fields of one row.
+            begin_now()?
+            let _ = put_row(schema, "C", 11, [("a", ref_to(p, 80)), ("b", ref_to(p, 70))])?
+            assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.MissingRow { table: c, slot: 0, id: uid(11), target: hemolith.value.RowRef { table: p, id: uid(80) } })
+            hemolith.run.Changes.undo()
+        }
+    }
+}
+
+test "rules: a deleted row isn't a target any more, and a delete counts every row that went" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("C", [ref_field("stays", ["P"], .Restrict), ref_field("goes", ["P"], .Cascade), ref_field("clears", ["P"], .SetNull)], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let p = number_of_table(schema, "P")
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1..=4u64 { let _ = put_row(schema, "P", i, [])? }
+            for i in 1..=3u64 { let _ = put_row(schema, "C", 10 + i, [("stays", ref_to(p, i))])? }
+            for i in 4..=5u64 { let _ = put_row(schema, "C", 10 + i, [("goes", ref_to(p, 4))])? }
+            for i in 6..=8u64 { let _ = put_row(schema, "C", 10 + i, [("clears", ref_to(p, 4))])? }
+            let stays = index_of(schema, "C", "stays")
+            assert whole_targets(stays, p)? == [1u64, 2, 3]
+            let _ = remove(schema, "P", [2], 1)?
+            assert whole_targets(stays, p)? == [1u64, 3]
+            // Row 4 and the two that go with it. The three that are only cleared don't count.
+            let cleared: Vec<hemolith.run.RowAt> = []
+            assert hemolith.run.Changes.delete(p, [4], 6, hemolith.run.Cutoff {}, mut cleared)? == 3
+            assert [x.number for x in cleared] == [6u64, 7, 8]
+            // Asking for a row twice, or for one that's gone already, doesn't count either.
+            let alone = put_row(schema, "P", 5, [])?
+            assert hemolith.run.Changes.delete(p, [alone, 4, alone, 2], 6, hemolith.run.Cutoff {}, mut cleared)? == 1
+            assert (try save_it()) is .Err(.DeleteBlocked(b)) && b.len() == 1 && b[0].count == 1 && b[0].first == [uid(12)]
+            hemolith.run.Changes.undo()
+        }
+    }
+}
+
+test "rules: two rows that clash are named even if the structure changed after them" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("A", [int_field("n")], [["n"]], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let m = s.start()?
+        defer m.close()
+        let schema = m.schema()
+        let (a, unique) = (number_of_table(schema, "A"), schema.tables()[0].uniques[0].number)
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            for i in 1..=3u64 { let _ = put_row(schema, "A", i, [("n", .Int(if i == 1 { 7 } else { 8 }))])? }
+            let _ = restructure_here([new_table("New", [int_field("n")], [], .None)])?
+            assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(.UniqueClash { table: a, index: unique, ids: (uid(2), uid(3)) })
+        }
+    }
+}

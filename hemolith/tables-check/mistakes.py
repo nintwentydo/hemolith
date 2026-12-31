@@ -130,7 +130,8 @@ MISTAKES = [
     ("a write at the floor is new", ROWS, (REPLIES, "    if !(std.bytes.cmp(key, floor) is .Greater) { return .Expired }\n", "")),
     ("replies are never cleared", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep >= ms || old.len() < CLEARED {")),
     ("a reply that isn't old goes too", ROWS, (REPLIES, "        if time_of(id) + keep >= ms || old.len() == CLEARED {", "        if time_of(id) + keep / 2 >= ms || old.len() == CLEARED {")),
-    ("finish keeps a second reply for one write", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),
+    ("finish doesn't look at the reply before it keeps it", ROWS, (FINISH, "    if reply is .Some(r) { check_reply(m, mut d.trees.write[0], r, now)? }\n", "")),
+    ("finish keeps a second reply for one write", ROWS, (REPLIES, "        .Same(_) | .Different => fail refused(\"write_id_used\", 0),\n", "        .Same(_) | .Different => {},\n")),
     ("the reply isn't in the log", SAVING, (FINISH, "        push_reply(mut r, saved, floor)\n", "        let _ = floor\n")),
     ("the floor isn't in the log", SAVING, (RECORD, "    if floor is .Some(id) {\n", "    if floor is .Some(id) && id == saved.write.id {\n")),
     ("a kept refusal isn't in the log", SAVING, (REPLIES, "    push_reply(mut record, r, floor)\n", "    let _ = floor\n")),
@@ -172,5 +173,7 @@ MISTAKES = [
     ("a request that failed can carry on", ROWS, (LAYER, "        .Failed => fail refused(\"must_undo\", 0),\n", "        .Failed => {},\n")),
     ("half of a change that failed can be read", ROWS, (LAYER, "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", "")),
     ("reads after a save come from before it", ROWS, (LAYER, "    if d.is_over { fail fault(\"request_over\", 0) }\n", "")),
-    ("reads after a save that failed come from before it", SAVING, (LAYER, FOR_READING, FOR_READING.replace("    check_undone(d)?\n", ""))),
+    ("reads after a save that failed come from before it", SAVING,
+     (LAYER, "    if d.phase is .Failed { fail fault(\"must_undo\", 0) }\n", "    if d.phase is .Failed && d.trees.is_writing() { fail fault(\"must_undo\", 0) }\n"),
+     (LAYER, FOR_READING, FOR_READING.replace("    check_undone(d)?\n", ""))),
 ]
