@@ -130,6 +130,9 @@ pub struct Applied {
     /// In the order of the changes, and only what the finished schema needs. If a later change undid
     /// an earlier one, neither is here. If one step refuses, nothing in the list can happen.
     ///
+    /// Steps for one change are in the order the tables were made, and then in the order of the table's
+    /// fields. So of all the steps that a table's rows fail, the first is the one to refuse for.
+    ///
     /// They're all about the finished schema, so they don't have to be done in this order. Rewrite a
     /// row first, then check it and put it in the new indexes.
     pub steps: Vec<Step>,
@@ -156,11 +159,9 @@ pub enum Work {
     /// Every index that the old schema didn't have gets one of these or a `BuildUnique`, even one
     /// that only has a new number because a field moved.
     BuildIndex { index: u32 },
-    /// Read every row and refuse if one doesn't fit. That covers a new check, a check on a field
-    /// whose type changed, a field that's now required, a choice that's gone and a table a reference
-    /// can't point to any more. A row that's older than a field counts as having what the field's
-    /// `before` says.
-    CheckRows,
+    /// Read every row and refuse if one doesn't fit what `why` says. A row that's older than a field
+    /// counts as having what the field's `before` says.
+    CheckRows { why: Demand },
     /// Both: read every row, build the index for a unique rule and refuse if two rows clash.
     BuildUnique { index: u32 },
     /// It only works if the table has no rows, because they'd have nothing in a required field.
@@ -172,6 +173,26 @@ pub enum Work {
     /// refuse. Never match choices by their text, because the same list can rename them. For any
     /// other type it's empty, and `value.fit` does the work.
     Rewrite { from: u16, to: u16, choices: Vec<ChoiceMove> },
+}
+
+/// What a change asks of rows that are already saved. Slots are the finished schema's.
+///
+/// If one change takes several choices or tables away from a field, there's a step for each.
+@derive(Copy, Eq, Show)
+pub enum Demand {
+    /// The field has to have something in it now.
+    Required { slot: u16 },
+    /// The field can't have this choice any more. It goes by the number that saved rows have, even if the same list moves the field.
+    Choice { slot: u16, choice: u16 },
+    /// The reference can't point at this table any more.
+    Target { slot: u16, table: u32 },
+    /// The table's checks have to be asked again. One is new, or mentions a field whose type changed.
+    Rules,
+}
+
+/// The field it's about, or `.None` for the table's checks.
+pub fn Demand.slot(d: Demand) -> Option<u16> {
+    match d { .Required { slot } | .Choice { slot, .. } | .Target { slot, .. } => .Some(slot), .Rules => .None }
 }
 
 /// A choice in the old type, and the one that takes its place in the new type, by number.

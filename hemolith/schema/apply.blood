@@ -43,17 +43,33 @@ priv struct GoneEnum { change: u64, number: u32, name: str, choices: Vec<Choice>
 /// let applied = apply(schema, [.RenameTable { table: "Depot", to: "Warehouse" }], now)?
 /// ```
 pub fn apply(s: Schema, changes: [Change], now: i64) -> Applied fails { Error } {
-    let d = Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now }
-    for i in 0..changes.len() {
-        d.at = i
-        make(mut d, s, changes[i]) catch { e => fail at_change(move e, i) }
-    }
+    let d = make_each(s, changes, now)?
     find_waiting(mut d)?
     check_gone(d)?
     check_schema(d.schema)?
     let steps = find_steps(s, d)
     let Draft { schema, .. } = move d
     Applied { schema, steps }
+}
+
+/// What's wrong with the first of these changes that can't be made, or `.None` if they all can.
+///
+/// It's for a list that isn't finished, so it leaves out the rules that wait until a list ends. A later
+/// change could still put those right.
+pub fn first_refused(s: Schema, changes: [Change], now: i64) -> Option<Error> {
+    match try make_each(s, changes, now) {
+        .Ok(_) => .None,
+        .Err(e) => .Some(e),
+    }
+}
+
+priv fn make_each(s: Schema, changes: [Change], now: i64) -> Draft fails { Error } {
+    let d = Draft { schema: s.clone(), notes: [], numbered: [], waiting: [], waited_for: std.Map.new(), gone_tables: [], gone_enums: [], at: 0, now }
+    for i in 0..changes.len() {
+        d.at = i
+        make(mut d, s, changes[i]) catch { e => fail at_change(move e, i) }
+    }
+    d
 }
 
 priv fn at_change(move e: Error, change: u64) -> Error {
@@ -346,8 +362,18 @@ priv fn drop_table(mut d: Draft, name: str) fails { Error } {
         let kind = d.schema.tables[at].fields[i].kind.clone()
         drop_own_enum(mut d.schema, kind)
     }
-    d.gone_tables.push(Gone { change: d.at, number: d.schema.tables[at].number, name: name.clone() })
+    let number = d.schema.tables[at].number
+    d.gone_tables.push(Gone { change: d.at, number, name: name.clone() })
     let _ = d.schema.tables.try_remove(at)
+    // This is what takes away the links to it. A field that has them still has to move to another type before
+    // the list ends, and that change isn't to blame for them.
+    for i in 0..d.schema.tables.len() {
+        for j in 0..d.schema.tables[i].fields.len() {
+            if !points_at(d.schema.tables[i].fields[j].kind, number) { continue }
+            let (table, slot) = (d.schema.tables[i].number, d.schema.tables[i].fields[j].slot)
+            note(mut d, table, .LostTarget { slot, target: number })
+        }
+    }
 }
 
 /// Adds a field in the next slot. It doesn't change the version, because a new table's first one
@@ -532,6 +558,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
             check_none_lost(d, at, field, choices_of(d, before), choices_of(d, after))?
         }
     }
+    let targets: Vec<u32> = if was is .Reference(all) { [x for x in all if d.schema.table(x).is_some()] } else { [] }
     let default = moved_default(d, choices, table, field, d.schema.tables[at].fields[f].default, made)?
     drop_own_enum(mut d.schema, was)
     d.schema.tables[at].fields[f].slot = to
@@ -541,7 +568,7 @@ priv fn set_type(mut d: Draft, old: Schema, table: str, field: str, kind: NewTyp
     d.schema.tables[at].fields[f].before = .Missing
     move_slot(mut d, at, f, from, to)?
     next_version(mut d.schema.tables[at])?
-    note(mut d, number, .Moved { from, to, choices })
+    note(mut d, number, .Moved { from, to, choices, targets })
 }
 
 /// Makes the change without touching the bytes of any row, if that's possible.
@@ -576,7 +603,8 @@ priv fn try_in_place(mut d: Draft, at: u64, f: u64, kind: NewType) -> bool fails
             if targets.len() < 2 || numbers.len() < 2 { return false }
             let table = d.schema.tables[at].number
             let slot = d.schema.tables[at].fields[f].slot
-            for i in 0..targets.len() { if !numbers.contains(targets[i]) { note(mut d, table, .LostTarget { slot, target: targets[i] }) } }
+            // A table that's been dropped was lost back then.
+            for i in 0..targets.len() { if !numbers.contains(targets[i]) && d.schema.table(targets[i]).is_some() { note(mut d, table, .LostTarget { slot, target: targets[i] }) } }
             d.schema.tables[at].fields[f].kind = .Reference(numbers)
             true
         },
@@ -635,11 +663,10 @@ priv fn moved_default(d: Draft, choices: Vec<ChoiceMove>, table: str, field: str
     if v is .Enum(choice) {
         let .Enum(after) = kind else { fail about(.CannotConvert, table, field) }
         for m in choices { if m.from == choice.choice { return .Some(.Value(.Enum(hemolith.value.EnumChoice { enum_type: after, choice: m.to }))) } }
-        let texts: Vec<str> = []
-        for each in choices_of(d, after) { texts.push(each.text.clone()) }
         let missing: str = ""
         for each in choices_of(d, choice.enum_type) { if each.number == choice.choice { missing = each.text.clone() } }
-        fail unknown(.UnknownChoice, "$table.$field", missing, texts)
+        // The same as when only that choice is dropped.
+        fail clash(.ChoiceInUse, "$table.$field", missing, "the default for $table.$field")
     }
     let fitted = hemolith.value.fit(v, kind) catch { e => fail about(.BadDefault(e.kind), table, field) }
     .Some(.Value(fitted))

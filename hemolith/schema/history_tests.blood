@@ -313,7 +313,7 @@ priv fn carry_out(old: Schema, new: Schema, steps: Vec<Step>, mut rows: Vec<Kept
         let moved: Vec<(u16, u16, Vec<ChoiceMove>)> = []
         for step in steps {
             if step.table != t.number { continue }
-            if step.work is .CheckRows { checked = true }
+            if step.work is .CheckRows { .. } { checked = true }
             if step.work is .Rewrite { from, to, choices } { moved.push((from, to, choices.clone())) }
         }
         let bytes = rows[i].bytes.clone()
@@ -686,6 +686,8 @@ priv struct Model {
     types: Vec<ModelType>,
     /// The change that lost some data, and the table it was in.
     lost: Vec<(u64, u32)>,
+    /// The change that dropped each table that's gone.
+    gone: Vec<(u64, u32)>,
     /// Something wasn't there. `apply` should have refused the list.
     confused: bool,
 }
@@ -703,7 +705,7 @@ priv struct ModelType { name: Option<str>, choices: Vec<str> }
 priv const REFUSED: str = "REFUSED"
 
 priv fn model_of(s: Schema, rows: Vec<Kept>) -> Model {
-    let m = Model { tables: [], types: [], lost: [], confused: false }
+    let m = Model { tables: [], types: [], lost: [], gone: [], confused: false }
     for i in 0..s.enums.len() { m.types.push(ModelType { name: s.enums[i].name.clone(), choices: choice_texts(s.enums[i]) }) }
     for i in 0..s.tables.len() {
         let t = s.tables[i]
@@ -814,6 +816,7 @@ priv fn Model.make(mut m: Model, change: Change, at: u64) {
                 // Losing the whole table covers any field it lost before that.
                 m.lost.retain({ x => x.1 != number })
                 m.lost.push((at, number))
+                m.gone.push((at, number))
             }
             let _ = m.tables.try_remove(t)
         },
@@ -939,12 +942,15 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
                 if !needed { return "no rows allowed for no reason" }
                 if !(changes[step.change] is .AddField { .. } | .SetOptional { .. }) { return "no rows allowed by the wrong change" }
             },
-            .CheckRows => {
-                let needed = match changes[step.change] {
-                    .AddCheck { check, .. } => t.checks.contains(check),
-                    .SetOptional { optional, .. } => !optional && became_required(was, t, m),
-                    .DropChoice { .. } => allows_less(old, new, was, t),
-                    .SetType { .. } => allows_less(old, new, was, t) || check_on_moved(was, t, m),
+            .CheckRows { why } => {
+                let needed = match (why, changes[step.change]) {
+                    (.Rules, .AddCheck { check, .. }) => t.checks.contains(check),
+                    (.Rules, .SetType { .. }) => check_on_moved(was, t, m),
+                    (.Required { .. }, .SetOptional { optional, .. }) => !optional && became_required(was, t, m),
+                    (.Choice { .. }, .DropChoice { .. } | .SetType { .. }) => is_lost(old, applied, was, t, why),
+                    // If the table was gone by then, or goes in this very change, dropping it is what took the links away.
+                    (.Target { table, .. }, .SetType { .. }) => is_lost(old, applied, was, t, why) && !m.gone.any({ x => x.1 == table && x.0 < step.change }),
+                    (.Target { table, .. }, .DropTable(_)) => is_lost(old, applied, was, t, why) && m.gone.contains((step.change, table)),
                     _ => false,
                 }
                 if !needed { return "a check on every row for no reason" }
@@ -970,7 +976,7 @@ priv fn fault_in(old: Schema, applied: Applied, changes: [Change], m: Model) -> 
         if old.table(t.number) is .Some(was) {
             if check_on_moved(was, t, m) {
                 let checked = false
-                for step in applied.steps { if step.table == t.number && step.work is .CheckRows { checked = true } }
+                for step in applied.steps { if step.table == t.number && step.work is .CheckRows { why: .Rules } { checked = true } }
                 if !checked { return "a check on a field with a new type that isn't done again" }
             }
         }
@@ -1015,24 +1021,34 @@ priv fn check_on_moved(was: Table, now: Table, m: Model) -> bool {
     false
 }
 
-/// Whether a field that stayed where it was, or its older rows, can hold something it can't now.
-priv fn allows_less(old: Schema, new: Schema, was: Table, now: Table) -> bool {
-    for i in 0..now.fields.len() {
-        let f = now.fields[i]
-        if f.before is .Enum(choice) { if new.choice_text(choice).is_none() { return true } }
-        let .Some(g) = was.field(f.slot) else { continue }
-        match (g.kind, f.kind) {
-            (.Reference(before), .Reference(after)) => { for target in before { if !after.contains(target) { return true } } },
-            (.Enum(number), .Enum(_)) => {
-                let .Some(before) = old.enum_type(number) else { continue }
-                for j in 0..before.choices.len() {
-                    if new.choice_text(hemolith.value.EnumChoice { enum_type: number, choice: before.choices[j].number }).is_none() { return true }
-                }
-            },
-            _ => {},
-        }
+/// Whether the field that a step is about could have this choice or point at this table before the list, or its older rows show it, and
+/// it can't any more.
+priv fn is_lost(old: Schema, applied: Applied, was: Table, now: Table, why: Demand) -> bool {
+    let new = applied.schema
+    let .Some(slot) = why.slot() else { return false }
+    let .Some(f) = now.field(slot) else { return false }
+    // Where it was before the list, and what became of its choices if it moved.
+    let from = slot
+    let moved: Option<Vec<ChoiceMove>> = .None
+    for step in applied.steps {
+        if step.table != now.number { continue }
+        if step.work is .Rewrite { from: start, to, choices } { if to == slot { from = start; moved = .Some(choices.clone()) } }
     }
-    false
+    match why {
+        .Choice { choice, .. } => {
+            if f.before is .Enum(shown) { if shown.choice == choice && new.choice_text(shown).is_none() { return true } }
+            let .Some(g) = was.field(from) else { return false }
+            let .Enum(number) = g.kind else { return false }
+            let own = hemolith.value.EnumChoice { enum_type: number, choice }
+            if old.choice_text(own).is_none() { return false }
+            match moved { .Some(moves) => !moves.any({ m => m.from == choice }), .None => new.choice_text(own).is_none() }
+        },
+        .Target { table, .. } => {
+            let .Some(g) = was.field(from) else { return false }
+            match (g.kind, f.kind) { (.Reference(before), .Reference(after)) => before.contains(table) && !after.contains(table), _ => false }
+        },
+        .Required { .. } | .Rules => false,
+    }
 }
 
 /// The same texts in another order, sometimes with one more or one fewer.

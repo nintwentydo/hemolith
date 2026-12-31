@@ -13,8 +13,10 @@ priv enum Done {
     DroppedField(u16),
     /// The field could be missing before this, and can't be after it.
     Required(u16),
-    Moved { from: u16, to: u16, choices: Vec<ChoiceMove> },
-    /// A reference that stayed in its slot can't point to this table any more.
+    /// `targets` is what a reference could point at just before it moved, without the tables that were gone.
+    Moved { from: u16, to: u16, choices: Vec<ChoiceMove>, targets: Vec<u32> },
+    /// A reference can't point to this table any more, because its list of tables changed or the table was
+    /// dropped. If the reference moved to another slot, that's in `Moved`.
     LostTarget { slot: u16, target: u32 },
     /// A check that's still there. Dropping it takes this away again.
     AddedCheck(Check),
@@ -50,7 +52,7 @@ priv fn find_steps(old: Schema, d: Draft) -> Vec<Step> {
             let own: view Vec<Note> = notes.lists[notes.places.lookup(was.number) ?? NO_NOTES]
             let by_slot = sort_slots(own)
             lost_and_moved(old, d, own, by_slot, was, now, mut steps)
-            new_demands(own, by_slot, dropped, was, now, mut steps)
+            new_demands(old, own, by_slot, dropped, was, now, mut steps)
             new_indexes(old, d, now, mut steps)
             continue
         }
@@ -90,6 +92,8 @@ priv fn sort_notes(d: Draft) -> SortedNotes {
 priv struct SlotNotes {
     /// Where the data in a slot came from, by the slot it's in now.
     moved: std.Map<u16, u16>,
+    /// Which of the notes says so.
+    moved_by: std.Map<u16, u64>,
     /// The last change that added a slot's field, or said that it can't be missing.
     required: std.Map<u16, u64>,
     /// The tables that a slot's reference can't point to any more, in the order of the list.
@@ -104,7 +108,7 @@ priv struct SlotNotes {
 priv struct Loss { change: u64, target: u32 }
 
 priv fn sort_slots(notes: Vec<Note>) -> SlotNotes {
-    let s = SlotNotes { moved: std.Map.new(), required: std.Map.new(), losses: [], lost: std.Map.new(), added_checks: [] }
+    let s = SlotNotes { moved: std.Map.new(), moved_by: std.Map.new(), required: std.Map.new(), losses: [], lost: std.Map.new(), added_checks: [] }
     // If a reference lost the same table twice, the last time is the one that counts.
     let last: std.Map<(u16, u32), u64> = std.Map.new()
     for i in 0..notes.len() { if notes[i].what is .LostTarget { slot, target } { last.insert((slot, target), i) } }
@@ -112,7 +116,10 @@ priv fn sort_slots(notes: Vec<Note>) -> SlotNotes {
         let change = notes[i].change
         match notes[i].what {
             // A field moves at most once in a list.
-            .Moved { from, to, .. } => s.moved.insert(to, from),
+            .Moved { from, to, .. } => {
+                s.moved.insert(to, from)
+                s.moved_by.insert(to, i)
+            },
             .AddedField(slot) | .Required(slot) => s.required.insert(slot, change),
             .AddedCheck(check) => s.added_checks.push(check.clone()),
             .LostTarget { slot, target } => {
@@ -151,7 +158,8 @@ priv fn lost_and_moved(old: Schema, d: Draft, notes: Vec<Note>, by_slot: SlotNot
         match notes[i].what {
             // A field that the list also added never had anything in it.
             .DroppedField(slot) => if slot_before(by_slot, was, slot).is_some() { need(mut steps, notes[i].change, was.number, .LosesData) },
-            .Moved { from, to, choices } => {
+            .Moved { from, to, choices, .. } => {
+                // Whatever another change took from the field is in `new_demands`, with what the other fields lost.
                 let .Some(f) = now.field(to) else { continue }
                 let .Some(g) = was.field(from) else { continue }
                 // A row can only have a choice that was there before the list, and can only be given
@@ -163,11 +171,43 @@ priv fn lost_and_moved(old: Schema, d: Draft, notes: Vec<Note>, by_slot: SlotNot
                     }
                 }
                 need(mut steps, notes[i].change, was.number, .Rewrite { from, to, choices: kept })
-                if has_old_check(by_slot, now, f.name) { need(mut steps, notes[i].change, was.number, .CheckRows) }
+                if has_old_check(by_slot, now, f.name) { need(mut steps, notes[i].change, was.number, .CheckRows { why: .Rules }) }
             },
             _ => {},
         }
     }
+}
+
+/// Choices and tables that another change took from a field that moves, so that nobody blames the move for them. A choice can go
+/// before the move, or afterwards from the new type. A reference can only lose a table before it.
+priv fn taken_around(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, table: u32, was: Field, now: Field, mut steps: Vec<Vec<Step>>) {
+    let .Some(at) = by_slot.moved_by.lookup(now.slot) else { return }
+    let .Moved { choices, targets, .. } = notes[at].what else { return }
+    let moved = notes[at].change
+    if was.kind is .Enum(before) {
+        for gone in drops_of(dropped, before) {
+            if gone.change < moved && gone.was_there { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice: gone.choice.choice } }) }
+        }
+        if now.kind is .Enum(after) {
+            for gone in drops_of(dropped, after) {
+                if gone.change < moved { continue }
+                // Saved rows have the number from before the move.
+                let .Some(choice) = moved_from(choices, gone.choice.choice) else { continue }
+                if has_choice(old, before, choice) { need(mut steps, gone.change, table, .CheckRows { why: .Choice { slot: now.slot, choice } }) }
+            }
+        }
+    }
+    let .Some(lost) = by_slot.lost.lookup(was.slot) else { return }
+    for loss in by_slot.losses[lost] {
+        // If it was back by the time of the move, the move is what took it.
+        if targets.contains(loss.target) { continue }
+        if points_at(was.kind, loss.target) && !points_at(now.kind, loss.target) { need(mut steps, loss.change, table, .CheckRows { why: .Target { slot: now.slot, table: loss.target } }) }
+    }
+}
+
+priv fn moved_from(choices: Vec<ChoiceMove>, to: u16) -> Option<u16> {
+    for m in choices { if m.to == to { return .Some(m.from) } }
+    .None
 }
 
 /// Whether a check that the list didn't add mentions a field. When the field's type changes, the
@@ -185,7 +225,7 @@ priv fn has_choice(s: Schema, enum_type: u32, choice: u16) -> bool {
 /// than they could.
 ///
 /// `notes` and `by_slot` are the table's, and `dropped` has the choices that went from any enum type.
-priv fn new_demands(notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, was: Table, now: Table, mut steps: Vec<Vec<Step>>) {
+priv fn new_demands(old: Schema, notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, was: Table, now: Table, mut steps: Vec<Vec<Step>>) {
     for i in 0..now.fields.len() {
         let f = now.fields[i]
         let from = slot_before(by_slot, was, f.slot)
@@ -193,26 +233,28 @@ priv fn new_demands(notes: Vec<Note>, by_slot: SlotNotes, dropped: SortedDrops, 
         let could_be_missing = if before is .Some(g) { g.optional } else { f.before.is_missing() }
         if could_be_missing && !f.optional {
             // Rows from before a new field all have nothing in it, so one row is enough to refuse.
-            need(mut steps, required_by(by_slot, f.slot, from), now.number, if before.is_some() { .CheckRows } else { .NeedsNoRows })
+            need(mut steps, required_by(by_slot, f.slot, from), now.number, if before.is_some() { .CheckRows { why: .Required { slot: f.slot } } } else { .NeedsNoRows })
         }
-        // A field that moved is written again, and the rewrite refuses what doesn't fit.
-        if from.is_some() && from != .Some(f.slot) { continue }
+        if from.is_some() && from != .Some(f.slot) {
+            if before is .Some(g) { taken_around(old, notes, by_slot, dropped, now.number, g, f, mut steps) }
+            continue
+        }
         if f.kind is .Enum(own) {
-            for gone in dropped.lists[dropped.places.lookup(own) ?? 0] {
+            for gone in drops_of(dropped, own) {
                 let saved = before.is_some() && gone.was_there
                 // Rows that are older than the field show this one without having it saved.
                 let shown_by_older = f.before.is_same(.Enum(gone.choice))
-                if saved || shown_by_older { need(mut steps, gone.change, now.number, .CheckRows) }
+                if saved || shown_by_older { need(mut steps, gone.change, now.number, .CheckRows { why: .Choice { slot: f.slot, choice: gone.choice.choice } }) }
             }
         }
         let .Some(g) = before else { continue }
         let .Some(lost) = by_slot.lost.lookup(f.slot) else { continue }
         for loss in by_slot.losses[lost] {
             // It may be back, or never have been in a saved row at all.
-            if points_at(g.kind, loss.target) && !points_at(f.kind, loss.target) { need(mut steps, loss.change, now.number, .CheckRows) }
+            if points_at(g.kind, loss.target) && !points_at(f.kind, loss.target) { need(mut steps, loss.change, now.number, .CheckRows { why: .Target { slot: f.slot, table: loss.target } }) }
         }
     }
-    for i in 0..notes.len() { if notes[i].what is .AddedCheck(_) { need(mut steps, notes[i].change, now.number, .CheckRows) } }
+    for i in 0..notes.len() { if notes[i].what is .AddedCheck(_) { need(mut steps, notes[i].change, now.number, .CheckRows { why: .Rules }) } }
 }
 
 /// A choice that went, and whether it was there before the list.
@@ -221,6 +263,8 @@ priv struct Dropped { change: u64, choice: hemolith.value.EnumChoice, was_there:
 
 /// The choices that went, by enum type. The first list is empty, for a type that kept them all.
 priv struct SortedDrops { lists: Vec<Vec<Dropped>>, places: std.Map<u32, u64> }
+
+priv fn drops_of(d: SortedDrops, enum_type: u32) -> view Vec<Dropped> { d.lists[d.places.lookup(enum_type) ?? 0] }
 
 priv fn sort_dropped(old: Schema, notes: Vec<Note>) -> SortedDrops {
     let sorted = SortedDrops { lists: [[]], places: std.Map.new() }

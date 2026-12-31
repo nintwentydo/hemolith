@@ -699,7 +699,7 @@ expected	alter table T ‹alter column c rename to› d	rename column c to
 expected	alter table T alter column c drop ‹'a'›	
 
 -- What a row goes by, and dropping what has no name
-duplicate_name	create table T (a int, named by a, ‹named by› a)	
+bad_rule	create table T (a int, named by a, ‹named by› a)	
 undeclared_field	create table T (a int, named by ‹b›)	
 expected	create table T (a int ‹named› by a)	, named
 reserved_word	create table T (a int, named by ‹select›)	
