@@ -26,11 +26,13 @@ class Step:
     what: str
     schema: Schema
     acts: tuple = ()        # what to do to the rows
+    at: int | None = None   # where the change is in the request
 
     def run(self, work):
         """Moves the rows along with the structure. Whether they suit it is only asked when the list ends."""
         work.state.schema = self.schema
         work.owing.change += 1
+        work.owing.places.append(self.at)
         for act in self.acts:
             act(work)
 
@@ -41,6 +43,7 @@ class Owing:
 
     def __init__(self):
         self.change = 0         # which change is running, counted from 1
+        self.places = []        # where each change is that has run
         self.lost = {}          # each table that lost data without `with data`, to the first change that did it and the refusal
         self.added = {}         # each new field, to the change that added it, and the table's and the field's names in it
         self.required = {}      # the same for each field that stopped being optional, and the last change that did it
@@ -79,9 +82,9 @@ def ask_new_fields(work, tables, owing):
     empty = [(*max(owing.added[f.made], owing.required.get(f.made, (0,))), table) for table in tables.values() for f in table.fields.values()
              if f.made in owing.added and not f.optional and any(row[f.name] is None for row in work.state.rows[table.name].values())]
     if empty:
-        _, called, name, table = min(empty, key=lambda found: found[0])
+        change, called, name, table = min(empty, key=lambda found: found[0])
         raise Refused("not_empty", f"{called} has {len(work.state.rows[table.name])} rows, and {name!r} would need a value in "
-                      "each. Give it a default, or mark it optional.")
+                      "each. Give it a default, or mark it optional.", owing.places[change - 1])
 
 
 def ask_values(work, table, owing):
@@ -99,8 +102,8 @@ def ask_values(work, table, owing):
         if missing:
             wrong.append((owing.required[f.made][0], f.made, missing, f"{f.name!r} is missing in {len(missing)} rows of {table.name}, so it can't be required yet."))
     if wrong:
-        *_, found, why = min(wrong)
-        refuse_rows(Refused("does_not_fit", why), table, found)
+        change, _, found, why = min(wrong)
+        refuse_rows(Refused("does_not_fit", why, owing.places[change - 1]), table, found)
 
 
 MOST_LISTED = 10
@@ -176,7 +179,7 @@ class Changer:
     def __init__(self, checker):
         self.checker, self.declarer = checker, checker.declarer
         self.fresh = set()      # (table, field) for each field this list added, or has to write again in every row
-        self.gone = {}          # what the fields that used a dropped table or type have in its place, to the name it had
+        self.gone = {}          # what the fields that used a dropped table or type have in its place, to the name it had and where it went
         self.before = None      # when the tables were made that this list started with, or None if there's no list going
 
     @property
@@ -186,7 +189,7 @@ class Changer:
     def statement(self, tree):
         """The plan for one statement, or None if it's for the checker."""
         if is_change(tree) and self.before is None:
-            self.before = {table.made for table in self.schema.tables.values()}
+            self.before, self.began = {table.made for table in self.schema.tables.values()}, tree.at
         if isinstance(tree, t.Create):
             self.fresh |= {(tree.table, f.name) for f in tree.fields}
         elif not is_change(tree):
@@ -198,24 +201,36 @@ class Changer:
         if isinstance(tree, s.Alter):
             name, steps = tree.table, []
             for e in tree.edits:
-                steps.append(self.edit(name, tree.table_at, e))
+                steps.append(replace(self.edit(name, tree.table_at, e), at=e.at))
                 name = e.to if e.what == "rename to" else name
             return Step("alter table", self.schema, (lambda work: [step.run(work) for step in steps],))
         if isinstance(tree, s.AlterType):
-            return self.change_type(tree)
+            return replace(self.change_type(tree), at=tree.at)
         self.start()
-        return {s.DropTable: self.drop_table, s.DropType: self.drop_type, s.DropIndex: self.drop_index}[type(tree)](tree)
+        return replace({s.DropTable: self.drop_table, s.DropType: self.drop_type, s.DropIndex: self.drop_index}[type(tree)](tree), at=tree.at)
 
     def end_list(self):
         """What only has to be right once the list ends, because nobody can see it before that."""
         if self.before is None:
             return
+        try:
+            self.allow()
+        except Refused as why:
+            if why.code not in ("table_in_use", "type_in_use"):     # Those are about the change that took it away.
+                why.since = self.began
+            raise
+        self.fresh, self.before = set(), None
+
+    def allow(self):
+        """Refuses the structure as it is if something in it can't be."""
         for table in self.schema.tables.values():
             for f in table.fields.values():
                 for name in filter(self.gone.get, f.type.tables):
-                    raise Refused("table_in_use", f"{table.name}.{f.name} can still point at {self.gone[name]}, so {self.gone[name]} can't go.")
+                    was, at = self.gone[name]
+                    raise Refused("table_in_use", f"{table.name}.{f.name} can still point at {was}, so {was} can't go.", at)
                 if f.enum in self.gone:
-                    raise Refused("type_in_use", f"{table.name}.{f.name} still uses {self.gone[f.enum]}, so {self.gone[f.enum]} can't go.")
+                    was, at = self.gone[f.enum]
+                    raise Refused("type_in_use", f"{table.name}.{f.name} still uses {was}, so {was} can't go.", at)
             if not table.fields:
                 raise Refused("bad_rule", f"{table.name} has no fields left, and a table needs one.")
         for name, choices in self.schema.types.items():
@@ -230,7 +245,6 @@ class Changer:
             for n, check in enumerate(table.checks):
                 if any(same_check(check, other) for other in table.checks[:n]):
                     raise Refused("bad_rule", f"{table.name} has check ({check[1]}) twice.", self.declarer.places.get(("check", check.made)))
-        self.fresh, self.before = set(), None
 
     def start(self):
         """Every change works on its own copy, so the steps before it keep the structure they saw."""
@@ -336,7 +350,7 @@ class Changer:
             if rows and not e.sure and f.made not in work.owing.added:
                 work.owing.lost.setdefault(table.made, (work.owing.change, Refused(
                     "loses_data", f"{table.name} has {len(rows)} rows, and this loses their {name!r}. Say drop column {name} with data if "
-                    "that's what you want.")))
+                    "that's what you want.", work.owing.places[-1])))
             for row in rows.values():
                 del row[f.name]
         return self.done(e.what, act)
@@ -665,7 +679,7 @@ class Changer:
         return self.done(e.what)
 
     def drop_type(self, tree):
-        fields, left = self.known_type(tree.type, tree.type_at), self.leave(tree.type)
+        fields, left = self.known_type(tree.type, tree.type_at), self.leave(tree.type, tree.at)
         for table, f in fields:
             table.fields[f.name] = replace(f, enum=left)
         del self.schema.types[tree.type]
@@ -673,16 +687,16 @@ class Changer:
 
     # Tables and indexes
 
-    def leave(self, name):
+    def leave(self, name, at):
         """What a field that used a dropped table or type has in its place. It's only a mistake if it's still there when the list
         ends. It can't be a name, so another table or type with the same one doesn't bring it back."""
         left = f"{name} (dropped {len(self.gone) + 1})"
-        self.gone[left] = name
+        self.gone[left] = name, at
         return left
 
     def drop_table(self, tree):
         table = self.checker.table(tree.table, tree.table_at)
-        name, left = table.name, self.leave(table.name)
+        name, left = table.name, self.leave(table.name, tree.at)
         del self.schema.tables[name]
         for other, f in self.schema.references():
             tables = tuple(left if target == name else target for target in f.type.tables)
@@ -694,7 +708,7 @@ class Changer:
             work.owing.lost.pop(table.made, None)      # Whatever this list took from it before doesn't matter any more.
             if rows and not tree.sure:
                 work.owing.lost[table.made] = work.owing.change, Refused(
-                    "loses_data", f"{name} has {len(rows)} rows. Say drop table {name} with data if you want to lose them.")
+                    "loses_data", f"{name} has {len(rows)} rows. Say drop table {name} with data if you want to lose them.", work.owing.places[-1])
             del work.state.rows[name], work.state.used[name]
             for rows in work.state.rows.values():
                 for row in rows.values():       # Another table with this name wouldn't be the same one.
@@ -722,6 +736,7 @@ def ask_check(work, table, rule, said):
             if work.evaluator.value(rule, Frame({0: Ref(table.name, id)})) is False:
                 wrong.append(id)
         except Refused as why:
+            why.at = None       # It was a place in the check, and not in the request.
             if why.code not in ARITHMETIC:
                 raise
             stuck.append((why, id))

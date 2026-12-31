@@ -36,11 +36,12 @@ def main():
         found |= codes
     problems = [f"{c} isn't translated" for c in sorted(found - known - translated.keys() - ON_PURPOSE)]
     problems += [f"{c} is translated, but nothing gives it" for c in sorted(translated.keys() - found)]
-    # The questions can use a word more narrowly than Hemolith does. Then it stands for itself and for others.
-    problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known) if c not in translated[c] or isinstance(translated[c], str)]
-    # A code can stand for a few of theirs, if both words are fair.
-    for c, to in sorted(translated.items()):
-        problems += [f"{c} becomes {t}, which isn't in format.md" for t in ([to] if isinstance(to, str) else to) if t not in known]
+    problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known)]
+    problems += [f"{c} becomes {to}, which isn't in format.md" for c, to in sorted(translated.items()) if to not in known]
+    # refusals.json has the exact code for a refusal, and what a code means in some places.
+    listed = json.loads((TOP / "hemolith/conform/refusals.json").read_text())
+    exact = {c for part in ("every", "some") for titles in listed[part].values() for codes in titles.values() for c in codes}
+    problems += [f"{c} is in refusals.json, but nothing gives it" for c in sorted((exact | {c for codes in listed.get("places", {}).values() for c in codes}) - found)]
     problems += [f"{c} is left out on purpose, but nothing gives it" for c in sorted(ON_PURPOSE - found)]
     print("\n".join(problems) or f"All {len(found)} codes are known, translated or left out on purpose.")
     return 1 if problems else 0

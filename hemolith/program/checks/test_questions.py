@@ -4,7 +4,10 @@
     python3 hemolith/program/checks/test_questions.py
 """
 
+import contextlib
+import io
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,7 +17,7 @@ import questions
 from real import WORKSPACE
 
 from conformance import run
-from conformance.reader import Codes, Reader
+from conformance.reader import Codes, Reader, known_codes
 from conformance.tests.test_structure import Reference
 
 SCHEMA = """create type Status as enum ('open');
@@ -41,6 +44,8 @@ def answer(ask, change=lambda message, reply: reply, codes=None):
         (Path(folder) / "questions" / "one.txt").write_text(QUESTION.format(schema=SCHEMA, ask=ask))
         found, problems = Reader(folder).read_all()
     assert not problems, problems
+    if codes:
+        codes.find_exact(found)
     with mock.patch.object(run, "Expected", questions.Pairs):
         (_, _, said), = run.ask_all(found, Reference(change), codes)
     return said
@@ -75,37 +80,85 @@ class Ends(unittest.TestCase):
 
 
 class Translations(unittest.TestCase):
-    """What codes.json lets a code stand for."""
+    """Which of Hemolith's codes a refusal takes."""
 
-    def said(self, ask, code, theirs):
+    def said(self, ask, code, exact, theirs):
         def change(message, reply):
             if "ask" not in message:
                 return reply
             assert reply["error"]["code"] == code, reply
             return {"error": {"code": theirs, "message": ""}}
-        return answer(f"{ask}\n--- refuse {code}\n", change, Codes(json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())))
+        codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text())
+        return answer(f"{ask}\n--- refuse {code}\n", change, Codes(codes, {"some": {"one.txt": {"One": [exact]}}}))
 
-    def test_each_one_only_goes_with_its_own_requests(self):
-        for ask, code, theirs, fits in [
-                ("alter table Item alter column d type int", "does_not_fit", "bad_default", True), ("alter table Item alter column d type int", "does_not_fit", "unknown_choice", False),
-                ("alter type Status drop value 'open'", "bad_rule", "no_choices", True), ("alter type Status drop value 'open'", "bad_rule", "unknown_choice", False),
-                ("alter type Status drop value 'shut'", "unknown_choice", "unknown_choice", True), ("alter type Status drop value 'shut'", "unknown_choice", "no_choices", False),
-                ("alter table Item alter column s set default 'shut'", "bad_rule", "unknown_choice", True), ("alter table Item alter column d set default 'x'", "bad_rule", "bad_default", True),
-                ("alter table Item alter column n add value 'x'", "bad_field_option", "unknown_type", True), ("alter type Nothing add value 'x'", "unknown_type", "unknown_type", True),
-                ("alter table Item alter column s add value 'x'", "bad_field_option", "choices_are_shared", True), ("alter table Item alter column n set inverse items", "bad_field_option", "not_reference", True),
-                ("create table New ()", "syntax", "no_fields", True), ("create table New (n decimal)", "syntax", "bad_decimal_places", True), ("create table New (n decimal)", "syntax", "no_fields", False),
-                ("create table New (n decimal(29))", "bad_rule", "bad_decimal_places", True), ("create index on Item (id)", "bad_rule", "undeclared_field", True)]:
-            with self.subTest(ask, theirs=theirs):
-                found = self.said(ask, code, theirs)
-                self.assertEqual(found == "", fits, found)
+    def test_what_a_request_says_makes_no_difference(self):
+        """Each of these once took a code that belongs to something else in the request, or refused its own."""
+        for ask, code, exact, *others in [
+                ("alter table Item add column a int default 'x'", "bad_rule", "bad_default", "unknown_choice", "number_out_of_range", "bad_rule"),
+                ("create table New (n int, named by id)", "bad_rule", "undeclared_field", "one_end_unique", "bad_rule"), ("create table New (named by n)", "syntax", "no_fields", "expected", "unknown_type"),
+                ("create table New (n decimal (29))", "bad_rule", "bad_decimal_places", "bad_rule", "bad_places"), ("create table New (n decimal(10,2))", "syntax", "bad_decimal_places", "syntax", "expected"),
+                ("alter type Status drop value 'open'", "bad_rule", "no_choices", "unknown_choice", "bad_rule"), ("alter table Item alter column d type int", "does_not_fit", "bad_default", "does_not_fit", "unknown_choice")]:
+            for theirs in (exact, *others):
+                with self.subTest(ask, theirs=theirs):
+                    found = self.said(ask, code, exact, theirs)
+                    self.assertEqual(found == "", theirs == exact, found)
 
-    def test_the_doubtful_ones_are_told_from_a_file_that_passes(self):
-        codes = Codes({"odd": {"bad_rule": "", "syntax": "x"}})
-        for ours in ("bad_rule", "bad_rule", "syntax"):
-            codes.count("odd", ours)
-        said = f"31 passed, 0 failed\n{codes.report()}\n"
-        self.assertEqual(questions.doubtful(said), {("odd", "bad_rule"): 2, ("odd", "syntax"): 1})
-        self.assertEqual(questions.doubtful("31 passed, 0 failed\n"), {})
+    def test_every_refused_change_takes_one_code(self):
+        """The real list, over the real questions."""
+        codes, (asked, _) = Codes.read(WORKSPACE / "hemolith/conform/codes.json"), Reader(WORKSPACE / "conformance").read_all()
+        codes.find_exact(asked)
+        steps = [(q.title, step) for q in asked if q.file == "17-structure.txt" for step in q.steps if step.code]
+        self.assertGreater(len(steps), 480)
+
+        def passes(step, code):
+            try:
+                run.check_reply(step, {"error": {"code": code, "message": ""}}, None, codes)
+            except run.Wrong as error:
+                return not str(error).startswith("It should be refused with ")      # The message, the blockers and the rows can still be wrong.
+            return True
+        for title, step in steps:
+            with mock.patch.object(run, "relabel", lambda value, _: value), mock.patch.object(step, "misfits", None):
+                fit = [code for code in sorted({*codes.given, *known_codes()}) if passes(step, code)]
+            self.assertEqual(len(fit), 1, (title, step.line, fit))
+
+
+class Files(unittest.TestCase):
+    """What `main` does with what the runner said about each file."""
+
+    def main(self, said, *args):
+        """Runs it with `said` as the runner's output for some files. The others pass. Gives the exit code and what's printed."""
+        output = io.StringIO()
+        with mock.patch.object(questions, "ask", lambda program, folder, name: (name, said.get(name, "9 passed, 0 failed\n"), 1)), \
+                mock.patch.object(sys, "argv", ["questions.py", "--program", "x", *args]), contextlib.redirect_stdout(output):
+            return questions.main(), output.getvalue()
+
+    def test_it_adds_them_up_and_shows_what_failed(self):
+        fine = {"17-structure": "187 passed, 0 failed\n"}
+        code, out = self.main(fine, "--file", "17-")
+        self.assertEqual((code, out), (0, "17-structure: 187 passed, 0 failed, in 1 s\n187 passed, 0 failed\n"))
+        code, out = self.main({"17-structure": "✗ One\n  It should be refused.\n\n186 passed, 1 failed\n"}, "--file", "17-")
+        self.assertEqual(code, 1)
+        self.assertIn("✗ One\n  It should be refused.\n", out)
+        self.assertTrue(out.endswith("\n186 passed, 1 failed\n"), out)
+        code, out = self.main({"17-structure": "Traceback\n"}, "--file", "tr")      # and two files that pass
+        self.assertEqual(code, 1)
+        self.assertIn("Traceback\n\n17-structure: 0 passed, 0 failed, and it broke, in 1 s\n", out)
+        self.assertTrue(out.endswith("\n18 passed, 0 failed, 1 files broke\n"), out)
+
+    def test_none_is_a_failure(self):
+        self.assertEqual(self.main({}, "--file", "no such file")[0], 1)
+        self.assertEqual(self.main({"17-structure": "0 passed, 0 failed\n"}, "--file", "17-")[0], 1)
+
+    def test_the_runner_gets_hemoliths_own_list(self):
+        """The codes go to it in a copy, so the list has to go with them."""
+        def main(args):
+            read.append(Codes.read(args[args.index("--codes") + 1]))
+            return 0
+        read = []
+        with mock.patch.object(run, "main", main), mock.patch.object(run, "Expected", run.Expected):
+            questions.ask_here("x", "17-structure")
+        self.assertIn("17-structure.txt", read[0].every)
+        self.assertEqual(read[0].meanings("overflow"), ("bad_value",))
 
 
 if __name__ == "__main__":

@@ -487,7 +487,8 @@ class Side:
             self.drop_rules(started[made])
         notes = Notes()
         for i, change in enumerate(changes, 1):
-            if not self.carry_out(steps[i - 1], steps[i], change, i, notes):
+            there = self.carry_out(steps[i - 1], steps[i], change, i, notes)
+            if not there or isinstance(change, s.Alter) and change.edits[0].what.endswith(" ends") and not self.shows(steps, changes, i - 1):
                 self.absent[place + i - 1] = NOTHING_THERE
             if isinstance(change, s.Alter) and change.edits[0].what == "set on delete":
                 self.delete_rules.append(place + i - 1)
@@ -538,11 +539,10 @@ class Side:
             self.send(f"drop table {quoted(change.table)} cascade")
             return True
         if isinstance(change, s.AlterType) and change.edit.what != "rename to":
-            for table in after.tables.values():
-                for f, name in table.enums.items():
-                    if name == change.type:
-                        self.choices(before.tables[table.name], table, f, change.edit, i, notes)
-            return True
+            users = [(table, f) for table in after.tables.values() for f, name in table.enums.items() if name == change.type]
+            for table, f in users:
+                self.choices(before.tables[table.name], table, f, change.edit, i, notes)
+            return bool(users)
         if not isinstance(change, s.Alter):
             return isinstance(change, (t.CreateIndex, s.DropIndex))
         e, table = change.edits[0], before.tables[change.table]
@@ -602,8 +602,20 @@ class Side:
             case "add ends" | "drop ends" if e.value.both_ways:
                 build_again(lambda names: {e.value.a, e.value.b} <= set(names))
         if e.what in ("add ends", "drop ends"):
-            return any(self.pair(x, names) for x in (table, new) for names in x.uniques)
+            return e.value.both_ways
         return e.what not in ABSENT
+
+    def shows(self, steps, changes, i):
+        """Whether Postgres has something for a pair that starts or stops going both ways. That's a unique rule on it, which it only gets once
+        the list ends. So the rule has to be there by then, and the pair as this change left it."""
+        change, *later = changes[i:]
+        e, made = change.edits[0], steps[i].tables[change.table].made
+        ends = {e.value.a, e.value.b}
+        for shape, x in zip(steps[i + 1:], later):
+            if isinstance(x, s.Alter) and x.edits[0].what == "rename column" and shape.tables[x.table].made == made:
+                ends = {x.edits[0].to if name == x.edits[0].name else name for name in ends}
+        return any(bool(self.pair(table, names)) == (e.what == "add ends") for table in steps[-1].tables.values() if table.made == made
+                   for names in table.uniques if ends <= set(names))
 
     def lose_links(self, table, gone, i, notes):
         """Clears the links to a table that's about to go. If their field stays, dropping the table is what spoiled them."""

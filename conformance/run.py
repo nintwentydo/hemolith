@@ -187,12 +187,12 @@ def check_reply(step, reply, expected, codes):
         code = error["code"]
         if code == "not_built":
             raise NotBuilt
-        meanings = codes.meanings(code, step.ask)
+        meanings = codes.meanings(code)
         said = f"{code}: {error.get('message', '')}"
         if step.code is None:
             raise Wrong(f"It was refused with {said}")
-        if step.code not in meanings:
-            raise Wrong(f"It should be refused with {step.code}, and it was refused with {said}")
+        if code != step.exact if step.exact else step.code not in meanings:
+            raise Wrong(f"It should be refused with {step.exact or step.code}, and it was refused with {said}")
         for word in step.mentions:
             if word not in str(error.get("message", "")):
                 raise Wrong(f"The message should mention {word!r}. It says {error.get('message', '')!r}")
@@ -207,7 +207,8 @@ def check_reply(step, reply, expected, codes):
         if step.misfits and key_of(relabel(step.misfits, expected.labels)) != key_of(error.get("misfits")):
             raise Wrong(f"The rows that don't fit should be {json.dumps(relabel(step.misfits, expected.labels))}, and they are "
                         f"{json.dumps(error.get('misfits'))}.")
-        codes.count(code, step.code)
+        if not step.exact and code != step.code and len(meanings) > 1:
+            codes.needed[code, step.code] += 1
         return
     if step.code is not None:
         raise Wrong(f"It should be refused with {step.code}, and it replied {json.dumps(reply, ensure_ascii=False)[:500]}")
@@ -357,18 +358,19 @@ def main(args=None):
     if problems:
         print(f"{len(problems)} questions are written wrongly. Nothing was run.")
         return 1
-    questions = choose(questions, options)
-    if not questions:
+    chosen = choose(questions, options)
+    if not chosen:
         print("No questions to run, so this proves nothing.")
         return 1
     try:
         codes = Codes.read(options.codes) if options.codes else Codes()
+        codes.find_exact(questions)
     except BadQuestion as error:
         print(f"Can't use the codes in {options.codes}. {error}")
         return 1
     target = Program(options.target or REFERENCE, options.timeout)
     shuffle = random.Random(options.shuffle) if options.shuffle is not None else None
-    results = ask_all(questions, target, codes, shuffle)
+    results = ask_all(chosen, target, codes, shuffle)
     for _, _, text in results:
         if text:
             print(text)

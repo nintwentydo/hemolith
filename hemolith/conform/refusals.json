@@ -108,5 +108,14 @@
     "14-links-both-ways.txt": {
       "Two-way ends that can't work": ["ends_differ", "one_end_unique"]
     }
+  },
+  "places": {
+    "default": {"bad_date": "bad_rule", "bad_time": "bad_rule", "bad_timestamp": "bad_rule", "bad_bytes": "bad_rule", "number_out_of_range": "bad_rule", "unknown_choice": "bad_rule"},
+    "create table": {"unknown_type": "syntax", "no_fields": "syntax", "unknown_choice": "bad_rule", "one_end_unique": "bad_rule"},
+    "add column": {"unknown_type": "syntax", "unknown_choice": "bad_rule"},
+    "type": {"unknown_type": "syntax", "bad_default": "does_not_fit"},
+    "add value": {"unknown_type": "bad_field_option"},
+    "rename value": {"unknown_type": "bad_field_option"},
+    "drop value": {"unknown_type": "bad_field_option"}
   }
 }

@@ -514,7 +514,7 @@ class Two(Checks):
             raise Different(f"{how}: {error}") from None
         if found.startswith("refused for another reason"):
             code = code_of(checks.program.last)
-            if not any(could_be(x, case.text) for x in self.codes.meanings(code, case.text)):
+            if not any(could_be(x, case.text) for x in self.codes.meanings(code)):
                 raise Different(f"{how}: the reference gives {asked.code}, and nothing in the request could give {code}.")
         return found
 

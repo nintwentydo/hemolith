@@ -1,13 +1,15 @@
 """A few requests in a row that change a structure, and what the reference says to them. changes.py makes and checks these."""
+import itertools
 from dataclasses import dataclass, field
 
 from . import generate
 from .generate import Different, nodes
 from .reader import known_codes
+from .reference import structure_text as s
 from .reference import text as t
 from .reference.database import Database
 from .reference.errors import Refused
-from .shape import write
+from .shape import atoms, is_change, write
 
 # Codes that say the rows don't suit a change. The rest of a request's codes come from its words, or from a change to a row.
 ROWS = {"loses_data", "not_empty", "does_not_fit", "unique_clash", "check_failed", "divide_by_zero", "inexact", "number_overflow", "underflow"}
@@ -65,11 +67,73 @@ def used(request, params):
     return {k: v for k, v in params.items() if k in names}
 
 
+# Where a request is refused
+
+WORDS = {t.Create: "create table", t.CreateIndex: "create index", s.CreateType: "create type", s.DropTable: "drop table", s.DropType: "drop type", s.DropIndex: "drop index",
+         t.Insert: "insert", t.Update: "update", t.Delete: "delete", t.Select: "select"}
+
+
+def what(atom):
+    """The words that say what one change or statement does, such as `add column` or `alter type drop value`."""
+    if isinstance(atom, s.Alter):
+        return atom.edits[0].what
+    return f"alter type {atom.edit.what}" if isinstance(atom, s.AlterType) else WORDS[type(atom)]
+
+
+class Places:
+    """What the places in a request's text are about. Each change and each other statement has a number, which is its place in `atoms`."""
+
+    def __init__(self, request):
+        self.text, self.atoms, self.starts, start = said(request), atoms(request), [], 0
+        try:
+            self.trees = t.parse(self.text)
+        except Refused:         # Then an `alter table` with several changes can't be told apart.
+            self.trees = ()
+        number = 0
+        for i, tree in enumerate(request):
+            edits = self.trees[i].edits if self.trees and isinstance(tree, s.Alter) else ()
+            last = number + (len(tree.edits) if isinstance(tree, s.Alter) else 1)
+            self.starts += [(start, {*range(number, last)}), *((e.at, {number + k}) for k, e in enumerate(edits))]
+            start, number = start + len(write(tree)) + len(";\n"), last
+
+    def given(self, error):
+        """Where a program's error points, counted from 0. None if it doesn't say."""
+        if "line" not in error and "column" not in error:
+            return None
+        lines, line, column = self.text.split("\n"), error.get("line"), error.get("column")
+        if type(line) is not int or type(column) is not int or not 0 < line <= len(lines) or not 0 < column <= len(lines[line - 1]) + 1:
+            raise Different(f"Line {line}, column {column} isn't a place in the request.")
+        return sum(len(x) + 1 for x in lines[:line - 1]) + column - 1
+
+    def about(self, at):
+        """The numbers of what a place could be about. Before the first change in an `alter table`, that's any change in it."""
+        return next(found for start, found in reversed(self.starts) if start <= at)
+
+    def refused(self, asked):
+        """The numbers of what the reference could mean. What's only asked when a list ends can be about any change in it. Without a place, it's
+        a rule about rows that's asked when a list ends, or when the request does."""
+        if asked.since is not None:
+            return {*itertools.takewhile(lambda n: n < len(self.atoms) and is_change(self.atoms[n]), itertools.count(min(self.about(asked.since))))}
+        if asked.at is not None:
+            return self.about(asked.at)
+        row = asked.code in RUNNING and not by_rows(asked.code, asked.misfits)
+        return {n for n, atom in enumerate(self.atoms) if is_change(atom) != row}
+
+    def kinds(self, at):
+        """The words for what's at a place. A starting value counts as a kind too, wherever it is."""
+        edits = [e for tree in self.trees if isinstance(tree, s.Alter) for e in tree.edits]
+        fields = [f for tree in self.trees if isinstance(tree, t.Create) for f in tree.fields] + [e.value for e in edits if e.what == "add column"]
+        starting = [f.default for f in fields if f.default] + [e for e in edits if e.what == "set default"]
+        return [*(["default"] if any(x.at <= at < x.end for x in starting) else []), *{what(self.atoms[n]) for n in self.about(at)}]
+
+
 # What the reference says
 
 @dataclass
 class Asked(generate.Asked):
     misfits: dict | None = None
+    at: int | None = None       # where the request is refused
+    since: int | None = None    # where the list starts, if it was only refused once it ended
     facts: object = None        # the structure it leaves
 
 
@@ -80,6 +144,7 @@ class Outcome:
     absent: dict = field(default_factory=dict)      # a change's place in the request, to why nobody could be asked about it
     copied: int = 0             # how many of its deletes were copied from the reference, so nobody else said which rows they reach
     other: tuple = ()           # (our code, theirs), if both are right
+    placeless: str = ""         # the code of a refusal that didn't say where it was, so nobody could compare that
 
 
 def facts(schema):
@@ -106,10 +171,10 @@ def ask(db, request, params):
     except Refused as error:
         if db.dump() != before or facts(db.state.schema) != structure:
             raise Different(f"It was refused with {error.code}, and something still changed.") from None
-        return Asked(error.code, None, 0, before, error.blockers, error.misfits, structure)
+        return Asked(error.code, None, 0, before, error.blockers, error.misfits, error.at, error.since, structure)
     except Exception as error:      # Nothing a request says should ever get this far.
         raise Different(f"The reference broke: {error!r}") from None
-    return Asked(None, answer, changed, db.dump(), None, None, facts(db.state.schema))
+    return Asked(None, answer, changed, db.dump(), facts=facts(db.state.schema))
 
 
 def opened(shape, rows):

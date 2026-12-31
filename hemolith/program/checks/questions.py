@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -61,11 +62,12 @@ def ask_here(program, name):
     """One file, in this process."""
     conformance.run.Expected = Pairs
     target = shlex.join([sys.executable, str(HERE / "over_http.py"), "--program", program])
-    codes = json.loads((WORKSPACE / "hemolith/conform/codes.json").read_text()) | OVER_HTTP
-    with tempfile.NamedTemporaryFile("w", suffix=".json", dir=os.environ.get("CHECK_FOLDER")) as f:
-        json.dump(codes, f)
-        f.flush()
-        return conformance.run.main(["--file", name, "--target", target, "--codes", f.name, "--timeout", "120"])
+    ours = WORKSPACE / "hemolith/conform"
+    with tempfile.TemporaryDirectory(dir=os.environ.get("CHECK_FOLDER")) as folder:
+        codes = Path(folder) / "codes.json"
+        codes.write_text(json.dumps(json.loads((ours / "codes.json").read_text()) | OVER_HTTP))
+        shutil.copy(ours / "refusals.json", folder)     # The runner looks for it beside the codes.
+        return conformance.run.main(["--file", name, "--target", target, "--codes", str(codes), "--timeout", "120"])
 
 
 def marks(name, said):
@@ -87,12 +89,6 @@ def marks(name, said):
     return found
 
 
-def doubtful(said):
-    """The refusals that only passed because one of our codes means several of the questions' codes, from what the runner said."""
-    listed = said.rpartition(" passed only because ")[2]
-    return collections.Counter({(ours, theirs): int(n) for ours, theirs, n in re.findall(r"^  (\w+) as (\w+): (\d+)$", listed, re.M)})
-
-
 def ask(program, folder, name):
     started = time.monotonic()
     ran = subprocess.run([sys.executable, __file__, "--program", program, "--here", name], capture_output=True, text=True, env={**os.environ, "CHECK_FOLDER": folder})
@@ -112,21 +108,16 @@ def main():
     files = sorted((f.stem for f in (WORKSPACE / "conformance/questions").glob("*.txt") if given.file in f.stem))
     # The longest first, so that nothing big is left for the end.
     files.sort(key=lambda f: -(WORKSPACE / f"conformance/questions/{f}.txt").stat().st_size)
-    totals, unsure = collections.Counter(), collections.Counter()
+    totals = collections.Counter()
     # The runner kills the adapter when an answer makes no sense, and then the adapter's server leaves its folder behind.
     with tempfile.TemporaryDirectory(prefix="hemolith-questions-", dir=os.environ.get("CHECK_FOLDER")) as folder, ThreadPoolExecutor(given.at_once) as pool:
         for job in as_completed([pool.submit(ask, str(program), folder, f) for f in files]):
             name, said, took = job.result()
             found = marks(name, said)
             totals.update(found)
-            unsure.update(doubtful(said))
             if found["failed"] or found["broken"]:
                 print(said)
             print(f"{name}: {found['passed']} passed, {found['failed']} failed{', and it broke' if found['broken'] else ''}, in {took:.0f} s", flush=True)
-    if unsure:
-        # It has to be said for the files that pass, because a translation that's too kind is a reason why one could.
-        print(f"{unsure.total()} refusals passed only because hemolith/conform/codes.json gives their code several meanings:")
-        print("\n".join(f"  {ours} as {theirs}: {n}" for (ours, theirs), n in unsure.most_common()))
     print(f"{totals['passed']} passed, {totals['failed']} failed" + (f", {totals['different']} can't be the same over HTTP" if totals["different"] else "") + (f", {totals['broken']} files broke" if totals["broken"] else ""))
     return 1 if totals["failed"] or totals["broken"] or not totals["passed"] else 0
 

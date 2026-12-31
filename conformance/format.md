@@ -24,7 +24,7 @@ The runner starts your program once and keeps it open. It writes one JSON object
 {"columns": [["number", "int"], ["name", "text"]], "rows": [[1, "B"], [2, "B"]], "changed": 0}
 ```
 
-**An error** needs a `code`, and `delete_blocked` needs its `blockers` too. The rest is optional, and a question only checks it if it says so. A `message` is text. Nothing checks `line`, `column` or any other key you add to an error.
+**An error** needs a `code`, and `delete_blocked` needs its `blockers` too. The rest is optional, and a question only checks it if it says so. A `message` is text. `line` and `column` count from 1, in characters. No question checks them, but `changes.py` uses them to find the change you refused. Nothing checks any other key you add to an error.
 
 ```json
 {"error": {"code": "delete_blocked", "message": "…", "line": 1, "column": 8,
@@ -141,13 +141,27 @@ These come from changing the structure. The first five depend on the rows there 
 | `one_end_unique` | A unique rule on only one end of a two-way link, once a list of changes ends. If the same list made the table, it's `bad_rule`. |
 | `unknown_rule`, `unknown_index`, `unknown_type`, `unknown_choice` | Changing or dropping one that isn't there. A field with a type that isn't there is `syntax`. |
 
-If your program uses other names, give the runner a JSON file that translates them with `--codes`. If one of your codes stands for several of ours, give each one the words that a request has to have for it, as a regular expression. An empty one fits every request:
+If your program uses other names, give the runner a JSON file that translates them with `--codes`. Each of your codes has one of ours, the one it usually means:
 
 ```json
-{"no_such_table": "unknown_table", "bad_limit": {"bad_count": "", "syntax": "limit [a-z]"}}
+{"no_such_table": "unknown_table", "bad_limit": "bad_count", "choice_taken": "duplicate_name", "table_taken": "duplicate_name"}
 ```
 
-A list, such as `["bad_count", "syntax"]`, takes either code for any request. A code with several meanings can hide a real mistake, so say as much as you can about when each one is right. The runner says how many refusals passed because of one, and which codes they were.
+It can also have a list, such as `["bad_count", "syntax"]`. Then it takes either code for any request, which can hide a real mistake. The runner says how many refusals passed because of a list, and which codes they were.
+
+**The exact code.** Your program might have several codes for one of ours, and then the wrong one of them would pass. So the runner also reads `refusals.json`, if it's in the same folder as that file. It says which of your codes each refusal gets:
+
+```json
+{"every": {"17-structure.txt": {"A new choice goes last": ["bad_value", "choice_taken"]}},
+ "some": {"09-order-and-limits.txt": {"Limits that won't do": ["bad_limit", "bad_count"]}},
+ "places": {"default": {"bad_date": "bad_rule"}}}
+```
+
+- Under a question's title is a list with one of your codes for each `--- refuse`, in order. No other code passes there, whatever the first file says it means.
+- Under `every`, a file has to have each refusal that several of your codes could stand for. Under `some`, it only has the ones you name.
+- `places` is for `changes.py`, which has no written questions. If your error points at a change of this kind, that code means something else there. The kinds are the words of the command, such as `create table`, `add column`, `type` or `alter type drop value`. `default` is a starting value, wherever it is.
+
+The runner stops before the first question if a refusal is missing, a title or a count doesn't match, or a code isn't one of yours or ours. Write the list from your own documentation, and not from what the program says.
 
 ## Writing a question
 

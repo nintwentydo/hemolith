@@ -3,7 +3,8 @@
 
 class Refused(Exception):
     """A request Hemolith won't carry out. `at` is where in the text, counted from 0. `misfits` says which saved rows
-    don't fit a structure change."""
+    don't fit a structure change. If a list of changes only turned out to be wrong when it ended, `since` is where it starts."""
+    since = None
 
     def __init__(self, code, message, at=None, blockers=None, misfits=None):
         super().__init__(message)

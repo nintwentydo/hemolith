@@ -30,6 +30,7 @@ class Step:
     columns: list | None = None         # (heading, type)
     rows: Loose | None = None
     code: str | None = None
+    exact: str | None = None            # the program's own code for that, if only one is right
     mentions: list = field(default_factory=list)
     blockers: list = field(default_factory=list)
     misfits: dict | None = None         # empty if the reply mustn't have any
@@ -69,52 +70,78 @@ def known_codes():
 
 
 class Codes:
-    """What a program's error codes mean in ours. One of its codes can stand for several of ours, and each of those can need some words
-    in the request."""
-    def __init__(self, given=None):
-        # Their code to each of ours, with a pattern for the words that a request has to have. An empty one fits every request.
-        self.given = {theirs: ours if isinstance(ours, dict) else dict.fromkeys([ours] if isinstance(ours, str) else ours, "")
-                      for theirs, ours in (given or {}).items()}
-        self.needed = Counter()     # (their code, ours) for each refusal that only passed because a code means several things
+    """What a program's error codes mean in ours. One of its codes can stand for several of ours.
+
+    It often has several codes for one of ours. `refusals` says which of its codes a refusal gets, or what a code means in one kind of
+    place. See format.md."""
+    def __init__(self, given=None, refusals=None):
+        self.given = {theirs: (ours,) if isinstance(ours, str) else tuple(dict.fromkeys(ours)) for theirs, ours in (given or {}).items()}
+        self.every, self.some, self.places = ((refusals or {}).get(part, {}) for part in ("every", "some", "places"))
+        self.needed = Counter()     # (their code, ours) for each refusal that only passed because of a list
 
     @staticmethod
     def read(path):
-        """Reads the file for `--codes`. A slip in it could let a wrong code pass, so it has to be right."""
-        given = read_json(read(Path(path)), "The file")
+        """Reads the file for `--codes`, and refusals.json if it's beside it. A slip in one could let a wrong code pass, so they have
+        to be right."""
+        path, known = Path(path), known_codes()
+        given = read_json(read(path), "The file")
         if not isinstance(given, dict):
             raise BadQuestion("The file has to be a JSON object, from the program's codes to ours.")
         for theirs, ours in given.items():
-            if isinstance(ours, dict):
-                for one, words in ours.items():
-                    try:
-                        re.compile(words)
-                    except (TypeError, re.error):
-                        raise BadQuestion(f"{theirs!r} means {one!r} for some requests, and {words!r} isn't a pattern that says which.") from None
-            ours = [ours] if isinstance(ours, str) else [*ours] if isinstance(ours, dict) else ours
+            ours = [ours] if isinstance(ours, str) else ours
             if not isinstance(ours, list) or not ours or not all(isinstance(c, str) for c in ours):
-                raise BadQuestion(f"{theirs!r} needs one of our codes, a list of them, or an object from each to the words that go with it.")
-            for unknown in set(ours) - known_codes():
+                raise BadQuestion(f"{theirs!r} needs one of our codes, or a list of them.")
+            for unknown in set(ours) - known:
                 raise BadQuestion(f"{theirs!r} means {unknown!r}, which isn't one of the codes in format.md.")
-        return Codes(given)
+        beside = path.with_name("refusals.json")
+        refusals = read_json(read(beside), "refusals.json") if beside.exists() else {}
+        if not isinstance(refusals, dict):
+            raise BadQuestion("refusals.json has to be a JSON object.")
+        for name, part in refusals.items():
+            if name not in ("every", "some", "places") or not isinstance(part, dict) or not all(isinstance(x, dict) for x in part.values()):
+                raise BadQuestion(f"refusals.json has every, some and places, and each one is an object of objects. {name!r} isn't.")
+        for place, meanings in refusals.get("places", {}).items():
+            for theirs, ours in meanings.items():
+                if theirs not in {*given, *known} or ours not in known:
+                    raise BadQuestion(f"In {place!r}, refusals.json says that {theirs!r} means {ours!r}. One of them isn't a code.")
+        return Codes(given, refusals)
 
-    def meanings(self, code, request):
-        """The codes of ours that it can stand for in a request with these words."""
-        return tuple(ours for ours, words in self.given.get(code, {code: ""}).items() if re.search(words, request, re.IGNORECASE))
+    def meanings(self, code, places=()):
+        """What it can stand for. `places` says what kinds of place the error points at, because that can give it another meaning."""
+        return tuple(self.places[x][code] for x in places if code in self.places.get(x, ())) or self.given.get(code, (code,))
 
-    def every(self, code):
-        """Everything it can stand for, whatever the request says."""
-        return {*self.given.get(code, (code,))}
-
-    def is_doubtful(self, code):
-        return len(self.given.get(code, ())) > 1
-
-    def count(self, theirs, ours):
-        """Notes a refusal that passed. If the code could have meant something else, `report` says so."""
-        if theirs != ours and self.is_doubtful(theirs):
-            self.needed[theirs, ours] += 1
+    def find_exact(self, questions):
+        """Gives each refusal in the questions the program's own code, where refusals.json has one. Every refusal in some files needs
+        one, if several of the program's codes could mean what the question expects."""
+        refusals, known = {}, {*self.given, *known_codes()}
+        for q in questions:
+            refusals.setdefault(q.file, {})[q.title] = [step for step in q.steps if step.code]
+        for file, titles in [*self.every.items(), *self.some.items()]:
+            for title, codes in titles.items():
+                steps = refusals.get(file, {}).get(title)
+                if steps is None:
+                    raise BadQuestion(f"refusals.json has {title!r}, which isn't a question in {file}.")
+                if not isinstance(codes, list) or len(codes) != len(steps):
+                    raise BadQuestion(f"refusals.json needs a list with a code for each refusal in {title!r}, which has {len(steps)}. It has {json.dumps(codes)}.")
+                for step, code in zip(steps, codes):
+                    if not isinstance(code, str) or code not in known:
+                        raise BadQuestion(f"refusals.json has {code!r} for {title!r}, which isn't one of the program's codes.")
+                    step.exact = code
+        fit = {code: {code} for code in known - self.given.keys()}      # each of our codes, to the program's that could mean it
+        for theirs, ours in [*((theirs, one) for theirs, ours in self.given.items() for one in ours),
+                             *((step.exact, step.code) for q in questions for step in q.steps if step.exact)]:
+            fit.setdefault(ours, set()).add(theirs)
+        for file in self.every:
+            if file not in refusals:
+                raise BadQuestion(f"refusals.json has {file}, which isn't one of the files.")
+            for title, steps in refusals[file].items():
+                for step in steps:
+                    if not step.exact and len(fit.get(step.code, ())) > 1:
+                        raise BadQuestion(f"refusals.json needs a code for {title!r}, {file}:{step.line}. "
+                                          f"{', '.join(sorted(fit[step.code]))} can all mean {step.code}.")
 
     def report(self):
-        """How many refusals passed because a code has several meanings. That could hide a real mistake, so this is always said."""
+        """How many refusals needed a list. A long one could hide a real mistake, so this is always said."""
         if all(len(ours) == 1 for ours in self.given.values()):
             return ""
         n = self.needed.total()

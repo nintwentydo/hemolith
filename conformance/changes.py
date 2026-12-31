@@ -18,21 +18,23 @@ if __package__ in (None, ""):
     sys.path[0] = str(Path(__file__).resolve().parents[1])
 
 from conformance import generate  # noqa: E402  This has to come first, because it can put another reference in place.
-from conformance.changes_case import RUNNING, STATIC, Outcome, ask, by_rows, facts, opened, said, used, what_differs  # noqa: E402
+from conformance.changes_case import RUNNING, Outcome, Places, ask, by_rows, facts, opened, said, used, what, what_differs  # noqa: E402
 from conformance.changes_make import KINDS, NEVER_WORKS, Maker  # noqa: E402
 from conformance.changes_sql import COPIED, NEVER_THERE, Side  # noqa: E402
 from conformance.compare import difference, key  # noqa: E402
 from conformance.databases import SqlError  # noqa: E402
-from conformance.generate import Different, blockers_fit, columns, in_the_way, kind_of, loose, nodes, saved, show_answer, shrink  # noqa: E402
+from conformance.generate import Different, columns, in_the_way, kind_of, loose, nodes, saved, show_answer, shrink  # noqa: E402
 from conformance.reader import BadQuestion, Codes  # noqa: E402
 from conformance.reference import structure_text as s  # noqa: E402
 from conformance.reference import text as t  # noqa: E402
 from conformance.reference.database import Database, reply  # noqa: E402
 from conformance.reference.serve import cap_memory  # noqa: E402
-from conformance.shape import Shape, atoms, is_change  # noqa: E402
+from conformance.reference.structure import ARITHMETIC  # noqa: E402
+from conformance.shape import Shape, atoms, is_change, write  # noqa: E402
 from conformance.targets import Trouble  # noqa: E402
 
 ENOUGH = 1000       # with this many cases, every kind should have turned up both ways
+WORKED_OUT = ARITHMETIC | {"bad_value", "missing_row", "not_one"}       # what can be wrong with a value on its way into a row
 
 
 # Checking one case
@@ -70,7 +72,7 @@ class Checks(generate.Checks):
             raise Different(f"{where} it lists {json.dumps(theirs.misfits)}, not {json.dumps(ours.misfits)}.")
         wrong = ours.answer and difference(columns(ours.answer), loose(ours.answer), reply(theirs.answer, 0))
         if wrong:
-            raise Different(f"{where} the answer changes. {wrong}")
+            raise Different(f"{where} the answer changes. {wrong}", wrong.kind)
         if saved(ours.dump, floats) != saved(theirs.dump, floats):
             raise Different(f"{where} it saves something else.")
         wrong = what_differs(ours.facts, theirs.facts)
@@ -135,7 +137,7 @@ class Checks(generate.Checks):
             rows = one.dump
 
     def compare_program(self, case, asked):
-        outcomes, floats = [], Shape.of(case.tables)
+        outcomes, shape, rows = [], Shape.of(case.tables), case.rows
         try:
             refused = self.program.open(case.schema, case.rows)
             if refused:
@@ -143,13 +145,14 @@ class Checks(generate.Checks):
             for i, (request, one) in enumerate(zip(case.requests, asked), 1):
                 got = self.program.ask(said(request), used(request, case.params))
                 try:
-                    outcomes.append(self.compare_reply(one, got, is_change(request[-1]), said(request)))
+                    outcomes.append(self.compare_reply(request, one, got, lambda: other_reasons(opened(shape, rows), request, case.params, one)))
                     if outcomes[-1].skipped:        # The program has other rows from here on.
                         return outcomes + [Outcome("an earlier request was skipped")] * (len(asked) - i)
                     if one.code is None:
                         for tree in filter(is_change, request):
-                            floats = floats.after(tree)
-                    if saved(self.program.dump(), floats.floats) != saved(one.dump, floats.floats):
+                            shape = shape.after(tree)
+                    rows = one.dump
+                    if saved(self.program.dump(), shape.floats) != saved(rows, shape.floats):
                         raise Different("The program was refused and still saved something." if one.code else "The program saved something else.")
                 except Different as error:
                     raise Different(f"Request {i}: {error}", kind_of(error)) from None
@@ -157,10 +160,8 @@ class Checks(generate.Checks):
             raise Different(str(error).splitlines()[0]) from None       # It starts again for the next case.
         return outcomes
 
-    def compare_reply(self, asked, got, ends_in_change, text=""):
-        """One request's reply. If a list of changes is refused because of its rows or a default, there's only one right reason, whatever
-        comes after it. That goes for both sides: a program can't refuse a list that works either, just because a row is refused later.
-        Two mistakes in the words of a request can come in any order, and so can two reasons to refuse one row."""
+    def compare_reply(self, request, asked, got, others=dict):
+        """One request's reply. `others` gives what else the reference could refuse a row for."""
         shown = json.dumps(got, ensure_ascii=False)[:600]
         error = got.get("error") if isinstance(got.get("error"), dict) else {}
         code = str(error.get("code")) if "error" in got else None
@@ -168,43 +169,69 @@ class Checks(generate.Checks):
             return Outcome("the program hasn't built it")
         if code == "unsupported" != asked.code and self.allow_unsupported:
             return Outcome("the program says it's unsupported, and --allow-unsupported lets it")
-        meanings = self.codes.meanings(code, text) if code else ()
-        if code and self.codes.every(code) - self.known:
+        if code and set(self.codes.meanings(code)) - self.known:
             raise Different(f"{code!r} isn't one of the codes in format.md. If it's the program's own name for one, translate it with --codes.")
         if bool(code) != bool(asked.code):
             raise Different(f"The reference gives {asked.code or show_answer(asked.answer)}, and the program gives {shown}")
         if code:
-            if asked.code in meanings:
-                if in_the_way(error.get("blockers")) != in_the_way(asked.blockers):
-                    raise Different(f"The rows in the way should be {json.dumps(asked.blockers)}, and the program gives {shown}")
-                if key("", error.get("misfits")) != key("", asked.misfits):
-                    raise Different(f"The rows that don't fit should be {json.dumps(asked.misfits)}, and the program gives {shown}")
-                self.codes.count(code, asked.code)
-                return Outcome()
-            words = asked.code in STATIC and set(meanings) & STATIC
-            def of_a_row(code, misfits):        # Without misfits, does_not_fit is about a default.
-                return code not in STATIC and code != "does_not_fit" and not by_rows(code, misfits)
-            rows = not ends_in_change and of_a_row(asked.code, asked.misfits) and {one for one in meanings if of_a_row(one, error.get("misfits"))}
-            if not words and not rows or rows == {"delete_blocked"} and not blockers_fit(error.get("blockers")):
-                raise Different(f"The reference gives {asked.code}, and the program gives {shown}")
-            return Outcome(other=(asked.code, code))
+            return self.compare_refusal(request, asked, error, others, shown)
         if asked.answer is None and {"columns", "rows"} & set(got):
             raise Different(f"The last statement was a change, and the program gave columns: {shown}")
         wrong = asked.answer and difference(columns(asked.answer), loose(asked.answer), got)
         if wrong:
-            raise Different(f"{wrong} The program gives {shown}")
+            raise Different(f"{wrong} The program gives {shown}", wrong.kind)
         if type(got.get("changed")) is not int or got["changed"] != asked.changed:
             raise Different(f"The reference changed {asked.changed} rows, and the program gives {shown}")
         return Outcome()
+
+    def compare_refusal(self, request, asked, error, others, shown):
+        """A refused request has one thing wrong with it. So both sides have to refuse the same statement or change, for the same reason. Only
+        a row can have a second one, because nothing says which of its fields or rules comes first."""
+        code, places = error["code"], Places(request)
+        at, ours = places.given(error), places.refused(asked)
+        if at is not None and not ours & places.about(at):
+            raise Different(f"The reference gives {asked.code} for {self.listed(places, ours)}. The program gives {shown}, which points at {self.listed(places, places.about(at))}")
+        meanings = self.codes.meanings(code, () if at is None else places.kinds(at))
+        found, placeless = asked, code if at is None else ""
+        if asked.code not in meanings:
+            found = next((other for other in others().values() if other.code in meanings), None)
+            row = at is not None and not any(is_change(places.atoms[n]) for n in ours)
+            if not found and not (row and {asked.code, *meanings} <= WORKED_OUT):
+                raise Different(f"The reference gives {asked.code}, and the program gives {shown}")
+        if found and in_the_way(error.get("blockers")) != in_the_way(found.blockers):
+            raise Different(f"The rows in the way should be {json.dumps(found.blockers)}, and the program gives {shown}")
+        if key("", error.get("misfits")) != key("", found and found.misfits):
+            raise Different(f"The rows that don't fit should be {json.dumps(found and found.misfits)}, and the program gives {shown}")
+        if found is asked:
+            if code != asked.code and len(meanings) > 1:
+                self.codes.needed[code, asked.code] += 1
+            return Outcome(placeless=placeless)
+        return Outcome(other=(asked.code, code), placeless=placeless)
+
+    @staticmethod
+    def listed(places, numbers):
+        return " or ".join(f"`{write(places.atoms[n])}`" for n in sorted(numbers))
+
+
+def other_reasons(db, request, params, one):
+    """What else the reference refuses the same statement for once it lets the first reason go, and the ones after that. A structure
+    change never has any."""
+    found = {one.code: one}
+    while True:
+        db.forgiven = {*found}
+        again = ask(db, request, params)
+        if again.code is None or again.code in found or again.at != one.at:
+            return {code: other for code, other in found.items() if other is not one}
+        found[again.code] = again
 
 
 def can_come_right(change, code):
     """Whether a longer list can put right what a change is refused for by itself. Whether a structure is allowed is only asked at the
     end. For what its checks say, see `only_a_check`."""
-    what = change.edits[0].what if isinstance(change, s.Alter) else change.edit.what if isinstance(change, s.AlterType) else type(change).__name__
-    made = "Create", "add column", "type"       # A new type for a field can't wait for a table, and a new field can.
-    return what in {"table_in_use": ("DropTable",), "type_in_use": ("DropType",), "unknown_table": ("Create", "add column"),
-                    "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "CreateIndex"),
+    made = "create table", "add column", "type"     # A new type for a field can't wait for a table, and a new field can.
+    return what(change).removeprefix("alter type ") in {
+                    "table_in_use": ("drop table",), "type_in_use": ("drop type",), "unknown_table": ("create table", "add column"),
+                    "bad_rule": (*made, "drop column", "drop value", "add unique", "add check", "create index"),
                     "bad_ends": (*made, "add ends", "set optional"), "one_end_unique": (*made, "add ends", "add unique"),
                     "end_inverse": (*made, "add ends", "set inverse"), "bad_field_option": (*made, "drop optional", "set on delete"),
                     "duplicate_name": (*made, "add ends", "set inverse", "rename to")}.get(code, ())
@@ -302,11 +329,14 @@ class Tally:
     requests: Counter = field(default_factory=Counter)
     codes: Counter = field(default_factory=Counter)
     others: dict = field(default_factory=dict)              # (our code, theirs) to how often, and one case
+    placeless: Counter = field(default_factory=Counter)     # the program's code for each refusal that didn't say where it was
 
     def add(self, case, asked, outcomes, number):
-        for made, one, outcome in zip(case.made, asked, outcomes):
+        for request, made, one, outcome in zip(case.requests, case.made, asked, outcomes):
             self.codes[one.code] += one.code is not None
-            self.requests["skipped" if outcome.skipped else "copied" if outcome.copied else "refused" if one.code else "agreed"] += 1
+            nothing = outcome.skipped or one.code is None and len(outcome.absent) == len(atoms(request))
+            self.requests["skipped" if nothing else "copied" if outcome.copied else "refused" if one.code else "agreed"] += 1
+            self.placeless[outcome.placeless] += bool(outcome.placeless)
             if outcome.copied:
                 self.skipped["delete", COPIED] += outcome.copied
             if outcome.other:
@@ -314,7 +344,7 @@ class Tally:
                 self.others[outcome.other] = count + 1, first
             kinds = made.kinds if one.code is None or outcome.skipped else [made.culprit] if made.culprit else []
             for i, kind in enumerate(kinds):
-                why = outcome.skipped or one.code is None and outcome.absent.get(i)
+                why = outcome.skipped or outcome.copied and COPIED or one.code is None and outcome.absent.get(i)
                 if why:
                     self.skipped[kind, why] += 1
                 else:
@@ -350,8 +380,11 @@ class Tally:
             lines += [f"  {kinds.total()} because {why}: {', '.join(f'{kind} {n}' for kind, n in kinds.most_common())}"
                       for why, kinds in sorted(reasons.items(), key=lambda found: -found[1].total())]
         if self.others:
-            lines += ["", "Refused with another code. Both can be right if a request has two mistakes, so look at one of each:"]
+            lines += ["", "Refused with another code. Both can be right if a statement about rows has two mistakes, so look at one of each:"]
             lines += [f"  {ours} here, {theirs} there: {count}, first in case {first}" for (ours, theirs), (count, first) in sorted(self.others.items())]
+        if self.placeless.total():
+            lines += ["", f"{self.placeless.total()} refusals from the program didn't say where they were, so only the code and the rows were compared: "
+                      + ", ".join(f"{code} {count}" for code, count in self.placeless.most_common() if count)]
         lines += ["", "Codes: " + ", ".join(f"{code} {count}" for code, count in self.codes.most_common() if count)]
         return "\n".join(lines)
 
@@ -408,7 +441,7 @@ def main(args=None):
             found += 1
             print(f"Found after the last case: {error}")
     missing = tally.missing(options.against == "postgres") if options.case is None and not found else []
-    if missing and not tally.requests["agreed"] + tally.requests["refused"]:
+    if not found and not tally.requests["agreed"] + tally.requests["refused"]:
         too_little = ["not one request was compared"]
     else:
         too_little = missing if options.count >= ENOUGH else []

@@ -37,7 +37,7 @@ python3 conformance/changes.py --against "path/to/program"
 
 The program reads one JSON object per line and writes one back. [format.md](format.md) has the three messages it needs to answer: `open`, `ask` and `dump`. It can answer `not_built` for a part of the language it doesn't have yet. `--allow-not-built` counts those instead of failing. `changes.py` always counts them, and prints how many. For now it also has `--allow-unsupported`, which does the same with `unsupported` unless the reference says it too. Hemolith needs that until a query can read through a reference to several tables, and then the option should go. If it has other names for its errors, `--codes` takes a file that [translates them](format.md#error-codes).
 
-If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` or `changes.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so they only count those. The questions check that each code is right.
+If the program crashes or hangs, that question fails and the next one starts a fresh copy. When `generate.py` or `changes.py` finds a difference, it cuts the case down and prints it as a question. If two rows fail in different ways, your program can report either, so they only count those. The questions check that each code is right. If your program has several codes for one of ours, a file called `refusals.json` says [which one each refusal gets](format.md#error-codes).
 
 ### Over HTTP
 
@@ -54,6 +54,21 @@ A server can't say which end of a two-way link was saved first, so either order 
 `changes.py` ends with a table. It says how often each kind of change worked, was refused because of the rows, was refused for its words, and was skipped. A run of 1000 cases or more fails if a kind never worked or was never refused, because then it hasn't been checked. Fewer cases only say so.
 
 Without `--against`, it checks the reference against itself. The same requests have to give the same answers in three other ways: with the rows stored in another order, in a new database made with the finished structure, and with a list's changes sent one by one.
+
+### When a request is refused
+
+Each refused request that `changes.py` makes has one thing wrong with it. So your program has to refuse the same change or statement as the reference, for the same reason and with the same rows. It uses the `line` and `column` in your error to find the change. What's only asked once a list ends can point at any change in that list.
+
+A statement about rows can break several rules at once, and then either reason is right. A second one only counts if the reference finds it too once it lets the first one go.
+
+This comparison can't notice:
+
+- **The wrong change in an error with no place.** It only compares the code and the rows then, and prints how many of those there were and which codes they had. Hemolith gives no place if saved rows break a new rule, or if a list of several changes isn't allowed as a whole.
+- **A place that's wrong within the right change**, and anything wrong in a message.
+- **The wrong one of your own codes, if both mean the same here.** In a starting value, `bad_default` and `bad_date` are both `bad_rule`. Only the questions can tell them apart.
+- **Which comes first if one change has two mistakes in its words.** No rule says. The maker avoids those requests, and if one turns up, it's printed as a difference.
+
+### Postgres
 
 Postgres makes the same changes with real `alter table` commands. It does some things differently on purpose:
 
@@ -119,4 +134,4 @@ select number from Parcel where not exists(scans) order by number
 - **Anything about speed.** The reference tries every route one by one, and stops with `work_limit` after a million steps. A better engine will answer some of those.
 - **That random changes are right.** SQL only checks reads. In `generate.py`, a random insert, update or delete is checked against another program, and against itself with its rows stored in another order. `changes.py` compares every row with Postgres, but it takes the new values of an insert or update from the reference. Only the defaults are Postgres's own. The written questions cover the rules.
 - **Everything SQL does differently.** SQLite has no exact decimals and Postgres can't hold a NUL. `generate.py` and `changes.py` skip those cases and print how many.
-- **Which code is right for a change that's refused for its words.** `changes.py` only checks that its own two models agree on the structure. The written questions check the codes, and `mutants.py` checks the questions.
+- **Which code is right for a change that's refused for its words.** `changes.py` only checks that its own two models agree on the structure, and that your program gives a code with the same meaning. The written questions check the exact code, and `mutants.py` checks the questions.

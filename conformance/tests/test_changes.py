@@ -24,11 +24,12 @@ from conformance.changes_sql import ALIKE, COPIED, NEVER_THERE, NOTHING_THERE, S
 from conformance.databases import Postgres, SqlError
 from conformance.reader import Codes, Reader
 from conformance.reference import text as t
-from conformance.reference.errors import Refused
+from conformance.reference.errors import Refused, place
 from conformance.shape import Shape, atoms, write
 from conformance.to_sql import Skip
 
 HERE = Path(__file__).resolve().parent
+HEMOLITH = Codes.read(HERE.parents[1] / "hemolith/conform/codes.json")
 
 
 def bare(tree):
@@ -209,83 +210,157 @@ class Comparing(unittest.TestCase):
                         continue
                     self.assertRaises(Different, getattr(checks, name), made, asked)
 
-    def test_the_reason_for_a_refused_list_has_to_be_the_same(self):
-        """A row change can be refused for the first of two reasons, and so can the words. A list's rows only have one, and what comes
-        after the list makes no difference."""
-        found = {"table": "Item", "count": 1, "first": [generate.row_id(1)]}
-        for ours, theirs, misfits, ends_in_change, fine in [
-                ("unique_clash", "unique_clash", found, True, True), ("unique_clash", "check_failed", found, True, False),
-                ("unique_clash", "check_failed", found, False, False), ("unique_clash", "check_failed", None, False, True),
-                ("unknown_field", "bad_rule", None, True, True), ("unknown_field", "check_failed", None, True, False),
-                ("loses_data", "not_empty", None, True, False), ("loses_data", "not_empty", None, False, False),
-                ("does_not_fit", "unique_clash", None, False, False), ("does_not_fit", "loses_data", None, False, False)]:      # a default
-            with self.subTest(ours, theirs=theirs, misfits=bool(misfits), ends_in_change=ends_in_change):
-                got = {"error": {"code": theirs, "message": "", **({"misfits": misfits} if misfits else {})}}
-                asked = Asked(ours, misfits=misfits)
-                if fine:
-                    self.assertEqual(Checks().compare_reply(asked, got, ends_in_change).other, () if ours == theirs else (ours, theirs))
-                else:
-                    self.assertRaises(Different, Checks().compare_reply, asked, got, ends_in_change)
+    def told(self, made, code, where=None, codes=None, **more):
+        """What comes of a program that refuses the only request of a case with this code. `where` is what it points at, as words in the
+        request. Gives the difference, or the Outcome if there's none."""
+        text, error = said(made.requests[0]), {"code": code, "message": "", **more}
+        if where:
+            self.assertEqual(text.count(where), 1, (where, text))
+            error["line"], error["column"] = place(text, text.index(where))
+        checks = Checks(codes=codes or HEMOLITH)
+        checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": error}, dump=lambda: asked[0].dump, close=lambda: None)
+        asked = checks.play(made)
+        self.assertIsNotNone(asked[0].code, text)
+        try:
+            return checks.compare_program(made, asked)[0]
+        except Different as error:
+            return str(error)
 
-    def test_a_program_that_refuses_a_good_list_is_not_right_about_a_later_row(self):
-        """The first statement works, and the insert clashes. A program that never got past the first one has another reason, and its reply
-        can say so in two ways: by its code, or by the saved rows it blames."""
-        made = case("alter table Item add column c int default 7; insert into Item set n = 1", schema="create table Item (n int unique)", rows={"Item": [{"id": generate.row_id(1), "n": 1}]})
-        found = {"table": "Item", "count": 1, "first": [generate.row_id(1)]}
-        for code, misfits, fine in [("unique_clash", None, True), ("check_failed", None, True), ("not_empty", None, False), ("loses_data", None, False), ("does_not_fit", None, False),
-                                    ("check_failed", found, False), ("unique_clash", found, False), ("divide_by_zero", found, False)]:
-            checks = Checks()
-            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": {"code": code, "message": "", **({"misfits": misfits} if misfits else {})}},
-                                             dump=lambda: made.rows, close=lambda: None)
-            asked = checks.play(made)
-            self.assertEqual((asked[0].code, asked[0].misfits), ("unique_clash", None))
-            with self.subTest(code, misfits=bool(misfits)):
-                if fine:
-                    checks.compare_program(made, asked)
-                else:
-                    self.assertRaises(Different, checks.compare_program, made, asked)
+    def test_a_row_and_a_change_are_never_refused_for_the_same_reason(self):
+        """The first statement works, and the insert clashes. A program that never got past the first one has another reason. Its code can
+        say so, or the place, or the saved rows it blames."""
+        rows = {"table": "Item", "count": 1, "first": [generate.row_id(1)]}
+        for start in ("default date '2020-01-01'", "default 7"):
+            made = case(f"alter table Item add column c {'date' if 'date' in start else 'int'} {start}; insert into Item set n = 1", schema="create table Item (n int unique)",
+                        rows={"Item": [{"id": generate.row_id(1), "n": 1}]})
+            for code, where, misfits, fine in [
+                    ("unique_clash", None, None, True), ("unique_clash", "insert into", None, True), ("unique_clash", "alter table", None, False), ("unique_clash", "add column", None, False),
+                    ("unique_clash", None, rows, False), ("bad_date", "default", None, False), ("bad_date", None, None, False), ("bad_date", "insert into", None, False),
+                    ("number_out_of_range", None, None, False), ("number_out_of_range", None, rows, False), ("number_out_of_range", "add column", rows, False),
+                    ("check_failed", None, None, False), ("check_failed", None, rows, False), ("divide_by_zero", None, rows, False), ("missing_row", None, None, False),
+                    ("needs_value", None, None, False), ("needs_value", "insert into", None, False), ("not_empty", None, None, False), ("loses_data", "add column", None, False),
+                    ("does_not_fit", None, None, False), ("bad_default", "default", None, False), ("unknown_type", "insert into", None, False)]:
+                with self.subTest(code, start=start, where=where, misfits=bool(misfits)):
+                    found = self.told(made, code, where, **({"misfits": misfits} if misfits else {}))
+                    self.assertEqual(isinstance(found, Outcome), fine, found)
 
-    def test_a_code_with_several_meanings_needs_the_right_words(self):
-        checks = Checks(codes=Codes({"odd": {"unknown_choice": "", "bad_rule": "default '"}}))
-        for ours, text, fine in [("bad_rule", "alter table Item alter column s set default 'x'", True), ("bad_rule", "alter table Item alter column s drop value 'x'", False),
-                                 ("unknown_choice", "alter table Item alter column s drop value 'x'", True), ("does_not_fit", "alter table Item alter column s set default 'x'", False)]:
-            with self.subTest(ours, text=text):
-                if fine:
-                    checks.compare_reply(Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text)
-                elif ours == "bad_rule":        # Two mistakes in the words can still come in any order, and then both codes are listed.
-                    self.assertEqual(checks.compare_reply(Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text).other, (ours, "odd"))
-                else:
-                    self.assertRaises(Different, checks.compare_reply, Asked(ours), {"error": {"code": "odd", "message": ""}}, True, text)
-        self.assertEqual(checks.codes.needed, {("odd", "bad_rule"): 1, ("odd", "unknown_choice"): 1})
+    def test_a_row_can_be_refused_for_a_second_reason(self):
+        """If the row really has one. What a statement breaks as it runs comes before what's looked at once the request ends."""
+        schema = "create table Shop (n int unique); create table Item (n int unique, m int check (m > 0), shop references Shop, other references Shop, check (1 / m < 5))"
+        shop, item = generate.row_id(1), generate.row_id(2)
+        rows = {"Shop": [{"id": shop, "n": 1}], "Item": [{"id": item, "n": 1, "m": 1, "shop": shop, "other": shop}]}
+        new = f"insert into Item set id = '{generate.row_id(9)}', shop = '{shop}', other = '{shop}'"
+        both = f"{new.replace(shop, item, 1)}, n = 1, m = 1"      # its shop isn't there, and another row has its n
+        blockers = [{"table": "Item", "field": "shop", "count": 1}, {"table": "Item", "field": "other", "count": 2}]
+        for text, first, others, wrong in [
+                (f"{new}, m = -1", "needs_value", ["check_failed"], ["unique_clash", "missing_row", "id_taken", "divide_by_zero"]), (f"{new}, m = 0", "needs_value", ["check_failed", "divide_by_zero"], ["unique_clash"]),
+                (f"{new}, n = 1, m = -1", "check_failed", [], ["unique_clash", "needs_value"]), (both, "unique_clash", ["missing_row"], ["delete_blocked", "check_failed"]),
+                (f"{both}; delete from Shop where true", "unique_clash", ["missing_row", "delete_blocked"], ["check_failed"])]:
+            made = case(text, schema=schema, rows=rows)
+            for code in [first, *others, *wrong]:
+                with self.subTest(text, code=code):
+                    found = self.told(made, code, **({"blockers": blockers} if code == "delete_blocked" else {}))
+                    self.assertEqual(getattr(found, "other", found), found if code in wrong else () if code == first else (first, code))
+                    self.assertEqual(isinstance(found, Outcome), code not in wrong, found)
+        for wrong in {}, {"blockers": blockers[:1]}, {"blockers": [blockers[0], {**blockers[1], "count": 1}]}:
+            self.assertIn("The rows in the way should be", self.told(made, "delete_blocked", **wrong))
 
-    def test_a_smaller_case_keeps_the_same_problem(self):
-        """Two problems that `compare_program` finds are apart, though the same line passes both of them on."""
-        made, kinds = case("update Item set n = 2 where true"), set()
-        for changed, rows in [(2, {}), (1, Checks().play(made)[0].dump)]:
-            checks = Checks()
-            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"changed": changed}, dump=lambda: rows, close=lambda: None)
-            try:
-                checks.compare_program(made, checks.play(made))
-            except Different as error:
-                kinds.add(generate.kind_of(error))
-        self.assertEqual(len(kinds), 2)
+    def test_two_values_of_a_row_can_both_be_wrong(self):
+        """Either one can come first. The program has to point at that statement, and at no other."""
+        made = case("update Item set size = 1 / 0, n = 9223372036854775807 + 1 where true; update Item set n = 2 where true")
+        for code, where, fine in [("divide_by_zero", None, True), ("number_overflow", "update Item set size", True), ("number_overflow", "update Item set n", False), ("number_overflow", None, False),
+                                  ("check_failed", "update Item set size", False)]:
+            with self.subTest(code, where=where):
+                self.assertEqual(isinstance(self.told(made, code, where), Outcome), fine)
+
+    def test_the_same_change_has_to_be_refused(self):
+        """Pointing at the name of the table can mean any of the changes to it."""
+        kept, fits = {"misfits": {"table": "Item", "count": 1, "first": [generate.row_id(2)]}}, "alter table Item add column c int default 7, "
+        for text, code, more, right, wrong in [
+                (fits + "drop column n; alter table Trip add column d int", "loses_data", {}, ("drop column n", "n;", "alter table Item"), ("add column c", "alter table Trip", "add column d")),
+                (fits + "drop column size, drop column n", "loses_data", {}, ("drop column size",), ("drop column n",)),
+                (fits + "alter column size drop optional", "does_not_fit", kept, ("alter column size", "size drop"), ("add column",)),
+                (fits + "add column d int", "not_empty", {}, ("add column d",), ("add column c",)),
+                (fits + "drop column nothing, drop column size with data", "unknown_field", {}, ("drop column nothing",), ("add column", "drop column size")),
+                ("alter table Item drop column size with data; drop table Item with data", "table_in_use", {}, ("drop table",), ("alter table", "drop column")),
+                ("alter table Item alter column size type decimal(3); insert into Item set size = 1 / 0", "divide_by_zero", {}, ("insert", "/"), ("alter table",))]:
+            made = case(text)
+            for where, fine in [(None, True), *((x, True) for x in right), *((x, False) for x in wrong)]:
+                with self.subTest(text, where=where):
+                    found = self.told(made, code, where, **more)
+                    self.assertEqual(isinstance(found, Outcome), fine, found)
+                    self.assertEqual(getattr(found, "placeless", ""), code if where is None else "")
+
+    def test_a_list_that_ends_badly_can_blame_any_of_its_changes(self):
+        """The rule and the ends only clash together. The first list is fine, so it can't be to blame, though the reference points at its rule."""
+        made = case("alter table Trip drop from a to b, drop unique (a, b), add unique (a); update Item set n = 2 where true; alter table Trip add between a and b, add column c int default 1")
+        for where, fine in ("add between", True), ("add column", True), ("alter table Trip add", True), ("add unique", False), ("drop unique", False), ("update", False), (None, True):
+            with self.subTest(where):
+                self.assertEqual(isinstance(self.told(made, "one_end_unique", where), Outcome), fine)
+
+    def test_a_place_has_to_be_in_the_request(self):
+        made = case("alter table Nothing drop column n;\nalter table Item set inverse x")
+        for line, column, fine in [(1, 1, True), (1, 34, True), (1, 35, True), (2, 1, False), (2, 99, False), (1, 99, False), (3, 1, False), (0, 1, False), (1, 0, False), ("1", 1, False), (1, None, False)]:
+            with self.subTest(line=line, column=column):
+                self.assertEqual(isinstance(self.told(made, "unknown_table", line=line, column=column), Outcome), fine)
+        self.assertNotIsInstance(self.told(made, "unknown_table", line=1), Outcome)
+
+    def test_a_code_means_what_goes_with_its_place(self):
+        """Some of Hemolith's codes mean something else in some changes. Nothing else in the request matters, and without a place it's the
+        usual one."""
+        schema = "create type Status as enum ('open'); create table Item (n int, s Status, d decimal(2) default 1.25, own enum('a'))"
+        for text, ours, theirs, where, fine in [
+                ("alter type Status drop value 'open'", "bad_rule", "no_choices", "drop value", True), ("alter type Status drop value 'open'", "bad_rule", "no_choices", None, True),
+                ("alter type Status drop value 'open'", "bad_rule", "unknown_choice", "drop value", False), ("alter type Status drop value 'open'", "bad_rule", "unknown_choice", None, False),
+                ("alter type Status drop value 'shut'", "unknown_choice", "unknown_choice", "drop value", True), ("alter type Status drop value 'shut'", "unknown_choice", "no_choices", "drop value", False),
+                ("alter table Item alter column s set default 'shut'", "bad_rule", "unknown_choice", "'shut'", True), ("alter table Item alter column s set default 'shut'", "bad_rule", "unknown_choice", "s set", True),
+                ("alter table Item alter column s set default 'shut'", "bad_rule", "unknown_choice", None, False),
+                ("alter table Item alter column d type int", "does_not_fit", "bad_default", "type int", True), ("alter table Item alter column d type int", "does_not_fit", "bad_default", None, False),
+                ("alter table Item alter column d type int", "does_not_fit", "unknown_choice", "type int", False), ("alter table Item alter column d set default 'x'", "bad_rule", "bad_default", "'x'", True),
+                ("alter table Item alter column n add value 'x'", "bad_field_option", "unknown_type", "add value", True), ("alter type Nothing add value 'x'", "unknown_type", "unknown_type", "Nothing", True),
+                ("alter table Item alter column n add value 'x'", "bad_field_option", "one_end_unique", "add value", False),
+                ("alter table Item add column day date default date 'x'", "bad_rule", "bad_date", "date 'x'", True), ("alter table Item add column day date default date 'x'", "bad_rule", "bad_date", "'x'", True),
+                ("alter table Item add column day date check (day > date 'x')", "bad_value", "bad_date", "date 'x'", True), ("create table New (day date default date 'x', n int)", "bad_rule", "bad_date", "date 'x'", True),
+                ("create table New (day date default '2020-01-01', x date check (x > date 'x'))", "bad_value", "bad_date", "date 'x'", True),
+                ("create table New (n int, named by id)", "bad_rule", "no_fields", "create", False), ("create table New (a references Item, b references Item, unique (a), between a and b)", "bad_rule", "one_end_unique", "unique", True)]:
+            made = case(text, schema=schema, rows={})
+            with self.subTest(text, theirs=theirs, where=where):
+                self.assertEqual(Checks().play(made)[0].code, ours)
+                found = self.told(made, theirs, where)
+                self.assertEqual(isinstance(found, Outcome), fine, found)
 
     def test_a_read_after_a_refused_list_hides_nothing(self):
         """The list is refused before the read, so a code that means many things and no rows isn't enough."""
         codes = Codes({"unknown_choice": ["unknown_choice", "does_not_fit"], "check": "check_failed"})
         made = case("alter table Item add unique (n); select n from Item")
         for code in ("unknown_choice", "check", "unique_clash"):
-            checks = Checks(codes=codes)
-            checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: {"error": {"code": code, "message": ""}}, close=lambda: None)
             with self.subTest(code):
-                self.assertRaises(Different, checks.compare_program, made, checks.play(made))
+                self.assertNotIsInstance(self.told(made, code, codes=codes), Outcome)
 
-    def test_a_code_that_means_many_things_is_counted(self):
-        misfits = {"table": "Item", "count": 1, "first": [generate.row_id(1)]}
-        checks = Checks(codes=Codes({"odd": ["unknown_choice", "does_not_fit"], "clash": "unique_clash"}))
-        for code, ours in ("odd", "does_not_fit"), ("clash", "unique_clash"):
-            checks.compare_reply(Asked(ours, misfits=misfits), {"error": {"code": code, "message": "", "misfits": misfits}}, True)
-        self.assertEqual(checks.codes.needed, {("odd", "does_not_fit"): 1})
+    def test_a_list_of_meanings_still_works(self):
+        found = {"table": "Item", "count": 1, "first": [generate.row_id(2)]}
+        made = case("alter table Item alter column size drop optional")
+        for ours, fine in (["unknown_choice", "does_not_fit"], True), ("does_not_fit", True), (["unknown_choice", "check_failed"], False), ("check_failed", False):
+            with self.subTest(ours):
+                self.assertEqual(isinstance(self.told(made, "odd", codes=Codes({"odd": ours}), misfits=found), Outcome), fine)
+
+    def test_a_smaller_case_keeps_the_same_problem(self):
+        """Two problems that `compare_program` finds are apart, though the same line passes both of them on."""
+        def kinds(made, *replies):
+            found = set()
+            for reply, rows in replies:
+                checks = Checks()
+                checks.program = SimpleNamespace(open=lambda *_: None, ask=lambda *_: reply, dump=lambda: rows, close=lambda: None)
+                try:
+                    checks.compare_program(made, checks.play(made))
+                except Different as error:
+                    found.add(generate.kind_of(error))
+            return len(found)
+        made = case("update Item set n = 2 where true")
+        self.assertEqual(kinds(made, ({"changed": 2}, {}), ({"changed": 1}, Checks().play(made)[0].dump)), 2)
+        made, columns = case("select n, size from Item"), [["n", "int"], ["size", "decimal(2)"]]
+        missing, wrong, other = ({"columns": columns, "rows": rows, "changed": 0} for rows in ([[1, None]], [[1, None], [1, "2.50"]], [[1, "3.50"], [1, None]]))
+        self.assertEqual((kinds(made, (missing, {}), (wrong, {})), kinds(made, (wrong, {}), (other, {}))), (2, 1))
 
     def test_a_check_that_makes_no_sense_can_go_again(self):
         """By itself it's refused, and in a list that drops it again nobody ever reads it. The same goes for one that a later change gives
@@ -329,10 +404,11 @@ class Comparing(unittest.TestCase):
         self.assertEqual([one.code for one in apart], [None, "unknown_rule", "unknown_rule"])
 
     def test_the_rows_in_a_refusal_have_to_be_the_same(self):
+        request = case("alter table Item add check (n > 1)").requests[0]
         asked = Asked("check_failed", misfits={"table": "Item", "count": 1, "first": [generate.row_id(1)]})
         for wrong in (None, {**asked.misfits, "count": 2}, {**asked.misfits, "count": True}, {**asked.misfits, "count": 1.0}, {**asked.misfits, "first": []}, {**asked.misfits, "pairs": []}):
             got = {"error": {"code": "check_failed", "message": "", **({"misfits": wrong} if wrong else {})}}
-            self.assertRaises(Different, Checks().compare_reply, asked, got, True)
+            self.assertRaises(Different, Checks().compare_reply, request, asked, got)
 
     def test_a_part_that_is_not_built_is_counted_and_the_case_ends_there(self):
         checks = Checks()
@@ -341,11 +417,11 @@ class Comparing(unittest.TestCase):
         self.assertEqual([o.skipped for o in checks.compare_program(made, checks.play(made))], ["the program hasn't built it", "an earlier request was skipped"])
 
     def test_unsupported_only_counts_as_not_built_if_you_say_so(self):
-        got = {"error": {"code": "unsupported", "message": ""}}
+        got, request = {"error": {"code": "unsupported", "message": ""}}, case("select n from Item").requests[0]
         for ours in (None, "unknown_table"):
-            self.assertIn("--allow-unsupported", Checks(allow_unsupported=True).compare_reply(Asked(ours), got, False).skipped)
-        self.assertRaises(Different, Checks().compare_reply, Asked(None), got, False)
-        self.assertEqual(Checks(allow_unsupported=True).compare_reply(Asked("unsupported"), got, False), Outcome())
+            self.assertIn("--allow-unsupported", Checks(allow_unsupported=True).compare_reply(request, Asked(ours), got).skipped)
+        self.assertRaises(Different, Checks().compare_reply, request, Asked(None), got)
+        self.assertEqual(Checks(allow_unsupported=True).compare_reply(request, Asked("unsupported"), got), Outcome(placeless="unsupported"))
         code, out = run("--count", "1", "--allow-unsupported")
         self.assertEqual(code, 0, out)
 
@@ -460,13 +536,14 @@ class WithPostgres(unittest.TestCase):
             side.so_far = wrong
             outcomes = side.compare(dataclasses.replace(made, made=(Made((), None, None),)), asked)
             tally = Tally()
-            tally.add(SimpleNamespace(made=(Made(("add unique",) if more else (), "add unique" if more else None, code),)), asked, outcomes, 1)
+            tally.add(dataclasses.replace(made, made=(Made(("add unique",) if more else (), "add unique" if more else None, code),)), asked, outcomes, 1)
             with self.subTest(more):
                 self.assertEqual(asked[0].code, code)
                 self.assertTrue(any(sql.startswith('delete from "item" where id in') for sql in sent), sent)
                 self.assertEqual((outcomes[0].copied, tally.requests), (1, Counter(copied=1)))
                 self.assertIn("1 only copied a delete", tally.show())
-                self.assertIn(f"1 because {COPIED}: delete 1", tally.show())
+                self.assertIn(f"{1 + bool(more)} because {COPIED}: delete 1", tally.show())
+                self.assertEqual((tally.worked, tally.rows), (Counter(), Counter()))
 
     def test_the_kinds_that_postgres_has_nothing_for(self):
         """Only these can go without ever working there. A pair with a unique rule is something it has, so `add between` isn't one."""
@@ -478,10 +555,37 @@ class WithPostgres(unittest.TestCase):
                                           ("alter type rename to", "alter type S rename to T", "", False), ("drop type", "drop type S", "", False),
                                           ("add named by", "alter table P add named by n", "", False), ("set inverse", "alter table L alter column a set inverse ls", "", False)]:
             side, _ = self.side({"select": []})
-            shape, tree = Shape.of(t.parse(schema.format(more))), t.parse(change)[0]
+            side.db, side.absent = None, {}
+            side.list(Shape.of(t.parse(schema.format(more))), atoms(t.parse(change)), 0)
             with self.subTest(change, more=more):
-                self.assertEqual(bool(side.carry_out(shape, shape.after(tree), tree, 1, Notes())), there)
+                self.assertEqual(side.absent, {} if there else {0: NOTHING_THERE})
                 self.assertEqual(kind in NEVER_THERE, not there and kind != "add between")
+
+    def test_the_pair_of_a_link_only_shows_in_a_unique_rule_at_the_end(self):
+        """That's when Postgres gets the rules. One that goes before then, or comes after the ends, still has to count the right way."""
+        schema = "create table Shop (n int); create table L (a references Shop, b references Shop, c int{})"
+        pair, both, ends = ", unique (a, b)", ", unique (a, b), between a and b", ", between a and b"
+        for start, change, absent in [
+                (pair, "add between a and b", []), ("", "add between a and b", [0]), (pair, "add between a and b, drop unique (a, b)", [0]), ("", "add between a and b, add unique (a, b)", []),
+                ("", "add unique (b, a), add between a and b", []), (", unique (a, b, c)", "add between a and b", []), (pair, "add between a and b, drop unique (a, b), add unique (c)", [0]),
+                (both, "drop between a and b", []), (ends, "drop between a and b", [0]), (both, "drop between a and b, drop unique (a, b)", [0]), (ends, "drop between a and b, add unique (a, b)", []),
+                (pair, "add between a and b, drop between a and b", [0]), (both, "drop between a and b, add between a and b", [0]), (pair, "add between a and b, rename column a to z, rename to M", []),
+                (pair, "add between a and b; drop table L", [0]), (both, "drop between a and b, add from a to b", [1]), (pair, "add from a to b", [0]), (both, "add column d int optional, drop between b and a", [])]:
+            side, _ = self.side({"select count": [["0"]], "select": []})
+            side.db, side.absent = None, {}
+            side.list(Shape.of(t.parse(schema.format(start))), atoms(t.parse(f"alter table L {change}")), 0)
+            with self.subTest(change, start=start):
+                self.assertEqual(sorted(side.absent), absent)
+
+    def test_a_change_to_a_type_that_nothing_uses_is_absent(self):
+        for edit in ("add value 'new'", "rename value 'a' to 'new'", "drop value 'a'", "rename to Other"):
+            for schema, absent in (("create type Mood as enum ('a', 'b'); create table Item (n int)", {0: NOTHING_THERE}),
+                                   ("create type Mood as enum ('a', 'b'); create table Item (m Mood)", {0: NOTHING_THERE} if "Other" in edit else {})):
+                side, _ = self.side({"select": []})
+                side.db, side.absent = None, {}
+                side.list(Shape.of(t.parse(schema)), atoms(t.parse(f"alter type Mood {edit}")), 0)
+                with self.subTest(edit, schema=schema):
+                    self.assertEqual(side.absent, absent)
 
     def test_a_link_to_a_table_that_comes_later(self):
         """There's nothing to point at yet, and Postgres would refuse a foreign key to it."""
@@ -727,13 +831,38 @@ class Counting(unittest.TestCase):
             self.assertEqual(tally.missing(), [said])
 
     def test_a_skipped_request_does_not_count_as_checked(self):
-        tally, made = Tally(), SimpleNamespace(made=(Made(("add unique", "add check"), None, None), Made(("drop table",), "drop table", "loses_data")))
+        tally, made = Tally(), dataclasses.replace(case("alter table Item add unique (n), add check (n > 0)", "drop table Trip"),
+                                                   made=(Made(("add unique", "add check"), None, None), Made(("drop table",), "drop table", "loses_data")))
         asked = [Asked(None), Asked("loses_data")]
         tally.add(made, asked, [Outcome("it's a test"), Outcome()], 1)
         self.assertEqual((tally.worked.total(), tally.rows), (0, Counter({"drop table": 1})))
         self.assertIn("  2 because it's a test: add unique 1, add check 1\n", tally.show())
         tally.add(made, asked, [Outcome(absent={1: "nothing is like it"}), Outcome()], 2)
         self.assertEqual((tally.worked, tally.skipped["add check", "nothing is like it"]), (Counter({"add unique": 1}), 1))
+
+    def test_a_copied_delete_counts_for_no_change(self):
+        """The rows after it come from the reference, so neither a change that works on them nor one that's refused was checked."""
+        tally, made = Tally(), case("delete from Item where true; alter table Item add unique (n)", "delete from Item where true; alter table Item add unique (n)")
+        made = dataclasses.replace(made, made=(Made(("add unique",), None, None), Made(("add unique",), "add unique", "unique_clash")))
+        tally.add(made, [Asked(None), Asked("unique_clash", misfits={"table": "Item"})], [Outcome(copied=1), Outcome(copied=1)], 1)
+        self.assertEqual((tally.worked, tally.rows, tally.words), (Counter(), Counter(), Counter()))
+        self.assertEqual((tally.skipped["add unique", COPIED], tally.skipped["delete", COPIED]), (2, 2))
+
+    def test_a_request_with_only_absent_changes_was_not_compared(self):
+        for text, absent, counts in [("alter table Item add named by n", {0: NOTHING_THERE}, "skipped"), ("alter table Item add named by n, drop named by n", {0: NOTHING_THERE, 1: NOTHING_THERE}, "skipped"),
+                                     ("alter table Item add named by n, drop column size with data", {0: NOTHING_THERE}, "agreed"), ("alter table Item add named by n; update Item set n = 2 where true", {0: NOTHING_THERE}, "agreed")]:
+            tally, made = Tally(), case(text)
+            kinds = tuple(x.edits[0].what for x in atoms(made.requests[0]) if hasattr(x, "edits"))
+            tally.add(dataclasses.replace(made, made=(Made(kinds, None, None),)), [Asked(None)], [Outcome(absent=absent)], 1)
+            with self.subTest(text):
+                self.assertEqual(tally.requests, Counter([counts]))
+
+    def test_refusals_without_a_place_are_counted(self):
+        tally, made = Tally(), dataclasses.replace(case("alter table Item add unique (n)"), made=(Made(("add unique",), "add unique", "unique_clash"),))
+        for code in ("unique_clash", "clash", "unique_clash", ""):
+            tally.add(made, [Asked("unique_clash", misfits={})], [Outcome(placeless=code)], 1)
+        self.assertIn("\n3 refusals from the program didn't say where they were, so only the code and the rows were compared: unique_clash 2, clash 1\n", tally.show())
+        self.assertNotIn("didn't say where", Tally().show())
 
     def test_too_little_coverage_fails_a_full_run(self):
         code, out = run("--count", "2")
@@ -756,6 +885,8 @@ class Counting(unittest.TestCase):
                         code, out = run("--count", "2", *quiet)
                         self.assertEqual(code, 1, out)
                         self.assertIn("This proves too little, because:\n  not one request was compared\n", out)
+                    code, out = run("--count", "2", "--case", "1", *quiet)
+                    self.assertEqual((code, "This proves too little, because:\n  not one request was compared\n" in out), (1, True), out)
         with mock.patch.object(changes, "ENOUGH", 2):
             self.assertEqual(run("--count", "2", "--quiet")[0], 1)
         self.assertEqual(run("--count", "2", "--quiet"), (0, ""))
@@ -771,6 +902,10 @@ class Counting(unittest.TestCase):
         with mock.patch.object(Checks, "check", autospec=True, side_effect=Different("It differs.")) as check:
             code, out = run("--count", "9", "--case", "4", "--quiet")
         self.assertEqual((code, out, check.call_count), (1, "Found: It differs.\n", 1))
+        self.assertEqual(run("--count", "9", "--case", "4", "--quiet"), (0, ""))
+        for case in ("10", "0"):
+            code, out = run("--count", "9", "--case", case, "--quiet")
+            self.assertEqual((code, "not one request was compared" in out), (1, True), out)
         self.assertEqual(run("--against", "sqlite"), (1, "SQLite can't change most of a table's structure, so use --against postgres.\n"))
 
     def test_no_docker_is_not_a_pass(self):

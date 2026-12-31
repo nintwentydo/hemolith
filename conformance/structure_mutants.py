@@ -114,7 +114,7 @@ MISTAKES = [
     ("clashes come before values that don't fit", S, "    for table in tables.values():\n        ask_values(work, table, owing)\n    rules =", "    rules ="),
     ("the newest unique rule goes first", S, "key=lambda rule: rule[0].made):", "key=lambda rule: -rule[0].made):"),
     ("unique rules go by table and not by age", S, "key=lambda rule: rule[0].made):", "key=lambda rule: rule[1].made):"),
-    ("the oldest field goes before the earliest change", S, "        *_, found, why = min(wrong)", "        *_, found, why = min(wrong, key=lambda x: x[1:])"),
+    ("the oldest field goes before the earliest change", S, "        change, _, found, why = min(wrong)", "        change, _, found, why = min(wrong, key=lambda x: x[1:])"),
     ("checks go by table and not by when the request asked", S, "    for made, wanted in asked.items():", "    for made, wanted in sorted(asked.items()):"),
     ("other problems come before losing data", S, '    if owing.lost:\n        raise min(owing.lost.values(), key=lambda lost: lost[0])[1]\n', '    if owing.lost and (rules := [(names, table) for table in work.state.schema.tables.values() for names in table.uniques if names.made in owing.uniques]):\n        ask_unique(work, *rules[0][::-1])\n    if owing.lost:\n        raise min(owing.lost.values(), key=lambda lost: lost[0])[1]\n'),
 
@@ -150,8 +150,8 @@ MISTAKES = [
     ("create index ends a list", S, 'elif not is_change(tree):', 'elif not isinstance(tree, s.OWN):'),
     ("create type ends a list", S, 'elif not is_change(tree):', 'elif isinstance(tree, s.CreateType) or not is_change(tree):'),
     ("a table can go while another points at it", S, "for name in filter(self.gone.get, f.type.tables):", "for name in ():"),
-    ("a table can't go before one that points at it", S, "        name, left = table.name, self.leave(table.name)\n",
-     "        name, left = table.name, self.leave(table.name)\n        if any(name in f.type.tables for other, f in self.schema.references() if other is not table):\n"
+    ("a table can't go before one that points at it", S, "        name, left = table.name, self.leave(table.name, tree.at)\n",
+     "        name, left = table.name, self.leave(table.name, tree.at)\n        if any(name in f.type.tables for other, f in self.schema.references() if other is not table):\n"
      "            raise Refused('table_in_use', 'Something points at it.')\n"),
     ("a new table takes a dropped one's place", S, "tables = tuple(left if target == name else target for target in f.type.tables)", "tables = f.type.tables"),
     ("a dropped table's links keep their place", S, "for f, v in row.items() if isinstance(v, Ref) and v.table == name})", "for f, v in row.items() if False})"),

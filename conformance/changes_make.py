@@ -4,7 +4,7 @@ from collections import Counter
 from dataclasses import replace
 
 from . import generate
-from .changes_case import NEXT, STATIC, Case, Made, by_rows, said, used
+from .changes_case import NEXT, STATIC, Case, Made, by_rows, said, used, what
 from .generate import lit, name, nodes, row_id
 from .reference import structure_text as s
 from .reference import text as t
@@ -59,10 +59,7 @@ def kind_of(atom, shape):
             if e.what in ("add ends", "drop ends"):
                 return f"{e.what[:-5]} {'between' if e.value.both_ways else 'from'}"
             return e.what + (" of a pair" if e.what.endswith("inverse") and not e.name else "")
-        case s.AlterType():
-            return f"alter type {atom.edit.what}"
-    return {t.Create: "create table", t.CreateIndex: "create index", s.CreateType: "create type", s.DropTable: "drop table",
-            s.DropType: "drop type", s.DropIndex: "drop index"}[type(atom)]
+    return what(atom)
 
 
 class Maker(generate.Maker):
@@ -177,12 +174,18 @@ class Maker(generate.Maker):
             self.trouble = self.pick(["does_not_fit", "does_not_fit", "does_not_fit", "unique_clash", "check_failed"])
             self.last = self.easy_to_spoil(), None
         for _ in range(self.pick([4, 5, 6, 7] if self.piling else [1, 1, 2, 2, 3, 4, 5])):
-            new = way_out or self.next and self.next.pop(0)
-            new, kind = (new, kind_of(new, self.shape)) if new else self.statement()
+            planned = way_out or self.next and self.next.pop(0)
+            new, kind = (planned, kind_of(planned, self.shape)) if planned else self.statement()
             if new is None:
                 continue
-            tried = self.chance(0.6) and join(request, new) or (*request, new)
+            together = self.chance(0.6)
+            tried = together and join(request, new) or (*request, new)
             found, rows, after = self.ask(tried)
+            if kind and not (found or planned or self.next or self.simple or self.piling) and self.chance(0.01 + 0.4 / (1 + self.spoilt[kind]) ** 1.5):
+                self.spoilt[kind] += 1      # It works, so a wrong name is the only thing wrong with it.
+                new = self.wrong_name(new)
+                tried = together and join(request, new) or (*request, new)
+                found, rows, after = self.ask(tried)
             if self.piling and (not kind or found and not self.by_rows):
                 continue
             if not kind and found and (code or self.chance(0.8 if found in STATIC else 0.5)):
@@ -303,7 +306,7 @@ class Maker(generate.Maker):
         if what == "missing":
             missing = self.new_word(TABLES, self.names())
             f = self.new_field("owner", "references", tuple((x, 0) for x in self.pick([[missing], [missing, *self.model][:2]])), self.chance(0.8),
-                               inverse=self.new_way() if self.chance(0.5) else None)
+                               inverse=self.new_way(sure=True) if self.chance(0.5) else None)       # The table is enough of a mistake.
             table, other = self.table(lambda x: "owner" not in {*x.fields, *x.ways}), t.Create(0, 0, missing, 0, (self.scalar_field("size"),), (), (), (), ())
             if table and self.chance(0.5):
                 step, gone = self.edit(table, "add column", value=f), self.edit(table, "drop column", name="owner", sure=self.chance(0.7))
@@ -595,9 +598,6 @@ class Maker(generate.Maker):
                 self.stay = False
                 kind = kind_of(new, self.shape)     # It might take another change first.
                 self.done[kind] += 1
-                if not (self.next or self.simple or self.piling) and self.chance(0.01 + 0.4 / (1 + self.spoilt[kind]) ** 1.5):
-                    self.spoilt[kind] += 1
-                    new = self.wrong_name(new)
                 return new, kind
         self.stay = False
         return None, None
@@ -712,9 +712,10 @@ class Maker(generate.Maker):
         table, word = self.field(*kinds, fits=fits)
         return table and self.edit(table, what, name=word, **more)
 
-    def new_word(self, words, taken):
+    def new_word(self, words, taken, sure=False):
+        """A name. It's free if one is and `sure` says so, and otherwise nearly always."""
         free = [w for w in words if w not in taken]
-        return self.pick(free) if free and self.chance(0.96) else self.pick(sorted(taken) or words)       # A set has no order of its own, and a seed has to repeat.
+        return self.pick(free) if free and (sure or self.chance(0.96)) else self.pick(sorted(taken) or words)       # A set has no order of its own, and a seed has to repeat.
 
     def names(self):
         """The names of the tables and enum types there are. They can't share one."""
@@ -723,8 +724,8 @@ class Maker(generate.Maker):
     def new_field_name(self, table):
         return self.new_word(FIELDS, {*table.fields, *table.ways})
 
-    def new_way(self):
-        return self.new_word(WAYS, {w for x in self.model.values() for w in (*x.fields, *x.ways)})
+    def new_way(self, sure=False):
+        return self.new_word(WAYS, {w for x in self.model.values() for w in (*x.fields, *x.ways)}, sure)
 
     def new_rule(self, table):
         return self.new_word(("first", "second", "third"), table.names) if self.chance(0.5) else ""
@@ -1059,8 +1060,9 @@ class Maker(generate.Maker):
     def make_create_index(self):
         table = self.table()
         if table:
-            word = self.new_word(("quick", "slow", "even"), {i[0] for x in self.model.values() for i in x.indexes if i[0]}) if self.chance(0.6) else None
-            return t.CreateIndex(0, 0, word, 0, table.name, 0, *self.index_fields(table))
+            fields, old = self.index_fields(table), {i[0] for x in self.model.values() for i in x.indexes if i[0]}
+            twice = any(i[1:] == fields for i in table.indexes)     # Then its name mustn't be wrong too.
+            return t.CreateIndex(0, 0, self.new_word(("quick", "slow", "even"), old, sure=twice) if self.chance(0.6) else None, 0, table.name, 0, *fields)
 
     def make_drop_index(self):
         table = self.table(lambda x: x.indexes)

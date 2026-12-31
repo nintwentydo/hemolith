@@ -31,6 +31,7 @@ class State:
 
 class Database:
     evaluator = Evaluator
+    forgiven = frozenset()      # codes that don't stop a request when a row breaks a rule, so that a second reason comes out
 
     def __init__(self, most_work=MOST_WORK):
         self.state, self.most_work, self.last_id = State(), most_work, 0
@@ -103,6 +104,13 @@ class Work:
         self.moment = datetime.datetime.now(datetime.UTC).replace(tzinfo=None)
         self.gone = set()
         self.owing = Owing()    # what the structure changes still have to show about the rows
+        self.at = None          # where the statement is that's changing rows
+
+    def refuse(self, why):
+        """Refuses the statement that's running, or the whole request, because of a rule."""
+        if why.code not in self.database.forgiven:
+            why.at = self.at
+            raise why
 
     def load(self, table, row):
         for name in row:
@@ -122,6 +130,7 @@ class Work:
     # Changes
 
     def change(self, plan):
+        self.at = plan.at
         self.evaluator.look_up_ones(*filter(None, (plan.where, *(n for _, n in plan.sets))))
         if plan.action == "insert":
             self.insert(plan)
@@ -185,13 +194,17 @@ class Work:
         table, row = self.state.schema.tables[ref.table], self.evaluator.stored(ref)
         for f in table.fields.values():
             if row[f.name] is None and not f.optional:
-                raise Refused("needs_value", f"{table.name}.{f.name} needs a value.")
+                self.refuse(Refused("needs_value", f"{table.name}.{f.name} needs a value."))
         for rule, said in table.checks:
-            if self.evaluator.value(rule, Frame({0: ref})) is False:
-                raise Refused("check_failed", f"This breaks a rule of {table.name}, which is check ({said}).")
+            try:
+                if self.evaluator.value(rule, Frame({0: ref})) is False:
+                    raise Refused("check_failed", f"This breaks a rule of {table.name}, which is check ({said}).")
+            except Refused as why:
+                self.refuse(why)        # The rule might also not work out. Then the place it gives is in the check, and not in the request.
 
     def finish(self):
         """Unique rules and references are looked at once, at the end of the request."""
+        self.at = None
         for table in self.state.schema.tables.values():
             for names in table.uniques:
                 self.check_unique(table, names)
@@ -210,9 +223,9 @@ class Work:
                 blockers.append({"table": table.name, "field": f.name, "count": count})
         if blockers:
             said = " and ".join(f"{b['count']} in {b['table']}, through {b['field']}" for b in blockers)
-            raise Refused("delete_blocked", f"Rows still point at what this deletes: {said}.", blockers=blockers)
+            self.refuse(Refused("delete_blocked", f"Rows still point at what this deletes: {said}.", blockers=blockers))
         if missing:
-            raise Refused("missing_row", missing)
+            self.refuse(Refused("missing_row", missing))
 
     def check_unique(self, table, names):
         """Rows with a missing value never clash. On a two-way link, both orders are the same pair."""
@@ -228,8 +241,8 @@ class Work:
             else:
                 key = tuple(values)
             if key in seen:
-                raise Refused("unique_clash", f"Two rows of {table.name} have the same {' and '.join(names)}, which has "
-                              "to be unique.")
+                self.refuse(Refused("unique_clash", f"Two rows of {table.name} have the same {' and '.join(names)}, which has "
+                                    "to be unique."))
             seen.add(key)
 
 
