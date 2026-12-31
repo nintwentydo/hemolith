@@ -13,8 +13,6 @@ from conformance.reader import known_codes  # noqa: E402
 
 # No question means any of these, so a question that gets one has to fail.
 ON_PURPOSE = {
-    # Changing a structure that's in use, or has rows. The reference can only create.
-    "table_in_use", "type_in_use", "field_in_use", "choice_in_use", "loses_data", "not_empty", "does_not_fit",
     # Limits of what can be stored, which the reference doesn't have.
     "numbers_ran_out", "slots_ran_out", "key_too_long", "reply_too_long",
     # Writes with an ID. No question sends one.
@@ -38,7 +36,8 @@ def main():
         found |= codes
     problems = [f"{c} isn't translated" for c in sorted(found - known - translated.keys() - ON_PURPOSE)]
     problems += [f"{c} is translated, but nothing gives it" for c in sorted(translated.keys() - found)]
-    problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known)]
+    # The questions can use a word more narrowly than Hemolith does. Then it stands for itself and for others.
+    problems += [f"{c} is translated, but the questions use it" for c in sorted(translated.keys() & known) if c not in translated[c] or isinstance(translated[c], str)]
     # A code can stand for a few of theirs, if both words are fair.
     for c, to in sorted(translated.items()):
         problems += [f"{c} becomes {t}, which isn't in format.md" for t in ([to] if isinstance(to, str) else to) if t not in known]
