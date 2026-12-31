@@ -80,8 +80,8 @@ priv fn look_at_table(s: hemolith.schema.Schema, look: Look, asked: LookTable, m
         numbers.push(number)
     }
     let stretches: Vec<Vec<SeenId>> = []
-    for s in asked.stretches {
-        let found = walk_stretch(t.number, look, s, mut batch, mut faults)?
+    for stretch in asked.stretches {
+        let found = walk_stretch(t.number, look, stretch, mut batch, mut faults)?
         stretches.push(move found)
     }
     SeenTable { rows, get, find, numbers, stretches, highest: hemolith.run.Rows.highest(t.number)? }

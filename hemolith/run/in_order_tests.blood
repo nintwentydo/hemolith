@@ -63,8 +63,7 @@ test "shortcuts: a page in order of ID has the right rows, wherever it starts an
             }
             let (lowest, highest) = ("'00000000-0000-7000-8000-000000000000'", "'ffffffff-ffff-7fff-bfff-ffffffffffff'")
             for (where_text, is_all) in [("id >= $lowest", true), ("id > $lowest", true), ("id <= $highest", true), ("id < $highest", true), ("id < $lowest", false), ("id <= $lowest", false), ("id > $highest", false), ("id >= $highest", false)] {
-                let want: Vec<u64> = if is_all { all.clone() } else { [] }
-                assert all_say(store, "select n from Item where $where_text order by id$way limit 7") == "changed 0 ${page_of(want, 7, 0)}"
+                assert all_say(store, "select n from Item where $where_text order by id$way limit 7") == "changed 0 ${page_of(all, if is_all { 7 } else { 0 }, 0)}"
             }
         }
     }
