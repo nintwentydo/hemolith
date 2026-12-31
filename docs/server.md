@@ -244,7 +244,7 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 
 One database in trouble doesn't stop the others.
 
-- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again. Nor does it once the disk failed to save something and isn't [ext4 or XFS](#which-disks).
+- **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again. Nor does it if the disk has failed to save something and isn't [ext4 or XFS](#which-disks).
 - **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself, but only on ext4 and XFS. Anywhere else it [stays shut](#which-disks). A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.
