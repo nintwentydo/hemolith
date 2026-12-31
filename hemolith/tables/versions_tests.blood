@@ -33,6 +33,15 @@ priv fn change_version(part: SavedPart, to: u8) needs { std.sys.Fs, hemolith.dir
     w.finish_without_log(s)?
 }
 
+/// The first request is what reads the structure. A server asks for that before it says that a database is open.
+priv fn use_it(folder: str) needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
+    let db = open(folder, small())?
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    s.start()?.close()
+}
+
 test "versions: a part from another version is refused, and it says what to do" {
     let export = "Export it with the version that made it, and load that into this one"
     let newer = "A newer version made it, so use that one"
@@ -49,8 +58,8 @@ test "versions: a part from another version is refused, and it says what to do" 
             open("/db", small())?.close()
             change_version(part, to)?
             for _ in 0u64..2 {
-                match move (try open("/db", small())) {
-                    .Ok(db) => { db.close(); std.test.fail_msg("$part $to opened") },
+                match move (try use_it("/db")) {
+                    .Ok(_) => std.test.fail_msg("$part $to could be used"),
                     .Err(e) => { assert "$e" == says; assert e.code() == code },
                 }
             }

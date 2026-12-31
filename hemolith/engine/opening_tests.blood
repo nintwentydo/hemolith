@@ -103,7 +103,7 @@ test "opening: the log of another server's users is refused, and so is one from 
             set_up("/one", options)?
             if is_copy {
                 open("/one", options)?.close()
-                for folder in ["/two", "/two/users"] { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+                for folder in ["/two", "/two/users", "/two/databases"] { std.sys.Fs.create_dir_mode(folder, 0o700)? }
                 for name in ["data", "log0", "log1", "lock"] { std.sys.Fs.write("/two/users/$name", std.sys.Fs.read("/one/users/$name")?)? }
             } else { set_up("/two", options)? }
             // The same number of changes, so that their logs would go on from each other.
@@ -113,14 +113,16 @@ test "opening: the log of another server's users is refused, and so is one from 
                 e.create_database(name)?
             }
             let refused: u64 = 0
+            let names = ["data", "log0", "log1"]
+            let own = [std.sys.Fs.read("/one/users/$name")? for name in names]
             for which in 1u64..4 {
-                let own = [std.sys.Fs.read("/one/users/log$i")? for i in 0u64..2]
                 for i in 0u64..2 { if which >> i & 1 == 1 { std.sys.Fs.write("/one/users/log$i", std.sys.Fs.read("/two/users/log$i")?)? } }
                 let got = names_or_why("/one", options)
                 let wanted = if is_copy { "from another copy of this database" } else { "is from another database" }
                 // One of the two files can have nothing in it that counts any more.
                 if got.contains(wanted) { refused += 1 } else { assert got == "one" }
-                for i in 0u64..2 { std.sys.Fs.write("/one/users/log$i", own[i].clone())? }
+                // All of it, because a server that did open has moved its data file on.
+                for i in 0u64..3 { std.sys.Fs.write("/one/users/${names[i]}", own[i].clone())? }
             }
             assert refused >= 2 && names_or_why("/one", options) == "one"
         }

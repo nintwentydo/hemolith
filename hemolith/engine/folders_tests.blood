@@ -71,7 +71,7 @@ priv fn all_in(folder: str) -> Vec<(str, Vec<u8>)> needs { std.sys.Fs } fails { 
 test "folders: nothing goes if the data file isn't surely this database's own" {
     for whose in ["another database's", "one with a damaged start", "text", "a few words"] {
         for (reached, name) in [(Reached.Folder, "data"), (.Folder, "data.new"), (.HalfTheFiles, "data"), (.HalfTheFiles, "data.new"), (.AllFiles, "data")] { for were_used in [false, true] {
-            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
                 let _ = never_finished("/server", reached, [])?
                 let folder = "/server/databases/1"
                 // The server's own small one is another database too. Its logs come with it.
@@ -232,11 +232,12 @@ test "folders: a removal that was cut off never takes what someone has put there
 }
 
 // Nothing in a log says whose it is. Only the data file beside it can.
-test "folders: once a removal has got as far as the data file, any log in there is someone's" {
+// A log with nothing in it doesn't say whose it is, and nobody can miss it. The one that was used says that it isn't this database's.
+test "folders: once a removal has got as far as the data file, a log that was used is someone's" {
     // Someone can also have a data file there with nothing in it, such as one that was wiped. That says nothing about the logs.
     let cases: Vec<(bool, Option<u64>)> = [(true, .None), (true, .Some(0)), (true, .Some(8192)), (false, .None), (false, .Some(0)), (false, .Some(8192))]
-    for (had_name, blank) in cases {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    for (had_name, blank) in cases { for were_both_used in [true, false] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
             let folder = "/server/databases/1"
             if had_name {
                 let e = new_server("/server")?
@@ -250,18 +251,21 @@ test "folders: once a removal has got as far as the data file, any log in there 
                 provide { Killed(std.sync.Atomic.new(0u64), 3) } { e.finish_removals() }
             }
             for name in ["log0", "log1", "data"] { assert !std.sys.Fs.exists("$folder/$name")? }
-            // The logs of a real server.
+            // The logs of a real server. It has only used one of them so far.
             let logs = [std.sys.Fs.read("/server/users/$name")? for name in ["log0", "log1"]]
+            assert !logs[0].any({ x => x != 0 }) && logs[1].any({ x => x != 0 })
+            if were_both_used { logs[0] = logs[1].clone() }
+            let stays: Vec<str> = if were_both_used { ["log0", "log1"] } else { ["log1"] }
             for i in 0u64..2 { std.sys.Fs.write("$folder/log$i", logs[i])? }
             if blank is .Some(size) { std.sys.Fs.write("$folder/${if had_name { "data" } else { "data.new" }}", Vec.filled<u8>(size, 0))? }
             let e = open("/server", small())?
             defer e.close()
             e.finish_removals()
-            assert files_in(folder)? == ["log0", "log1"]
-            for i in 0u64..2 { assert std.sys.Fs.read("$folder/log$i")? == logs[i] }
-            assert (e.trouble() ?? "").contains("what's still in it may not be the server's: log0, log1. The rest is gone")
+            assert files_in(folder)? == stays
+            for i in 0u64..2 { if stays.contains("log$i") { assert std.sys.Fs.read("$folder/log$i")? == logs[i] } }
+            assert (e.trouble() ?? "").contains("what's still in it may not be the server's: ${std.text.join(stays, ", ")}. The rest is gone")
         }
-    }
+    } }
 }
 
 test "folders: a file that only starts with nothing isn't taken for the server's" {
@@ -444,7 +448,7 @@ test "folders: nothing goes if the lock isn't a file, because another server can
 test "folders: someone's copy of a data file stays, whether the server's own is beside it or gone" {
     // Whether the database ever had a name, whether its own data file is gone already, and whether the copy is of that one.
     for (had_name, is_gone, is_same) in [(true, false, false), (true, true, false), (false, false, false), (false, true, false), (true, false, true), (true, true, true), (false, false, true)] {
-        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
             let folder = "/server/databases/1"
             let own: Vec<u8> = []
             if had_name {

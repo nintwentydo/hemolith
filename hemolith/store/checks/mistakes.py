@@ -253,7 +253,7 @@ priv fn drop_write('''), (OPEN, 'logged: record.number, names', 'logged: last, n
     ("gives its turn back as soon as it has it", 'ordinary: a write that', '', [(WRITE, '? { .Some(s.begin_in_turn()) }', '? { s.store.turn.release(1); .Some(s.begin_in_turn()) }')]),
     ("saves the last root again without a new number", 'wiped:', '', [(TIDY, 's.save_last(Saved { generation: last.generation + 1, ..last }, known, 1)?', 's.save_last(last, known, 1)?')]),
     ("opens a data file from another database", 'odd: a data file', '', [(OPEN, 'if own != file_id {', 'if own != file_id && false {')]),
-    ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'id_bytes(id)', 'id_bytes(std.Uuid.nil())')]),
+    ("a data file doesn't get its ID", 'odd: a data file', '', [(OPEN, 'hemolith.pages.create_file(data, id_bytes(id),', 'hemolith.pages.create_file(data, id_bytes(std.Uuid.nil()),')]),
     ("the same, for the start of the data file", 'full: making', '', [(OPEN, 'id_bytes(id), layout) catch { e => fail write_error(e) }', 'id_bytes(id), layout) catch { e => fail page_error(e) }')]),
     # Reading values a page at a time. The rest of that call's mistakes are in the pages package.
     ("a tree takes how many and how much the other way round", 'ordinary: values read', '', [(SESSION, 't.root, from, most, full, mut into', 't.root, from, full, most, mut into')]),

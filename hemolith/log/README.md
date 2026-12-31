@@ -140,8 +140,8 @@ A generation ends at the first block that isn't whole or belongs to another one.
 and if any block says more was safe than there is, `open` refuses. It also refuses if any whole block has another database's ID, because
 nothing ever copies a block from one database to another, and if one that isn't older than the root has another opening's number.
 
-Version 1 had neither of those, and a header of 64 bytes. `open` refuses it with `log_other_version`. To keep what's in an older database, export it
-with the old program and [load that with the new one](../../docs/server.md#move-to-a-newer-version).
+Version 1 had neither of those, and a header of 64 bytes. `open` refuses it with `log_other_version`. To keep what's in an older
+database, export it with the old program and [load that with the new one](../../docs/server.md#move-to-a-newer-version).
 
 ## What it can't notice
 
