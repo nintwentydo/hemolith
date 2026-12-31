@@ -273,3 +273,67 @@ test "shortcuts: the memory limit counts the groups that routes are counted by, 
         }
     }
 }
+
+/// Links only go one way here. 1 leads to 2 and then to 3. From 4 there are 80 links to 5, and one from there to 6.
+priv fn chain_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let parts: Vec<str> = ["create table Stop (n int); create table Track (a references Stop, b references Stop, from a to b)"]
+    for i in 1..=6u64 { parts.push("insert into Stop set id = ${crowd_id(i)}, n = $i") }
+    for (a, b) in [(1u64, 2u64), (2, 3), (5, 6)] { parts.push("insert into Track set a = ${crowd_id(a)}, b = ${crowd_id(b)}") }
+    for _ in 0..80u64 { parts.push("insert into Track set a = ${crowd_id(4)}, b = ${crowd_id(5)}") }
+    store_with(std.text.join(parts, "; "))?
+}
+
+/// The quick way looks up every row that's left out before it starts, and reads more links at once. So it can run out where the plain way
+/// has just enough, and then the request has to start over.
+test "shortcuts: a limit that's enough to go through routes one by one is enough to count them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = chain_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let nobody = std.text.join(["end.id != ${crowd_id(i)}" for i in 1_000..1_020u64], " and ")
+        let (short_of_work, short_of_memory) = (0u64, 0u64)
+        for (text, wanted) in [
+            // The only route of two steps from 1 ends at 3. So this looks up all of the others for nothing.
+            ("select count(*) as n from paths(Track, 2) where start.id = ${crowd_id(1)} and end.id != ${crowd_id(3)} and $nobody group by end", "n"),
+            ("select hops from paths(Track, 2) where start.id = ${crowd_id(1)} and end.id != ${crowd_id(3)} and $nobody", "hops"),
+            ("select count(*) as n from paths(Track, 2) group by end order by n", "n | 1 | 80"),
+            ("select hops, end.n as e from paths(Track, 2) order by hops, e", "hops, e | 2, 3${" | 2, 6".repeat(80)}"),
+            ("select end.n as e, count(*) as n from paths(Track, 2) where start.id = ${crowd_id(4)} group by end order by n desc, e", "e, n | 6, 80"),
+        ] {
+            let plain = going(store, watch, text, .OnlyPlainly, PLENTY).0
+            if plain != wanted { dbg("$text: $plain") }
+            assert plain == wanted
+            let work = enough_plainly(store, watch, text, 1_000_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            let memory = enough_plainly(store, watch, text, 64_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+            for limits in [Limits { work, ..PLENTY }, Limits { memory, ..PLENTY }, Limits { work, memory, ..PLENTY }] {
+                let said = going(store, watch, text, .Both, limits).0
+                if said != plain { dbg("$text with ${limits.work} units and ${limits.memory} bytes: $said, not $plain") }
+                assert said == plain
+            }
+            if went(store, watch, text, .Both, Limits { work, ..PLENTY })?.said == "work_limit" { short_of_work += 1 }
+            if went(store, watch, text, .Both, Limits { memory, ..PLENTY })?.said == "memory_limit" { short_of_memory += 1 }
+        }
+        // Otherwise this proves nothing.
+        if short_of_work < 2 || short_of_memory < 2 { dbg("$short_of_work ran out of work first, and $short_of_memory ran out of memory") }
+        assert short_of_work >= 2 && short_of_memory >= 2
+    }
+}
+
+test "shortcuts: the rows that a walk leaves out count as memory" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = chain_store()?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let many = std.text.join(["end.id != ${crowd_id(1)}" for _ in 0..400u64], " and ")
+        for text in [
+            "select count(*) as n from paths(Track, 1) where start.id = ${crowd_id(4)} and $many group by end",
+            "select hops from paths(Track, 1) where start.id = ${crowd_id(1)} and $many",
+        ] {
+            // The list alone takes 6,400 bytes.
+            assert went(store, watch, text, .Both, Limits { memory: 6_399, ..PLENTY })?.said == "memory_limit"
+            assert went(store, watch, text, .Both, Limits { memory: 16_000, ..PLENTY })?.said.contains(" | ")
+        }
+    }
+}
