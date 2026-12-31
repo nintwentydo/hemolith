@@ -124,7 +124,7 @@ priv enum Next { Health, Run(Ready), Manage(ReadyToManage) }
 /// connection can go on after it.
 priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut whole: bool, mut head_only: bool, mut outcome: Outcome,
                 shared: Shared) -> Next
-    needs { Database, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
+    needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     let settings = shared.settings
     let (head, end) = read_head(fd, mut c, started + settings.head_time_ms * MS, shared)?
     let headers = read_headers(piece(c.rx.view_of(), head.headers))
@@ -141,7 +141,7 @@ priv fn prepare(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room, mut wh
         },
         .Work { path, name, password } => (path, name, password),
     }
-    let login = Database.log_in(name, password) catch { _ => fail refuse(401, .NotAllowed, "bad_login", "The user name or password is wrong.") }
+    let login = Database.log_in(name, password) catch { _ => fail .Refused(bad_login()) }
     outcome.user = .Some(name.clone())
     c.rx.consume(end)
     let until = started + settings.request_time_ms * MS
