@@ -66,8 +66,9 @@ struct disk {
     volatile double last_hit;  // in seconds, on the clock of Python's time.monotonic()
 };
 struct control {
-    // The program is killed when it's about to make this step, or this many steps after a fault struck on disk 1 or 2.
-    volatile uint64_t stop_at, stop_after;
+    // The program is killed when it's about to make this step, or this many steps after a fault struck on disk 1 or 2, or at the first
+    // moment from step `stop_both` on when both of them have something in a file that isn't flushed yet.
+    volatile uint64_t stop_at, stop_after, stop_both;
     volatile uint64_t step, stopped_kind, stopped_disk;
     struct disk disks[DISKS];
     char paths[DISKS][16][240];  // those of disk 0 are looked at first
@@ -171,16 +172,33 @@ static void folder_of(const char *path, char *into, size_t size) {
     if (last && last != into) *last = 0;
 }
 
-// Which files and folders have something that their next flush would write. After a kill, nobody knows, so then it's all of them.
-static struct { uint64_t dev, ino; int dirty; } files[8192];
-static int *dirty(const struct stat *s) {
-    for (int i = 0; i < 8192; i++) {
+// Which files and folders have something that their next flush would write. After a kill, nobody knows, so then it's all of them. `changed`
+// is where the journal was after the last change to a file, until a flush that began later has ended.
+enum { FILES = 8192 };
+static struct file { uint64_t dev, ino, changed; int dirty, disk; } files[FILES];
+static struct file *file_of(const struct stat *s) {
+    for (int i = 0; i < FILES; i++) {
         if (!files[i].ino) { files[i].dev = s->st_dev; files[i].ino = s->st_ino; files[i].dirty = went_on; }
-        if (files[i].ino == s->st_ino && files[i].dev == s->st_dev) return &files[i].dirty;
+        if (files[i].ino == s->st_ino && files[i].dev == s->st_dev) return &files[i];
     }
     errno = ENOMEM;
     broken("too many files");
     return NULL;
+}
+
+static int *dirty(const struct stat *s) { return &file_of(s)->dirty; }
+
+static void file_changed(const struct stat *s, int disk) {
+    struct file *f = file_of(s);
+    f->dirty = 1;
+    f->disk = disk;
+    f->changed = journal_len;
+}
+
+static int both_have_some(void) {
+    int has[DISKS] = {0};
+    for (int i = 0; i < FILES && files[i].ino; i++) if (files[i].changed) has[files[i].disk] = 1;
+    return has[1] && has[2];
 }
 
 static void folder_changed(const char *path) {
@@ -219,7 +237,8 @@ static void step(uint32_t kind, int disk) {
     c->disks[disk].steps++;
     uint64_t struck = 0;
     for (int d = 1; d < DISKS; d++) if (c->disks[d].struck > struck) struck = c->disks[d].struck;
-    if (c->step == c->stop_at || (c->stop_after && struck && c->step >= struck + c->stop_after)) {
+    if (c->step == c->stop_at || (c->stop_after && struck && c->step >= struck + c->stop_after) ||
+        (c->stop_both && c->step >= c->stop_both && both_have_some())) {
         c->stopped_kind = kind;
         c->stopped_disk = disk;
         kill(getpid(), SIGKILL);
@@ -278,7 +297,7 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
         if (end > size) note(SIZE, path, size, 0, NULL);
         uint64_t zeros = len;
         if (all_zeros(old, len)) note(ZEROS, path, offset, sizeof zeros, &zeros); else note(WRITE, path, offset, len, old);
-        *dirty(&s) = 1;
+        file_changed(&s, on);
         done = REAL(pwrite)(fd, bytes, len, offset);
         if (done != (ssize_t)len) broken("a write on the real disk");
     }
@@ -303,7 +322,7 @@ int ftruncate(int fd, off_t to) {
     if (is_on(d, DEAD)) { strike(d); why = EIO; } else {
         uint64_t now = to;
         note(SIZE, path, s.st_size, sizeof now, &now);
-        *dirty(&s) = 1;
+        file_changed(&s, on);
         if (to < s.st_size && d->fault == FULL) d->room += s.st_size - to;
         r = REAL(ftruncate)(fd, to);
         why = errno;
@@ -516,6 +535,8 @@ static int flush(int fd, int (*real)(int)) {
     else if (real(fd)) broken("a flush on the real disk");
     pthread_mutex_lock(&turn);
     note(FLUSH, path, before, 0, NULL);
+    struct file *f = file_of(&s);
+    if (f->changed <= before) f->changed = 0;
     pthread_mutex_unlock(&turn);
     return 0;
 }
