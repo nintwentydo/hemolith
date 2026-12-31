@@ -85,7 +85,7 @@ priv struct Failed { priv text: str }
 priv const USAGE: str = "Usage:\n  stand_in setup NAME USERS_FILE\n  stand_in serve USERS_FILE [setting=number ...]"
 
 priv fn start()
-    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks } fails { Failed } {
+    needs { hemolith.server.Malloc, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Random, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Process, std.tasks.Tasks } fails { Failed } {
     let verb = std.sys.Env.arg(0) ?? ""
     if verb == "setup" {
         let (.Some(name), .Some(path)) = (std.sys.Env.arg(1), std.sys.Env.arg(2)) else { fail Failed { text: USAGE } }

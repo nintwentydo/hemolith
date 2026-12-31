@@ -19,6 +19,8 @@ priv struct Plan {
     priv constants: Held,
     priv smalls: Vec<Small>,
     priv loops: Vec<Loop>,
+    /// The ways that a [[Lead]] or an [[Each]] goes on from, or falls back on.
+    priv ways: Vec<Way>,
     priv totals: Vec<PlanTotal>,
     priv tables: Vec<TablePlan>,
 }
@@ -101,6 +103,8 @@ priv struct Small {
     priv order: Vec<SortKey>,
     priv limit: Option<u64>,
     priv offset: u64,
+    /// The same as in [[ReadStep]].
+    priv lazy: bool,
     /// Where the request has them, if they came from a parameter.
     priv limit_at: hemolith.query.Span,
     priv offset_at: hemolith.query.Span,
@@ -140,6 +144,8 @@ priv struct Loop {
     priv source: Source,
     /// What a row has to pass, in the order it's tried.
     priv filters: Vec<u32>,
+    /// The ones of those that still have to be asked. A walk that only sets out from the right rows needn't be asked where it started.
+    priv rest: Vec<u32>,
     /// The same ones in the order they were written, which is what says whether two small tables are the same.
     priv written: Vec<u32>,
     /// Which filters can't be refused.
@@ -156,8 +162,8 @@ priv enum Source {
     /// The rows of `table` that point at `target` through `field`.
     Back { target: u32, table: u32, field: u32, index: u32 },
     /// The rows at the other end of the links that `target` has in a table whose links go both ways.
-    /// `a` and `b` are its two ends.
-    Pair { target: u32, table: u32, a: u32, b: u32, index: u32, rows: u32 },
+    /// `a` and `b` are its two ends, and `rule` is a unique rule on just those two, or [[NOTHING]].
+    Pair { target: u32, table: u32, a: u32, b: u32, index: u32, rows: u32, rule: u32 },
     /// The links of a route, in travel order.
     Edges { level: u32, table: u32 },
     /// The rows a route goes through, in travel order.
@@ -169,11 +175,13 @@ priv enum Source {
 priv enum Way {
     /// Every row of the source.
     All,
-    /// The one row with this ID.
+    /// The one row with this ID. For `Pair`, the links between the two rows.
     ById(u32),
     /// The rows that point at this one, through a reference's own index.
     ByLink { index: u32, target: u32 },
     ByIndex(IndexWay),
+    Lead(Lead),
+    Each(Each),
 }
 
 priv struct IndexWay {
@@ -189,6 +197,10 @@ priv struct IndexWay {
     priv backwards: bool,
     /// Whether its rows come out in the order the request asked for.
     priv sorted: bool,
+    /// How many of the things to sort by its rows are in order of. If that isn't all of them, rows that tie on these still have to be sorted.
+    priv leading: u64,
+    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[ran_short]].
+    priv plain: u32,
 }
 
 /// One field of an index's key.
@@ -210,6 +222,8 @@ priv struct Routes {
     /// A small table of the only rows a route can start at, or [[NOTHING]] for any.
     priv starts: u32,
     priv ends: u32,
+    /// What the filters say about the most steps, for `reachable`. It can stop there.
+    priv hops: Vec<Edge>,
     priv at: hemolith.query.Span,
 }
 
@@ -246,6 +260,8 @@ priv struct ReadStep {
     priv offset: u64,
     /// Whether it can stop as soon as it has enough rows.
     priv stops_early: bool,
+    /// Whether a row can be left out before all its columns are worked out. See [[rank]].
+    priv lazy: bool,
 }
 
 priv struct InsertStep {
@@ -318,7 +334,7 @@ priv struct StructureStep {
 priv struct Unsaid { priv table: u32, priv what: str, priv at: hemolith.query.Span }
 
 priv fn new_plan() -> Plan {
-    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], totals: [], tables: [] }
+    Plan { nodes: [], lists: [], fields: [], constants: new_held(CONSTANTS), smalls: [], loops: [], ways: [], totals: [], tables: [] }
 }
 
 /// Whether two expressions mean the same thing, wherever they were in the request, which is `text`.

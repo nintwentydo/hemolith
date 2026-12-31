@@ -325,11 +325,14 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
         reads_rows = reads_rows || reads_level(c.plan, inside[i], level)
     }
     if reads != NOTHING && reads >= level { reads = NOTHING }
-    let wanted = if work is .List { wanted_order(c.plan, order, [], level, limit.is_some()) } else { any_order() }
-    let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)?
+    let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(c.plan, order, nodes, limit.is_some(), c.changed)
+    let can_stop = limit.is_some()
+    for i in 0..nodes.len() { if c.plan.nodes[nodes[i].to_u64()].can_fail { can_stop = false } }
+    let wanted = if work is .List { wanted_order(c.plan, order, [], level, can_stop, lazy) } else { any_order() }
+    let body = add_loop(mut c, q, level, move table.source, move filters, [], wanted, reads_rows)?
     let number = c.plan.smalls.len().to_u32()
     let words = if work is .One { said(q, at) } else { "" }
-    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, limit_at, offset_at, words })
+    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, lazy, limit_at, offset_at, words })
     let depth: u32 = 0
     for i in 0..inside.len() { depth = std.num.max(depth, c.plan.nodes[inside[i].to_u64()].depth) }
     let node = add_deep(mut c, Node { op: .Small(number), at, reads, can_fail, depth: depth + 1 })
