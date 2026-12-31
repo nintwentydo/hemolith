@@ -25,11 +25,15 @@ priv fn turns_store() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fai
 
 priv fn turns_person(i: u64) -> str { crowd_id(PLACES + 1 + i) }
 
-/// What came of a request's first run, and the work it took. If it ran short, that isn't what the request says in the end. See [[ran_short]].
-priv struct Went { priv said: str, priv paid: u64 }
+/// What came of one run of a request, and the work it took. If it ran short, that isn't what the request says in the end, and `next` is how it
+/// goes on. See [[next_manner]].
+priv struct Went { priv said: str, priv paid: u64, priv in_batches: bool, priv next: Option<Manner> }
 
-/// Runs a request that only reads.
-priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
+/// The first run of a request that only reads.
+priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } { went_about(store, watch, text, allowed, .None, limits)? }
+
+/// One run of a request that only reads, in this manner. With `.None` it's the first one.
+priv fn went_about(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, manner: Option<Manner>, limits: Limits) -> Went needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
     let known = Structure.unknown()
     provide { Tables.InMemory(store), WatchedTables(watch) } {
@@ -37,11 +41,12 @@ priv fn went(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed
         let ready = check(request, text, known, Params.new(), 0, anything)?
         ready.allowed = allowed
         let r = new_runner(ready, limits, .None)?
+        if manner is .Some(m) { go_about(mut r, m) }
         let said = match (try run_reads(ready, mut r, limits)) {
             .Ok(answer) => answer_text(answer),
             .Err(_) => if r.problem is .Some(why) { why.code() } else { "refused, and nothing says why" },
         }
-        Went { said, paid: limits.work - r.work_left }
+        Went { said, paid: limits.work - r.work_left, in_batches: r.took_batches, next: next_manner(r) }
     }
 }
 
@@ -272,15 +277,15 @@ priv fn change_in(store: MemoryStore, watch: TablesWatch, text: str, allowed: Al
     }
 }
 
-/// Sends one write twice with the same ID, and gives both replies. The first way it tries is cut off after `cut`.
-priv fn send_twice(store: MemoryStore, watch: TablesWatch, text: str, cut: u64, limits: [u64]) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+/// Sends one write twice with the same ID, and gives both replies.
+priv fn send_twice(store: MemoryStore, watch: TablesWatch, text: str, allowed: Allowed, limits: [u64]) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { Error } {
     let request = hemolith.query.parse(text) catch { e => fail refusal(.Unsupported, .None, "Not read: ${e.message}") }
     let known = Structure.unknown()
     let said: Vec<str> = []
     provide { Tables.InMemory(store), WatchedTables(watch) } {
         Rows.structure(mut known) catch { e => fail storage_error(e) }
         let ready = check(request, text, known, Params.new(), 0, anything)?
-        ready.allowed = .LeadCutAt(cut)
+        ready.allowed = allowed
         for work in limits {
             let bytes = change_once(ready, Limits { work, ..PLENTY }, .None, test_key(1, 1)) { result => std.bytes.of_str(refused_code(result)) }?
             said.push(std.text.from_utf8_lossy(bytes))
@@ -344,7 +349,7 @@ test "shortcuts: a write with an ID that runs short starts over before its reply
                 let before = saved_rows(store, ["Post", "Link"])?
                 let watch = new_watch()
                 defer end_watch(move watch)
-                let said = send_twice(store, watch, text, cut, [limit, 1_000_000])?
+                let said = send_twice(store, watch, text, .LeadCutAt(cut), [limit, 1_000_000])?
                 let after = saved_rows(store, ["Post", "Link"])?
                 if said[0] == "work_limit" { assert limit < work && after == before } else { assert "${said[0]} $after" == whole }
                 // The second copy of it gets the same reply, though its limit would have been enough.

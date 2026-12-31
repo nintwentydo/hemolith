@@ -199,7 +199,7 @@ priv struct IndexWay {
     priv sorted: bool,
     /// How many of the things to sort by its rows are in order of. If that isn't all of them, rows that tie on these still have to be sorted.
     priv leading: u64,
-    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[ran_short]].
+    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[next_manner]].
     priv plain: u32,
 }
 

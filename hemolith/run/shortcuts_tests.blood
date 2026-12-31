@@ -411,7 +411,7 @@ test "shortcuts: turns that run out never take more than the request's own limit
                     if !another_turn(ready.plan, mut r, mut t, true) { break }
                 }
                 if spent != limit { dbg("$text with $limit: $spent in $turns turns") }
-                assert spent == limit && turns <= 60 && r.work_left == 0 && ran_short(r)
+                assert spent == limit && turns <= 60 && r.work_left == 0 && next_manner(r) is .Some(_)
             }
         }
     }

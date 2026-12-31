@@ -156,7 +156,8 @@ pub struct Limits {
     /// for every 1,024 bytes that are copied, compared or hashed. So does working out 64 parts of an expression.
     ///
     /// Some requests can go two ways, and try both. If that leaves one short of work or memory, it starts over and only goes
-    /// the plain way. So a request can do up to twice as much as this.
+    /// the plain way. One that takes routes in batches gives that up first, and starts over once more for it. So a request
+    /// can do up to twice as much as this, or three times if it goes through routes. `until` counts for all of that together.
     pub work: u64,
     /// Bytes that this request holds at once. What other requests hold doesn't count. More than 32 GiB counts
     /// as 32 GiB.

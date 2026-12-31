@@ -92,9 +92,10 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  The start of an order is given up like that too. So neither of those can get a request
-  refused, and they never make one do more than twice the work it's allowed. `turns.blood`
-  has the details.
+  The start of an order is given up like that too, and so is taking routes in batches. So
+  none of those can get a request refused for its work or memory. A request can do up to
+  twice the work it's allowed, or three times if it goes through routes. Its time limit
+  still counts for all of it together. `turns.blood` has the details.
 - **An index for a range or a whole order isn't given up.** When most rows match, it can
   cost up to twice as much as reading the table. A request that's close to its limit can
   then be refused, though it would have had enough work without the index.

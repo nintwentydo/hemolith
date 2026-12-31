@@ -362,7 +362,7 @@ priv fn first_lost(mut r: Runner, unsaid: Vec<Unsaid>, move left: Vec<u64>) -> O
         let units = batch.len() + batch.len() * left.len() / FIELDS_PER_UNIT
         if units > r.work_left {
             let next: view Unsaid = unsaid[left[0]]
-            // Without this it wouldn't be clear that work is what's short. See [[ran_short]].
+            // Without this it wouldn't be clear that work is what's short. See [[next_manner]].
             r.work_left = 0
             fail stop(mut r, .LosesData, next.at, "This would lose ${next.what}. The table has too many rows to look through them all for data. If that's what you want, add with data.")
         }
