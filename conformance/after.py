@@ -94,7 +94,7 @@ def follow(lines, schema, tables, used, labels, add_new):
     if any(x.fields is None for x in new):
         add_new()
     for x in new:
-        if x.name in tables or x.fields and x.name in schema.tables:
+        if x.name in tables:
             raise BadQuestion(f"--- after says the request made {x.name}, and it was there before.")
         if x.fields:
             schema.tables[x.name] = Table(x.name, fields=dict(x.fields))

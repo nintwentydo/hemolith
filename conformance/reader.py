@@ -196,11 +196,15 @@ class Data:
 
 def add_tables(schema, text, only_tables=False, changes=False):
     """Adds the tables a request makes, so the runner knows the type of each field. `changes` follows what it does to the others
-    as well, and gives the structure at the end."""
+    as well, and gives the structure at the end. Any other statement still ends a list of changes."""
     try:
-        made = [s for s in t.parse(text) if isinstance(s, (t.Create, t.CreateIndex, *(OWN if changes else ()))) or only_tables]
-        checker = Checker(schema, {}, text)
-        checker.request(made)
+        checker, wanted = Checker(schema, {}, text), (t.Create, t.CreateIndex, *(OWN if changes else ()))
+        for s in t.parse(text):
+            if isinstance(s, wanted) or only_tables:
+                checker.statement(s)
+            elif changes:
+                checker.changer.end_list()
+        checker.request(())
         return checker.schema
     except Refused as error:
         raise BadQuestion(f"The tables don't load: {error.message}") from None

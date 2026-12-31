@@ -99,6 +99,23 @@ class After(unittest.TestCase):
         self.fails(ask + "+ table Shop (n int)\n", "was there before")
         self.fails("select n from Item where n = 0\n--- answer\n{\"n\": \"int\"}\n--- changed 0\n--- after\n+ table Extra (n int)\n", "Extra is gone")
 
+    def test_two_new_tables_and_only_one_with_its_fields(self):
+        ask = "create table A (n int); create table B (n int); alter table B add column c int\n--- changed 0\n--- after\n"
+        for lines in ("+ table A\n+ table B (n int, c int)\n", "+ table B (n int, c int)\n+ table A\n"):
+            self.assertEqual(outcome(START + ask + lines), "")
+        self.fails(ask + "+ table A\n+ table B (n int, c int)\n+ table Shop (n int)\n", "was there before")
+        self.fails(ask + "+ table A\n+ table B\n+ table A\n", "was there before")
+        self.fails(ask + "+ table A\n+ table B (n int)\n+ B {\"n\": 1}\n", "should have a new row")
+        self.fails(ask + "+ table A\n", "shouldn't be there")
+
+    def test_a_read_between_two_lists_keeps_them_apart(self):
+        """The reader follows the changes to see what can block the delete. A field can change type once in each list."""
+        change = "alter table Shop alter column n type decimal(1); {} alter table Shop alter column n type int; delete from Shop where true\n--- refuse "
+        self.assertEqual(outcome(START + change.format("select n from Shop;") + "delete_blocked\nblocked by Item.at 1\n"), "")
+        self.fails(change.format("select n from Shop;") + "delete_blocked\nblocked by Item.at 2\n", "should be Item.at 2")
+        self.fails(change.format("") + "delete_blocked\nblocked by Item.at 1\n", "give it the type")
+        self.assertEqual(outcome(START + change.format("") + "converted_twice\n"), "")
+
     def test_lines_that_make_no_sense(self):
         for line in ("~ table Item", "- table Item to Other", "- table Item (n int)", "+ table New to Other", "~ table Item ()", "~ table Item (n int, n int)",
                      "~ table Item (n int unique)", "~ table Item (n int, check (n > 1))", "~ table Item (n int default 5)", "~ table Item (s Status)"):
