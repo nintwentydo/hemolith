@@ -80,7 +80,8 @@ priv fn read_param(c: std.json.Cursor) -> hemolith.run.Param fails { Refusal } {
     }
 }
 
-/// An object with a table's name, an ID and nothing else is a row. `.None` for any other, which is JSON.
+/// An object with a `table` and an `id`, both text, and nothing else could be a row or JSON, and only the request can
+/// say which. `.None` for any other, which is JSON.
 priv fn read_row_param(c: std.json.Cursor) -> Option<hemolith.run.Param> fails { Refusal } {
     let table: Option<str> = .None
     let id: Option<str> = .None
@@ -93,10 +94,7 @@ priv fn read_row_param(c: std.json.Cursor) -> Option<hemolith.run.Param> fails {
         if name == "table" { table = whole_text(entry.value)? } else if name == "id" { id = whole_text(entry.value)? }
     }
     let (.Some(wanted), .Some(text)) = (table, id) else { return .None }
-    match (try hemolith.value.read_uuid(text)) {
-        .Ok(uuid) => .Some(.Row { table: .Some(wanted), id: uuid }),
-        .Err(_) => .Some(.Unusable("has an ID that isn't a UUIDv7")),
-    }
+    .Some(.RowOrJson { table: wanted, id: text, json: raw_text(c)? })
 }
 
 /// A number with no fraction or exponent is an int, and any other is a float.
@@ -203,7 +201,11 @@ priv fn read_value(schema: hemolith.schema.Schema, kind: hemolith.value.FieldTyp
 
 /// `{"table": "Post", "id": "…"}`
 priv fn read_reference(schema: hemolith.schema.Schema, targets: Vec<u32>, c: std.json.Cursor, what: str) -> hemolith.value.Value fails { Refusal } {
-    let (.Some(table), .Some(id)) = (member(c, "table")?, member(c, "id")?) else { fail bad_shape() }
+    let left = object(c)?
+    let count: u64 = 0
+    while next_field(mut left)? is .Some(_) { count += 1 }
+    let (2, .Some(table), .Some(id)) = (count, member(c, "table")?, member(c, "id")?) else { fail refusal("bad_value", "$what needs a table and an ID, and nothing else.") }
+    if !(kind_of(table)? is .Str) || !(kind_of(id)? is .Str) { fail refusal("bad_value", "$what needs a table and an ID that are both text.") }
     let name = read_str(table)?
     let .Some(t) = schema.table_named(name) else { fail refusal("bad_value", "$what points to $name, which isn't a table.") }
     if !targets.contains(t.number) { fail refusal("bad_value", "$what can't point to $name.") }

@@ -65,6 +65,8 @@ priv enum Op {
     Either { first: u32, count: u32 },
     ToDecimal { value: u32, places: u8 },
     ToFloat(u32),
+    /// A row's ID, to show with its table's name.
+    WithTable(u32),
     /// Something in `Plan.smalls`.
     Small(u32),
     /// Something in `Plan.totals`.
@@ -197,6 +199,8 @@ priv struct IndexWay {
     priv sorted: bool,
     /// How many of the things to sort by its rows are in order of. If that isn't all of them, rows that tie on these still have to be sorted.
     priv leading: u64,
+    /// The way to go if the start of an order were no help, or [[NOTHING]] if this isn't used for that. See [[ran_short]].
+    priv plain: u32,
 }
 
 /// One field of an index's key.
@@ -361,6 +365,7 @@ priv fn same(p: Plan, text: [u8], a: u32, b: u32) -> bool {
         (.Either { first: m, count: s }, .Either { first: n, count: t }) => s == t && same_lists(p, text, m, n, s),
         (.ToDecimal { value: m, places: s }, .ToDecimal { value: n, places: t }) => s == t && same(p, text, m, n),
         (.ToFloat(m), .ToFloat(n)) => same(p, text, m, n),
+        (.WithTable(m), .WithTable(n)) => same(p, text, m, n),
         (.Small(m), .Small(n)) => same_small(p, text, p.smalls[m.to_u64()], p.smalls[n.to_u64()]),
         (.Total(m), .Total(n)) => {
             let s = p.totals[m.to_u64()]
@@ -434,7 +439,7 @@ priv fn parts(p: Plan, id: u32, mut out: Vec<u32>) {
         .Constant(_) | .Row(_) | .Own { .. } | .OwnId(_) | .Part { .. } | .Heading(_) | .Key(_) => {},
         .Through { base, .. } => out.push(base),
         .ThroughId(base) => out.push(base),
-        .Negate(value) | .Not(value) | .ToFloat(value) => out.push(value),
+        .Negate(value) | .Not(value) | .ToFloat(value) | .WithTable(value) => out.push(value),
         .ToDecimal { value, .. } => out.push(value),
         .IsNull { value, .. } => out.push(value),
         .Math { left, right, .. } => {

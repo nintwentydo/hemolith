@@ -592,3 +592,87 @@ test "shortcuts: a request says when it starts from the other side" {
         }
     }
 }
+
+/// Notes can be about a shop or about a person. Only the ones about shops lead to a shop, and the others aren't damage.
+test "shortcuts: a reference to several tables only leads to the rows of one of them" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Shop (name text); create table Person (name text); create table Note (about references Shop | Person inverse notes, n int); create index on Note (n)"]
+        for i in 1..=30u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'") }
+        // There are more people than shops, so the notes about people lead to numbers that no shop has.
+        for i in 1..=60u64 { parts.push("insert into Person set id = ${crowd_id(500 + i)}, name = 'p$i'") }
+        for i in 1..=30u64 { parts.push("insert into Note set about = one(${if i % 2 == 0 { "Shop" } else { "Person" }} where id = ${crowd_id(if i % 2 == 0 { i } else { 530 + i })}), n = ${i % 3}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for (text, found) in [
+            ("select name from Shop where exists(notes where n = 1) order by name", "s10"),
+            ("select name from Person where exists(notes where n = 1) order by name", "p43"),
+            ("select count(*) as c from Shop where exists(notes where n = 1)", " | 5"),
+            ("select name, count(notes) as c from Shop as s where exists(Note where about = s and n = 2) order by name", "s14"),
+        ] {
+            let said = all_say(store, text)
+            if !said.contains(found) { dbg("$text: $said") }
+            assert said.contains(found)
+        }
+    }
+}
+
+/// Every new row comes before the ones so far, but for the first. So rows are sorted out again and again, and the first one always stays.
+test "shortcuts: lists in the first few rows are still whole after the rest are dropped, and so is the room they took" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Top (n int unique); create table Under (top references Top inverse unders, word text)"]
+        for i in 0..1_200u64 { parts.push("insert into Top set id = ${crowd_id(1 + i)}, n = ${if i == 0 { 0 } else { 2_000 - i }}") }
+        for i in 0..1_200u64 { if i < 4 || i > 1_190 { parts.push("insert into Under set top = ${crowd_id(1 + i)}, word = 'a$i'; insert into Under set top = ${crowd_id(1 + i)}, word = 'b$i'") } }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        // Sorting by something that no index has, so every row is read in the order it was saved.
+        let text = "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3"
+        let said = all_say(store, text)
+        if !said.contains("'a0'") || !said.contains("'b1199'") || !said.contains("'a1198'") { dbg(said.clone()) }
+        assert said.contains("'a0'") && said.contains("'b1199'") && said.contains("'a1198'")
+        // Keeping all 1,200 of them would take several times as much.
+        let least = enough_plainly(store, watch, "select n, list(word from unders order by word) as words from Top order by n + 0, n limit 3", 4_000_000, "memory_limit", { memory => Limits { memory, ..PLENTY } })
+        if least > 1 { dbg("It takes $least bytes") }
+        assert least < 60_000
+    }
+}
+
+/// What checking a request takes: what counts toward [[MOST_EFFORT]], and the planning that only shortcuts need.
+priv fn planning(store: MemoryStore, text: str, shortcuts: bool) -> (u64, u64) needs { std.sys.Clock } fails { ReadError, Stop } {
+    let .Ok(request) = try hemolith.query.parse(text) else { assert false; return (0, 0) }
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let c = new_checker(shortcuts)
+    let params = Params.new()
+    let hidden = hidden_tables(known.schema, true, anything, mut c.readable)
+    let _ = statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure: true, params, now: 0 })?
+    (MOST_EFFORT - c.effort_left, c.lead_effort)
+}
+
+test "shortcuts: planning them never counts toward what checking can take, and stops when there's been enough" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let fields = std.text.join(["f$i int" for i in 0..100u64], ", ")
+        let indexes = std.text.join(["create index on B (f$i, f${i + 1}, f${i + 2})" for i in 0..98u64], "; ")
+        let values = std.text.join(["f$i = $i" for i in 0..100u64], ", ")
+        let store = store_with("create table A (n int, m int); create table B (a references A inverse bs, $fields); $indexes;
+            insert into A set id = ${crowd_id(1)}, n = 1, m = 2; insert into A set id = ${crowd_id(2)}, n = 3, m = 4; insert into B set a = ${crowd_id(1)}, $values")?
+        defer MemoryStore.release(move store)
+        // Comparing two fields of one row is no help to an index, so it looks at each of these and starts from none of them.
+        for (start, each, end, indexed) in [("select n from A where ", "exists(bs where f0 < f1)", " order by n", 98u64 * 3), ("select f1 from B where ", "a.n < a.m", "", 0)] {
+            for many in [1u64, 40, 2_000] {
+                let text = "$start${"$each and ".repeat(many - 1)}$each$end"
+                let (with, leads) = planning(store, text, true)?
+                let (without, none) = planning(store, text, false)?
+                let least = std.num.min(many * (2 + indexed / NAMES_PER_EFFORT), MOST_LEAD_EFFORT)
+                let most = if many == 2_000 { MOST_LEAD_EFFORT + 4 * many + indexed } else { MOST_LEAD_EFFORT }
+                if with != without || none != 0 || leads < least || leads > most { dbg("$many times $each: $with and $without, with $leads for shortcuts, from $least to $most") }
+                assert with == without && none == 0
+                assert leads >= least && leads <= most
+            }
+        }
+        // The last one is worth starting from, but by then it has stopped looking.
+        let long = "select n from A where ${"exists(bs where f0 < f1) and ".repeat(1_000)}exists(bs where f0 = 0)"
+        assert all_say(store, long) == "changed 0 n | 1"
+    }
+}

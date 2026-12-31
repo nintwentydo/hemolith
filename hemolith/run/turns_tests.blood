@@ -58,9 +58,9 @@ priv const LOSING: [str; 17] = [
     "select body, at from Post where author.town.name = 't3' order by at desc limit 3",
     "select body, at, count(author.friends) as f from Post where author.name = 'p3' order by score limit 1",
     // Small tables that are the same for every row, so they're only worked out once. One has a choice of its own.
-    "select at, list(body from Post where author.name = 'p3' order by score limit 1) as same, one(Town where name = 't2').note as note from Post where author.town.name = 't1' order by at limit 4",
-    "select at from Post where author.town.name = 't1' and body < one(Town where name = 't2').note and score < max(score from Post where author.name = 'p4') order by at",
-    "select at from Post where author.town.name = 't1' and body < max(body from Post where author.name = 'p4') order by at",
+    "select at, list(body from Post where author.name = 'p3' order by score limit 1) as same, one(Town where name = 't2').note as note from Post where author.town.name = 't2' order by at limit 4",
+    "select at from Post where author.town.name = 't2' and body < one(Town where name = 't2').note and score < max(score from Post where author.name = 'p4') order by at",
+    "select at from Post where author.town.name = 't2' and body < max(body from Post where author.name = 'p4') order by at",
     // One inside another.
     "select name from Town as t where exists(people as p where exists(Post where author.name = p.name and score > 20 and author.town.name = t.name)) order by name",
     "select name, count(Post where author.town.name = t.name and exists(Post as other where other.author.name = 'p3' and other.at = score)) as n from Town as t order by name",
@@ -85,7 +85,10 @@ test "shortcuts: a turn can be lost after any amount of work, and nothing's diff
             let whole = went(store, watch, text, .OnlyPlainly, PLENTY)?
             let led = went(store, watch, text, .OnlyByLead, PLENTY)?
             if led.said != whole.said { dbg("$text: ${led.said}, not ${whole.said}") }
-            assert led.said == whole.said && whole.said != "unsupported"
+            assert led.said == whole.said
+            // An answer without rows would be the same whatever went wrong.
+            if !whole.said.contains(" | ") && whole.said != "number_overflow" { dbg("$text finds nothing: ${whole.said}") }
+            assert whole.said.contains(" | ") || whole.said == "number_overflow"
             // Otherwise there was no choice.
             assert led.paid != whole.paid
             let (work, lost): (u64, u64) = (0, 0)
@@ -100,6 +103,74 @@ test "shortcuts: a turn can be lost after any amount of work, and nothing's diff
             }
             assert lost > 4
         }
+    }
+}
+
+/// Whatever a lost turn held, the other way has to find the room as it was. If not, it would run short of memory and start over for nothing.
+test "shortcuts: a turn that's lost gives back everything it held" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = turns_store()?
+        defer MemoryStore.release(move store)
+        let lost: u64 = 0
+        for text in [
+            "select body, at from Post where author.town.name = 't3' order by at",
+            "select body from Post where author.name = 'p3' and body < one(Town where name = 't2').note and score < max(score from Post where author.name = 'p4')",
+            "select name from Person as p where town.name = 't1' and exists(posts where score > 90)",
+        ] {
+            let request = hemolith.query.parse(text)?
+            let known = Structure.unknown()
+            provide { Tables.InMemory(store) } {
+                Rows.structure(mut known)?
+                let ready = check(request, text, known, Params.new(), 0, anything)?
+                let .Read(s) = ready.steps[0] else { assert false; return }
+                for (work, ran_before) in [(1u64, false), (3, false), (8, false), (15, false), (30, false), (60, false), (90, false), (3, true), (15, true), (60, true)] {
+                    for allowed in [Allowed.LeadCutAt(work), .PlainCutAt(work)] {
+                        ready.allowed = .OnlyByLead
+                        let r = new_runner(ready, PLENTY, .None)?
+                        let empty = r.loop_bytes
+                        if ran_before {
+                            // As a small table's loop does for one row after another. What it holds by now was counted before the turn.
+                            let _ = first_turn(ready.plan, mut r, s.body)
+                            start(ready.plan, mut r, s.body)?
+                            while next(ready.plan, mut r, s.body)? { }
+                            assert r.loop_bytes > empty
+                        }
+                        r.allowed = allowed
+                        let left = r.work_left
+                        let turns = first_turn(ready.plan, mut r, s.body)
+                        let (at, rows) = (mark(r), r.followed.rows.len())
+                        let failed = (try {
+                            start(ready.plan, mut r, s.body)?
+                            while next(ready.plan, mut r, s.body)? {
+                                // What a list or a total would have made of each row.
+                                r.short.items.push(.Int(1))
+                                r.short.bytes.push(1)
+                                hold_other(mut r, 10)?
+                            }
+                        }).is_err()
+                        if !another_turn(ready.plan, mut r, mut turns, failed) { assert !failed; continue }
+                        lost += 1
+                        let now = mark(r)
+                        assert (now.items, now.bytes, now.other) == (at.items, at.bytes, at.other) && r.followed.rows.len() == rows
+                        // The loop and the ones that lead to it hold nothing. If others ran before, they can still hold what they did then.
+                        let n = s.body
+                        while true {
+                            assert r.states[n.to_u64()].counted == 0
+                            match ready.plan.loops[n.to_u64()].way {
+                                .Lead(x) => n = x.from,
+                                .Each(x) => n = x.from,
+                                _ => break,
+                            }
+                        }
+                        assert ran_before || r.loop_bytes == empty
+                        // Its work is the only thing that isn't given back.
+                        assert r.work_left == left - work && r.problem.is_none()
+                    }
+                }
+            }
+        }
+        if lost < 20 { dbg("Only $lost turns were lost") }
+        assert lost >= 20
     }
 }
 
@@ -286,5 +357,105 @@ test "shortcuts: a write with an ID that runs short starts over before its reply
         }
         if again < 4 { dbg("Only $again of them started over") }
         assert again >= 4
+    }
+}
+
+/// Just before `begin` number `nth`, the same write gets there from another connection, with a limit that's enough.
+priv layer SentTwice(count: std.sync.Atomic<u64>, nth: u64, text: str, key: WriteKey): Changes needs { Rows, Changes, std.sys.Clock } {
+    fn begin(structure: StructureId, cutoff: Cutoff) fails { ChangeError } {
+        if count.fetch_add(1, .Relaxed) + 1 == nth {
+            let request = hemolith.query.parse(text) catch { _ => fail .Stopped }
+            let known = Structure.unknown()
+            let q = Question { request, text, params: Params.new(), now: 0, limits: PLENTY }
+            provide { std.sys.Random.Fixed } {
+                let _ = change_request_once(q, key, mut known, anything) { result => std.bytes.of_str(refused_code(result)) } catch { _ => fail .Stopped }
+            }
+        }
+        Changes.begin(structure, cutoff)?
+    }
+    fn earlier(write: WriteKey) -> Earlier fails { ChangeError } { Changes.earlier(write)? }
+    fn insert(table: u32, id: Option<std.Uuid>, row: [u8]) -> NewRow fails { ChangeError } { Changes.insert(table, id, row)? }
+    fn update(table: u32, number: u64, row: [u8]) fails { ChangeError } { Changes.update(table, number, row)? }
+    fn delete(table: u32, numbers: [u64], most: u64, cutoff: Cutoff, mut cleared: Vec<RowAt>) -> u64 fails { ChangeError } { Changes.delete(table, numbers, most, cutoff, mut cleared)? }
+    fn restructure(next: hemolith.schema.Schema, steps: [hemolith.schema.Step], cutoff: Cutoff) fails { ChangeError } { Changes.restructure(next, steps, cutoff)? }
+    fn finish(reply: Option<SavedReply>, cutoff: Cutoff) fails { ChangeError } { Changes.finish(reply, cutoff)? }
+    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } { Changes.keep_refusal(reply)? }
+    fn undo() { Changes.undo() }
+    fn settle() fails { ChangeError } { Changes.settle()? }
+}
+
+priv fn send_among_others(store: MemoryStore, watch: TablesWatch, count: std.sync.Atomic<u64>, text: str, q: Question) -> Vec<str> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    let known = Structure.unknown()
+    let said: Vec<str> = []
+    provide { Tables.InMemory(store), WatchedTables(watch), SentTwice(count, 2, text, test_key(1, 1)) } {
+        for _ in 0..2u64 {
+            let bytes = change_request_once(q, test_key(1, 1), mut known, anything) { result => std.bytes.of_str(refused_code(result)) }?
+            said.push(std.text.from_utf8_lossy(bytes))
+        }
+    }
+    said
+}
+
+/// Between a write's two runs, a copy of it can get in. Then the second run finds that one's reply, and changes nothing.
+test "shortcuts: a write with an ID that starts over looks again for a copy that got there first" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let text = "update Post set score = score + 1 where author.name >= 'p'; delete from Post where at > 30"
+        let work = enough_to_change(text)?
+        let request = hemolith.query.parse(text)?
+        let (whole, _) = changed_with(text, .OnlyPlainly, work)?
+        // The first copy starts over, the second one gets in as it begins again, and the third comes afterwards.
+        for limit in [work, work - 1] {
+            let store = turns_store()?
+            defer MemoryStore.release(move store)
+            let watch = new_watch()
+            defer end_watch(move watch)
+            let count = std.sync.Atomic.new(0u64)
+            let q = Question { request, text, params: Params.new(), now: 0, limits: Limits { work: limit, ..PLENTY } }
+            let said = send_among_others(store, watch, count, text, q)?
+            // One `begin` for each run of the first copy, one for the copy in between, and one for the last.
+            if count.load(.Relaxed) != 3 { dbg("began ${count.load(.Relaxed)} times: $said") }
+            assert count.load(.Relaxed) == 3
+            for reply in said { assert "$reply ${saved_rows(store, ["Post", "Link"])?}" == whole }
+        }
+    }
+}
+
+/// An index can give the start of the order asked for. That's no help if the rows that are wanted come late, or never, and another way needs less.
+test "shortcuts: an index that gives the start of an order never gets a request refused" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Kind (name text, n int); create table Post (a int, b int, at int, score int, kind references Kind);
+            create index on Post (at desc); create index on Post (a); create index on Post (b, at)"]
+        for i in 1..=2u64 { parts.push("insert into Kind set id = ${crowd_id(i)}, name = 'k$i', n = $i") }
+        for i in 0..300u64 {
+            parts.push("insert into Post set id = ${crowd_id(100 + i)}, a = ${i % 100}, b = 1, at = ${i * 7 % 300}, score = ${i % 10}, kind = ${crowd_id(if i % 100 == 1 { 2 } else { 1 })}")
+        }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        let watch = new_watch()
+        defer end_watch(move watch)
+        let again: u64 = 0
+        for (text, most) in [
+            // Every row has to be looked at, whichever way it goes.
+            ("select at from Post where score = 77 order by at desc, score limit 3", 330u64),
+            ("select name, list(at from Post where score = 77 + s.n * 0 order by at desc, score limit 3) as l from Kind as s order by name", 700),
+            // Three rows have this `a`, and every row has this `b`.
+            ("select at from Post where a = 1 and b = 1 and score = 77 order by at, score limit 2", 30),
+            // Three rows are of this kind, and it's the reference's own index that finds them.
+            ("select at from Post where kind.id = ${crowd_id(2)} and b = 1 and score = 77 order by at, score limit 2", 30),
+        ] {
+            let work = enough_plainly(store, watch, text, 100_000, "work_limit", { work => Limits { work, ..PLENTY } })
+            if work > most { dbg("$text takes $work") }
+            assert work <= most
+            let whole = going(store, watch, text, .OnlyPlainly, PLENTY).0
+            for limit in [work, work + 1, work * 3 / 2, work * 2, work * 5] {
+                let said = going(store, watch, text, .Both, Limits { work: limit, ..PLENTY }).0
+                if said != whole { dbg("$text with $limit: $said, not $whole") }
+                assert said == whole
+                if went(store, watch, text, .Both, Limits { work: limit, ..PLENTY })?.said == "work_limit" { again += 1 }
+            }
+            assert going(store, watch, text, .Both, Limits { work: work - 1, ..PLENTY }).0 == "work_limit"
+        }
+        if again < 8 { dbg("Only $again of them started over") }
+        assert again >= 8
     }
 }

@@ -14,7 +14,7 @@ import (
 	"github.com/jackc/pgx/v5/pgconn"
 )
 
-var pgPort = port(45432)
+var pgPort = port(25432)
 
 func init() {
 	register(Spec{

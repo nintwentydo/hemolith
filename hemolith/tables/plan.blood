@@ -1,0 +1,149 @@
+/// A schema, worked out into what a request needs: which trees there are, and what goes in each.
+namespace hemolith.tables
+
+/// Everything here comes from the schema alone, so replaying the log works out the same.
+struct Plan {
+    /// 0 before a session has read one.
+    number: u64,
+    schema: hemolith.schema.Schema,
+    /// In order of their numbers.
+    tables: Vec<TablePlan>,
+    /// Indexes, unique rules and references, in order of their numbers.
+    indexes: Vec<IndexPlan>,
+}
+
+struct TablePlan {
+    number: u32,
+    version: u32,
+    slots: Vec<Option<hemolith.value.FieldType>>,
+    /// Where its indexes are in `Plan.indexes`, in order.
+    indexes: Vec<u64>,
+    /// The ones that are references, in order of slot.
+    references: Vec<u64>,
+    /// References on any table that can point at a row of this one, in order.
+    users: Vec<u64>,
+}
+
+struct IndexPlan {
+    number: u32,
+    /// Where its table is in `Plan.tables`.
+    table: u64,
+    /// The tree that has its entries. The two ends of a link that goes both ways share one.
+    tree: u64,
+    /// What its keys are made of.
+    parts: Vec<Part>,
+    /// See `Table.either_way`.
+    either_way: Option<(u64, u64)>,
+    job: Job,
+}
+
+/// One field, with all it takes to read it.
+struct Part {
+    slot: u16,
+    kind: hemolith.value.FieldType,
+    descending: bool,
+    /// What a row has if it's older than the field.
+    before: hemolith.value.Value,
+}
+
+@derive(Copy)
+enum Job { Order, Unique, Points(Points) }
+
+/// What a reference needs beyond its field.
+@derive(Copy, Eq)
+struct Points {
+    on_delete: hemolith.schema.OnDelete,
+    /// It can point to more than one table, so its keys start with which.
+    several: bool,
+    /// Which side of the link this field is, `FIRST_SIDE` or `SECOND_SIDE`.
+    side: u64,
+    /// The slot of the other end, if this is one.
+    far: Option<u16>,
+    both_ways: bool,
+    /// The other end's index is in charge of the tree they share.
+    is_guest: bool,
+}
+
+fn Plan.nothing() -> Plan { Plan { number: 0, schema: hemolith.schema.Schema.new(), tables: [], indexes: [] } }
+
+fn part_of(f: hemolith.schema.Field, descending: bool) -> Part {
+    Part { slot: f.slot, kind: f.kind.clone(), descending, before: f.before.clone() }
+}
+
+fn Plan.of(number: u64, move schema: hemolith.schema.Schema) -> Plan {
+    let tables: Vec<TablePlan> = []
+    let indexes: Vec<IndexPlan> = []
+    for t in schema.tables() {
+        let table = tables.len()
+        for u in t.uniques {
+            let parts = [part_of(f, false) for slot in u.fields if t.field(slot) is .Some(f)]
+            indexes.push(IndexPlan { number: u.number, table, tree: index_tree(u.number), parts, either_way: t.either_way(u), job: .Unique })
+        }
+        for x in t.indexes {
+            let parts = [part_of(f, each.descending) for each in x.fields if t.field(each.slot) is .Some(f)]
+            indexes.push(IndexPlan { number: x.number, table, tree: index_tree(x.number), parts, either_way: .None, job: .Order })
+        }
+        for f in t.fields {
+            let .Some(own) = f.index else { continue }
+            let (points, tree) = points_of(t, f, own)
+            indexes.push(IndexPlan { number: own, table, tree, parts: [part_of(f, false)], either_way: .None, job: .Points(points) })
+        }
+        tables.push(TablePlan { number: t.number, version: t.version, slots: t.slots(), indexes: [], references: [], users: [] })
+    }
+    indexes.sort_by { a, b => a.number.cmp(b.number) }
+    let plan = Plan { number, schema, tables, indexes }
+    for i in 0..plan.indexes.len() {
+        let table = plan.indexes[i].table
+        plan.tables[table].indexes.push(i)
+        if !(plan.indexes[i].job is .Points(_)) { continue }
+        // In order of slot, which isn't always the order of their numbers.
+        let slot = plan.indexes[i].parts[0].slot
+        plan.tables[table].references.push(i)
+        let at = plan.tables[table].references.len() - 1
+        while at > 0 && plan.indexes[plan.tables[table].references[at - 1]].parts[0].slot > slot {
+            plan.tables[table].references.swap(at - 1, at)
+            at -= 1
+        }
+        if plan.indexes[i].parts[0].kind is .Reference(targets) {
+            for target in targets { if find_table(plan.tables, target) is .Some(at) { plan.tables[at].users.push(i) } }
+        }
+    }
+    plan
+}
+
+priv fn points_of(t: hemolith.schema.Table, f: hemolith.schema.Field, own: u32) -> (Points, u64) {
+    let several = if f.kind is .Reference(targets) { targets.len() > 1 } else { false }
+    let one = Points { on_delete: f.on_delete, several, side: FIRST_SIDE, far: .None, both_ways: false, is_guest: false }
+    let (a, b, both_ways): (u16, u16, bool) = match t.ends {
+        .None => return (one, links_tree(own)),
+        .Some(.From { start, end }) => (start, end, false),
+        .Some(.Between { a, b, .. }) => (a, b, true),
+    }
+    if f.slot != a && f.slot != b { return (one, links_tree(own)) }
+    let far: u16 = if f.slot == a { b } else { a }
+    if !both_ways { return (Points { far: .Some(far), ..one }, links_tree(own)) }
+    // An end is always a reference, so it has an index.
+    let other = if t.field(far) is .Some(g) { g.index ?? own } else { own }
+    let side = if f.slot == a { FIRST_SIDE } else { SECOND_SIDE }
+    (Points { side, far: .Some(far), both_ways: true, is_guest: other < own, ..one }, links_tree(std.num.min(own, other)))
+}
+
+fn find_table(tables: [TablePlan], number: u32) -> Option<u64> {
+    let at = std.slice.partition_point(tables) { t => t.number < number }
+    if at < tables.len() && tables[at].number == number { .Some(at) } else { .None }
+}
+
+@inline
+fn Plan.table_at(p: Plan, number: u32) -> Option<u64> { find_table(p.tables, number) }
+
+@inline
+fn Plan.index_at(p: Plan, number: u32) -> Option<u64> {
+    let at = std.slice.partition_point(p.indexes) { i => i.number < number }
+    if at < p.indexes.len() && p.indexes[at].number == number { .Some(at) } else { .None }
+}
+
+/// Where a tree is in a session's list of the ones it has found: three for each table, then one for each index.
+@inline
+fn Plan.spots(p: Plan) -> u64 { p.tables.len() * 3 + p.indexes.len() }
+@inline
+fn Plan.index_spot(p: Plan, index: u64) -> u64 { p.tables.len() * 3 + index }

@@ -124,7 +124,7 @@ priv fn time_part_with(mut b: std.perf.Bencher, runs: bool) -> u64 needs { std.s
     seen
 }
 
-priv fn repeat_check(mut b: std.perf.Bencher, known: view Structure) -> u64 fails { Error, hemolith.query.Error } {
+priv fn repeat_check(mut b: std.perf.Bencher, known: view Structure) -> u64 needs { std.sys.Clock } fails { Error, hemolith.query.Error } {
     let request = hemolith.query.parse(BY_ID)?
     let params = Params.new()
     params.set("id", .Text(uid(5).text()))

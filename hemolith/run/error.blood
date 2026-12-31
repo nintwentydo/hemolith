@@ -133,7 +133,7 @@ priv fn refusal(kind: Error.Kind, at: Option<hemolith.query.Span>, move message:
 @cold
 priv fn nobody_knows(e: Error, has_id: bool) -> Error {
     let what: str = match e.kind {
-        .Storage(_) => e.message.clone(),
+        .Storage(_) | .Damaged => e.message.clone(),
         .SchemaChanged => "The structure of the database keeps changing.",
         .TimeLimit => "This request took too long.",
         .Stopped => "This request was stopped.",

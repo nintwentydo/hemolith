@@ -125,27 +125,28 @@ priv const ROW_EXTRA: u64 = 32
 /// Makes a loop ready for its first row.
 priv fn start(p: Plan, mut r: Runner, n: u32) needs { Rows, std.sys.Clock } fails { Stop } {
     let l: view Loop = p.loops[n.to_u64()]
+    let way = plain_of(p, r, l.way)
     match l.source {
-        .Table(t) => start_table(p, mut r, n, l, l.way, t)?,
+        .Table(t) => start_table(p, mut r, n, l, way, t)?,
         .Back { target, table, field, index } => {
             let found = loose(p, mut r, target)?
             reset(mut r, n, table, .InHand)
-            if found is .At(row) && !(l.way is .ByIndex(_) | .ById(_)) {
+            if found is .At(row) && !(way is .ByIndex(_) | .ById(_)) {
                 aim(mut r.states[n.to_u64()], .Links, index, row)
                 return
             }
             let .Ref(to) = settle(mut r, found)? else { return }
             still_there(p, mut r, target, to)?
             r.states[n.to_u64()].target_id = to
-            if l.way is .ById(value) { if start_one_back(p, mut r, n, l, table, field, value)? { return } }
-            if l.way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
+            if way is .ById(value) { if start_one_back(p, mut r, n, l, table, field, value)? { return } }
+            if way is .ByIndex(w) { if start_index(p, mut r, n, l, w, table)? { return } }
             start_links(mut r, n, to, index, table, .ScanFor(field))?
         },
         .Pair { target, table, a, b, index, rows, .. } => {
             let found = loose(p, mut r, target)?
             reset(mut r, n, rows, .InHand)
             if table_in(found) != rows { return }
-            if l.way is .ById(value) && !r.changed { if start_between(p, mut r, n, l, found, value)? { return } }
+            if way is .ById(value) && !r.changed { if start_between(p, mut r, n, l, found, value)? { return } }
             if found is .At(row) {
                 aim(mut r.states[n.to_u64()], .PairLinks, index, row)
                 return
@@ -354,7 +355,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
                 r.states[n.to_u64()].declined = true
             }
             reset(mut r, n, table, .InHand)
-            start_table(p, mut r, n, l, p.ways[x.otherwise.to_u64()], table)?
+            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
         },
         .Each(x) => {
             if r.states[n.to_u64()].going is .ByLead {
@@ -362,7 +363,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
                 r.states[n.to_u64()].declined = true
             }
             reset(mut r, n, table, .InHand)
-            start_table(p, mut r, n, l, p.ways[x.otherwise.to_u64()], table)?
+            start_table(p, mut r, n, l, plain_of(p, r, p.ways[x.otherwise.to_u64()]), table)?
         },
     }
 }
@@ -370,6 +371,7 @@ priv fn start_table(p: Plan, mut r: Runner, n: u32, l: Loop, way: Way, table: u3
 /// Points a loop at a stretch of an index. Gives false if a value is missing and the rows still have to
 /// be asked about something else. None of them will pass, so their order doesn't matter.
 priv fn start_index(p: Plan, mut r: Runner, n: u32, l: Loop, w: IndexWay, table: u32) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
+    if w.plain != NOTHING { r.took_a_chance = true }
     let from: Vec<u8> = std.mem.replace(mut r.states[n.to_u64()].keys.from, [])
     from.clear()
     for i in 0..w.equal.len() {
@@ -445,7 +447,7 @@ priv fn cell_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
     pay_for_bytes(mut r, size)?
     match cell {
         .Missing => .Missing,
-        .List(_) | .At(_) => fail wrong_kind(mut r),
+        .List(_) | .At(_) | .Named(_) => fail wrong_kind(mut r),
         .Bool(x) => .Bool(x),
         .Int(x) => .Int(x),
         .Decimal(x) => .Decimal(x),

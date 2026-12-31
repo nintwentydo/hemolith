@@ -46,6 +46,13 @@ priv fn write_shown(mut w: std.json.Writer, a: hemolith.run.Answer, shown: hemol
         .Time(x) => write_text(mut w, .Time(x))?,
         .Timestamp(x) => write_text(mut w, .Timestamp(x))?,
         .Id(x) => w.str(x.text()),
+        .TableAndId { table, id } => {
+            w.begin_object()
+            w.key("table")
+            if table is .Some(name) { w.str(utf8(name)?) } else { w.null() }
+            w.field_str("id", id.text())
+            w.end_object()
+        },
         .List(place) => {
             w.begin_array()
             for at in 0..place.count {

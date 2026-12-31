@@ -1,0 +1,21 @@
+/// Worked out by hand.
+namespace hemolith.engine
+
+test "caches that fit in memory need no warning, even if they fill all of it" {
+    assert too_much_cache(0, 64 * MB, 0) == .None
+    assert too_much_cache(3, 64 * MB, 256 * MB) == .None
+    assert too_much_cache(4, 64 * MB, 256 * MB) == .None
+}
+
+test "the warning gives both figures" {
+    let five = too_much_cache(5, 64 * MB, 256 * MB) ?? ""
+    assert five.starts_with("5 databases with cache_mb=64 can take 320 MB of memory for busy pages, and there's 256 MB here.")
+    // One byte too little is too little, and the figures still differ.
+    let four = too_much_cache(4, 64 * MB, 256 * MB - 1) ?? ""
+    assert four.starts_with("4 databases with cache_mb=64 can take 256 MB of memory for busy pages, and there's 255 MB here.")
+    assert (too_much_cache(1, 64 * MB, 32 * MB) ?? "").starts_with("1 database with cache_mb=64 ")
+}
+
+test "figures too big to multiply still get a warning" {
+    assert too_much_cache(1_000_000, std.u64.MAX, 1 << 60).is_some()
+}

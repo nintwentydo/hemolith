@@ -29,7 +29,9 @@ for row in 0..answer.row_count() { show(answer.cell(row, 0)) }
   brings it up to date first.
 - `may` says what the login can do. It's asked about every table, for each request.
 - `params` are the values for each `$name`. If you know a value's type, use
-  `Param.Exact`, `Param.Choice` or `Param.Row`.
+  `Param.Exact`, `Param.Choice` or `Param.Row`. If all you have is an object that could
+  be a row or JSON, use `Param.RowOrJson`. It's JSON in a JSON field, and a row
+  everywhere else.
 - `Ready.explain` says in words how a request will run.
 
 If you want to keep the check apart from the run, use `check`, then `read` or `change`.
@@ -86,8 +88,9 @@ are easy to break:
   quick if it leads to a few rows, and slow if it leads to most of them. So both ways take
   turns with a limited amount of work, and the first to finish gives the answer. If that
   leaves the request short of work or memory, it starts over and only goes the plain way.
-  So a shortcut can never get a request refused, and a request never does more than twice
-  the work it's allowed. `turns.blood` has the details.
+  The start of an order is given up like that too. So a shortcut can never get a request
+  refused, and it never makes one do more than twice the work it's allowed. `turns.blood`
+  has the details.
 - **A request never starts from a table that its login can't read.** It can name a row
   there, as in `author.id = $x`, without asking for that right. If it read the table
   anyway, the work and the time would say whether the row is there.
@@ -95,6 +98,29 @@ are easy to break:
 `checks/shortcuts.py` makes up requests and compares the answers with shortcuts, without
 them, and from the Python reference. `checks/plant_mistakes.py` breaks each shortcut on
 purpose and makes sure that a check notices.
+
+## A reference that can name several tables
+
+If `owner` can be a `Person` or a `Company`, `owner.id` gives the table as well as the ID.
+In an answer that's `Shown.TableAndId`, and `table` is `.None` if this login can't see that
+table. Two of them are the same if both the table and the ID are. They can be grouped and
+counted, but not sorted, because nothing says which table comes first.
+
+## Point at a table before it's made
+
+A request can name a table in a reference and only make it further on. It can add rows in
+between, as long as nothing reads the new table before it's there.
+
+```text
+create table Team (name text, captain references Player optional);
+insert into Team set name = 'Reds';
+create table Player (name text, team references Team)
+```
+
+It means the first table that's made with that name after it. Until then, nothing else can
+take the name: no other table and no enum type. If no later statement makes it, the request is refused with
+`unknown_table` and nothing is changed, even if the field is gone again by then. In between, a layer is given a structure with `Player` in it, with version 0 and no
+fields. It keeps its number when it's made.
 
 ## Stop a request
 
@@ -109,6 +135,10 @@ and sooner when the values are long. It looks once more just before the save. A 
 to look at both at least every 100 ms. Only the save can't be stopped once it starts.
 After that, the request says what became of it.
 
+Checking a request looks at both as well, every few milliseconds. The one thing it can't
+stop is a single change to the structure of a very large database. The slowest we've
+measured takes 2 to 3 seconds: dropping 1,600 tables from a database with 50,000.
+
 A short request can finish just after its time is up, because it never got as far as
 looking at the clock.
 
@@ -118,22 +148,24 @@ looking at the clock.
 
 - each row, link or index entry that's read, and each step of a walk
 - each row that's sorted, changed or removed, cascades included
-- every 1,024 bytes that are read as text, copied, compared or hashed
+- every 1,024 bytes that are read as text, copied, compared or hashed, and that includes
+  each comparison while sorting
 - every 64 parts of an expression that are worked out
 
 Looking for rows costs at least one, even if there are none.
 
 **Memory** is the bytes that this request holds at once. Rows that belong to the
-database don't count, and neither does anything another request holds.
+database don't count, and neither does anything another request holds. A delete needs
+room for 16 bytes for each row that it removes or clears.
 
 Set both to fixed numbers, never to what the server can spare just then. Otherwise a
 write could be refused for good because of what someone else was doing.
 
-**Checking** a request, before it runs, has a limit of its own that nobody sets. It only
-matters for requests that are made to be slow, such as thousands of inserts into a table
-with thousands of fields, or a request that keeps changing the structure of a very large
-database. They're refused with `work_limit`. The time limit and the `stop` flag only
-count once the request runs. The slowest check we know of takes about 2 seconds.
+**Checking** a request, before it runs, also has a limit on its work that nobody sets. It
+only matters for requests that are made to be slow, such as thousands of inserts into a
+table with thousands of fields, or a request that keeps changing the structure of a very
+large database. They're refused with `work_limit`. The memory that checking takes isn't in
+the memory limit. The most we know of is about 330 MB.
 
 ## Speed
 
