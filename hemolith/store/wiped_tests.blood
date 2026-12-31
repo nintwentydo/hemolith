@@ -1,0 +1,224 @@
+/// Wipes the log, or the end of it. What's left looks just like a new database's log, so only the root can tell.
+namespace hemolith.store
+
+/// What happens to a database before its log is wiped.
+@derive(Copy, Show)
+priv struct Past {
+    /// Saves before the last tidy-up, and after it.
+    priv before: u64,
+    priv after: u64,
+    /// The last few saves come in while that tidy-up is making its root.
+    priv busy: bool,
+    /// It ends with a structure change, which leaves a record of the store's own.
+    priv loads: bool,
+    /// It was closed. Otherwise the program died.
+    priv closes: bool,
+}
+
+/// `app_tidies` lets three saves in with this seed.
+priv const THREE: u64 = 13
+priv fn live_through(mut a: App, seed: u64, p: Past) needs { std.sys.Fs, Drive } fails { Wrong } {
+    new_folder()?
+    {
+        let .Some(db) = come_back(mut a, Options { log_limit: 1 << 40, ..small() })? else { fail Wrong.Unreadable }
+        defer db.close()
+        let s = ok(try db.open_session())?
+        defer s.close()
+        for i in 0u64..p.before { app_saves(mut a, s, 10 * stir(seed + i) + 3, false)? }
+        // With this seed, three saves come in, and the last of them is flushed too.
+        if p.busy { app_tidies(mut a, s, THREE)? } else if p.before > 0 { ok(try s.tidy())? }
+        for i in 0u64..p.after { app_saves(mut a, s, 10 * stir(seed + 50 + i) + 3, false)? }
+        if p.loads { app_saves(mut a, s, 10 * stir(seed + 90) + 3, true)? }
+        // Closing writes to both, so that can't have happened if the program died.
+        if !p.closes { Drive.set_faults(Faults { write: 1, dies: 1 }) }
+    }
+    Drive.set_faults(Faults {})
+    Drive.all_let_go()
+}
+
+/// How a piece of a file is wiped. Every byte becomes this, or something random.
+priv fn wipe(mut b: Vec<u8>, from: u64, how: u64) {
+    for i in from..b.len() { b[i] = if how == 0 { 0 } else if how == 1 { 255 } else { (stir(how * 7919 + i) % 256).to_u8() } }
+}
+
+priv fn pasts() -> Vec<Past> {
+    let all: Vec<Past> = []
+    for closes in [false, true] {
+        for loads in [false, true] {
+            for (before, after) in [(0u64, 0u64), (0, 1), (0, 7), (3, 0), (3, 1), (3, 12)] { all.push(Past { before, after, busy: false, loads, closes }) }
+            all.push(Past { before: 3, after: 0, busy: true, loads, closes })
+        }
+    }
+    all
+}
+
+test "wiped: a log that's been wiped is noticed, or nothing's missing" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for p in pasts() {
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let a = new_app()
+                live_through(mut a, seed * 100, p)?
+                assert outcome_then_back(a) == .Right
+                assert !p.busy || a.said == 6 + (if p.loads { 1 } else { 0 })
+                let files = [Drive.find(n) for n in NAMES]
+                let good = [Drive.bytes(f, false) for f in files]
+                // The first log file, the second, and both.
+                for which in 1u64..4 {
+                    for how in 0u64..4 {
+                        for i in 0u64..3 {
+                            let b = good[i].clone()
+                            if i > 0 && which & i > 0 { wipe(mut b, 0, how * (1 + seed)) }
+                            Drive.replace(files[i], b.view_of())
+                        }
+                        let o = outcome(a)
+                        // With both gone, whatever the root didn't have is gone too.
+                        let must_refuse = which == 3 && (p.after > 0 || p.busy) && !p.loads
+                        if o != .Right && o != .WontOpen || must_refuse && o != .WontOpen { let _ = dbg("$p, files $which, how $how: $o") }
+                        assert o == .WontOpen || (o == .Right && !must_refuse)
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "wiped: after a clean stop, the end of the log going missing is noticed" (seed: u64) {
+    provide { std.sys.MemFs } {
+        for p in pasts() {
+            if !p.closes { continue }
+            provide { std.sys.MemFs, DriveState, DiskFs } {
+                let a = new_app()
+                live_through(mut a, seed * 100 + 7, p)?
+                let files = [Drive.find(n) for n in NAMES]
+                let good = [Drive.bytes(f, false) for f in files]
+                let refused: u64 = 0
+                for f in 1u64..3 {
+                    for block in 0u64..good[f].len() / LOG_BLOCK {
+                        for how in [0u64, 2 + seed] {
+                            let b = good[f].clone()
+                            wipe(mut b, block * LOG_BLOCK, how)
+                            if b == good[f] { continue }
+                            for i in 0u64..3 { Drive.replace(files[i], if i == f { b.view_of() } else { good[i].view_of() }) }
+                            let o = outcome(a)
+                            if o == .WontOpen { refused += 1 } else if o != .Right { let _ = dbg("$p, file $f from block $block, how $how: $o") }
+                            assert o == .Right || o == .WontOpen
+                        }
+                    }
+                }
+                assert refused > 0 || (p.after == 0 && !p.busy && !p.loads)
+            }
+        }
+    }
+}
+
+/// The error says what's gone, and it's the same one for an app as any other damage to the log.
+test "wiped: the error says which saves are missing" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            for i in 0u64..3 { save(s, 1, "k$i", "v")? }
+        }
+        for name in ["log0", "log1"] { let f = Drive.find(name); Drive.replace(f, Vec.filled<u8>(Drive.size(f), 0).view_of()) }
+        let .Some(e) = refused(try open<Error>("/db", small(), again)) else { assert false; return }
+        assert e == Error.LogEndsEarly { last: 0, saved: 3 } && e.code() == "log_damaged"
+        assert "$e" == "the log is damaged: it ends after record 0, and record 3 was saved"
+        // Refusing changed nothing, so it says the same again.
+        assert refused(try open<Error>("/db", small(), again)) == .Some(e)
+    }
+}
+
+/// Saves one more record, with a session of its own. Says whether that worked.
+priv fn saves_one(db: Store, key: str, value: str) -> bool needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return false }
+    defer s.close()
+    (try save(s, 1, key, value)).is_ok()
+}
+
+/// Starts a write on top of everything so far, and turns it down. Gives the answer once that can come out.
+priv fn asks_for(db: Store, key: str) -> Option<bool> needs { std.sys.Fs } {
+    let s = db.open_session() ?? { return .None }
+    defer s.close()
+    let w = s.begin() ?? { return .None }
+    let out: Vec<u8> = []
+    let there = (try w.get(s, 1, std.bytes.of_str(key).view_of(), mut out)) == .Ok(true)
+    match (try w.give_up(s, there).wait(s)) { .Ok(b) => .Some(b), .Err(_) => .None }
+}
+
+/// The root has to say that the log's file grew, or that there's something in it, before anyone hears about the save. Otherwise a program
+/// could die in between, and then that save could vanish with the end of the file and nobody would know.
+test "wiped: nobody sees a save until the root knows about its log file" {
+    for grows in [false, true] {
+        let flushes: u64 = 0
+        let hold: u64 = 0
+        // The first time round nothing is held, and it counts the flushes.
+        while hold <= flushes {
+            provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+                let options = Options { log_limit: 1 << 40, ..small() }
+                create("/db", options)?
+                let db = open<Error>("/db", options, again)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                // Two of these fit in a new file, so the fourth makes it grow again.
+                if grows { for i in 0u64..3 { save(s, 1, "before$i", "b".repeat(12_000))? } }
+                s.store.make_room(0, 100)?
+                Drive.set_faults(Faults { hold })
+                if hold == 0 {
+                    let sizes = Drive.size(2) + Drive.size(3)
+                    assert saves_one(db, "new", "n".repeat(12_000))
+                    flushes = Drive.counts().flushes
+                    // One of the log and one of the root, at least.
+                    assert flushes >= 2 && Drive.counts().stable >= 1
+                    assert (Drive.size(2) + Drive.size(3) > sizes) == grows
+                } else {
+                    let answered = std.sync.Atomic.new<u64>(0)
+                    let (seen, early, saved) = (true, 1u64, false)
+                    let asked: Option<bool> = .None
+                    scope {
+                        let saver = fork { let r = saves_one(db, "new", "n".repeat(12_000)); answered.fetch_add(1, .Release); r }
+                        Drive.wait_for_hold()
+                        let asker = fork { let r = asks_for(db, "new"); answered.fetch_add(1, .Release); r }
+                        a_moment()
+                        seen = (value_of(s, 1, "new") ?? .Some("")).is_some()
+                        early = answered.load(.Acquire)
+                        Drive.let_go()
+                        saved = std.tasks.Task.join_ok(move saver)
+                        asked = std.tasks.Task.join_ok(move asker)
+                    }
+                    if seen || early > 0 { let _ = dbg("the file grows $grows, flush $hold of $flushes: a reader saw it $seen, and $early heard") }
+                    assert !seen && early == 0 && saved && asked == .Some(true)
+                    assert value_of(s, 1, "new")?.is_some()
+                }
+            }
+            hold += 1
+        }
+        // So it held the log's flush, the root's, and anything in between.
+        assert flushes >= 2 && hold > flushes
+    }
+}
+
+/// If the root named a save that only got as far as the log's memory, a power cut would make a healthy database refuse to open.
+test "wiped: closing only tells the root about saves that have been flushed" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        {
+            let db = open<Error>("/db", small(), long_again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save_long(s, 1, 10)?
+            save_long(s, 2, 10)?
+            let _ = hand_in_long(s, 3, 10)?
+            s.store.tell_end()?
+            assert s.store.with_desk({ mut d => d.known.reached }) == 2
+            s.store.stop()
+        }
+        Drive.cut(0)
+        let db = open<Error>("/db", small(), long_again)?
+        db.close()
+    }
+}
