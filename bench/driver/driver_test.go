@@ -931,6 +931,46 @@ func TestWhatGoesWrongWhileWarmingUpCounts(t *testing.T) {
 	}
 }
 
+// steady answers everything, at the same speed for as long as it's asked.
+type steady struct{ noopDB }
+
+type steadyClient struct{ noopClient }
+
+func (d steady) Client(context.Context) (Client, error) { return steadyClient{noopClient{d.b}}, nil }
+
+func (c steadyClient) DeleteOrder(context.Context, int64) (bool, error) {
+	time.Sleep(20 * time.Millisecond)
+	return true, nil
+}
+
+// A quick database, or one that warms up for long, could otherwise delete everything before it's timed.
+func TestWarmingUpLeavesOrdersToDelete(t *testing.T) {
+	for workload, all := range map[string]int64{"mixed": 500, "delete_order": 1000} {
+		first := []int32{0}
+		pool := &Pool{Orders: Points[int64]{make([]Point[int64], 1), first}, Customers: Points[string]{make([]Point[string], 1), first}, CustOrders: Points[int64]{make([]Point[int64], 1), first}}
+		work := &Work{pool: pool, prices: make([]int64, 8), customers: 9, orders: 1000, lastStatus: make([]uint8, 1001)}
+		for id := range work.orders {
+			work.mixedOrders = append(work.mixedOrders, id+1)
+		}
+		b := &Bench{db: steady{noopDB{&answerBook{prices: work.prices}}}, work: work}
+		if _, err := b.settle(t.Context(), workload, 4, 20*time.Second); err != nil {
+			t.Fatal(err)
+		}
+		stop := int64(leaveToTime[workload] * float64(all))
+		if left, had := work.toDelete(workload); had != all || left >= stop || left < stop-250 { // it looks once a second, and they delete 200 in that time
+			t.Errorf("%s: after warming up, %d of %d are left", workload, left, had)
+		}
+		m, err := b.measure(t.Context(), workload, 1, 1, 0, 50*time.Millisecond, 4)
+		if left, _ := work.toDelete(workload); err != nil || len(m.Repeats) != 1 || !slices.Equal(m.ToDelete, []int64{left, all}) || left == 0 {
+			t.Errorf("%s: it says %v, and %d of %d are left, %v", workload, m.ToDelete, left, all, err)
+		}
+	}
+	m, err := (&Bench{db: &asking{}, work: manyQuestions()}).measure(t.Context(), "order_by_id", 1, 1, 0, time.Millisecond, 4)
+	if err != nil || m.ToDelete != nil {
+		t.Errorf("a read has %v to delete, %v", m.ToDelete, err)
+	}
+}
+
 func TestHowManyOrdersThereWere(t *testing.T) {
 	for warm, right := range map[time.Duration]func(int64) bool{0: func(n int64) bool { return n == 153 }, 20 * time.Millisecond: func(n int64) bool { return n > 100 && n < 153 }} {
 		b := &Bench{db: &deaf{}, work: &Work{pool: &Pool{}, orders: 150}, limit: time.Second, ledger: Ledger{Orders: 5, Deleted: []int64{1, 2}}}

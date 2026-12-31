@@ -1015,6 +1015,12 @@ def page(run, before=None):
         out += ["**The writes: how many orders there were when the timing began, and the longest waits.** Each database had already written for as long as it took to warm up, and a "
                 "faster one also writes more while it's timed. So the writes are drawn in the same way for all, but the IDs, times and statuses differ, and so does the number of orders. A stop is a second or more in which no client got an answer. With one client, it only counts if it's ten times the usual wait.", "",
                 *table(["", *(name + when for when in ((" before", " now") if before else ("",)) for name in ("orders", "slowest", "stops"))], waits)]
+    ends = [(w, n) for w in asked if any(m.get("to_delete") for m in run["results"] if m["workload"] == w) for n in counts]
+    if ends:
+        left = lambda m: "–" if m is None else "{:,} of {:,}".format(*m["to_delete"]) if m.get("to_delete") else "nobody counted"
+        out += ["**Orders left to delete when each timing ended.** Each of these can only delete a set number of orders. To leave enough for the timing, warming up ends once "
+                "`mixed` has deleted half of them, or `delete_order` a quarter. That rule is the same for every database.", "",
+                *table(["", *dbs], [[f"{w}, {n}", *(left(new.get((db, w, n))) for db in dbs)] for w, n in ends])]
     loads = [(f"{db}{when}", r["databases"][db]["load"]) for db in dbs for when, r in ((" before", before), (" now" if before else "", run)) if r and (r["databases"].get(db) or {}).get("load")]
     if loads:
         out += ["**Loading.** Other programs may have been busy, so this is only a rough guide.", "",

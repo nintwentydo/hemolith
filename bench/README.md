@@ -134,7 +134,8 @@ queueing that a busy app would see**. A slow moment also gets fewer requests, wh
 - **Warmed up.** Before any timing, each workload runs with 32 clients until requests stop getting cheaper. We compare the processor time and the disk
   reads for each request. Settling ends when none of the last three stretches beats the best one before them by more than 5%. Speed alone isn't enough: when other
   programs were using the cores, a cold Neo4j looked level too. A stretch is at least 5 seconds, and longer if the database isn't getting much
-  processor time. It gets up to 4 minutes in all, and `delete_order` stops once a quarter of the orders are gone. If requests were still getting cheaper
+  processor time. It gets up to 4 minutes in all, and it ends sooner if there wouldn't be enough orders left to time: once `delete_order` has
+  deleted a quarter of them, or `mixed` half of those that it may delete. The page says how many were left when each timing ended. If requests were still getting cheaper
   at the end, the result says so.
 - **Stops are shown.** When no client gets an answer for a second or more, the results say when, for how long, and how busy the disk was. An average
   would hide it. With one client, a wait only counts if it's ten times the usual one, because a slow question takes as long every time.
