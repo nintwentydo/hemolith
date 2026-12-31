@@ -1356,12 +1356,11 @@ priv fn tidy_during_a_flush_that_fails(pages: u64, mix: u64) needs { std.sys.Fs,
 }
 
 /// A tidy-up flushes its pages, and a save makes the data file longer meanwhile. The flush says nothing about the new length, so the root
-/// can't count on it. The power goes at write or flush `at` after that. True if there were that many.
-priv fn save_during_a_tidy_up(at: u64, mix: u64) -> bool needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
+/// can't count on it. The power goes at write or flush `at` after that. The first is the root, and the second makes it safe.
+priv fn save_during_a_tidy_up(at: u64, mix: u64) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, hemolith.run.ChangeError, hemolith.run.ReadError, Wrong } {
     provide { DiskState, DiskFs, At(MORNING), Drawn(mix) } {
         make_it()?
         let heard = Heard.TooOld
-        let had_power = false
         {
             let db = open("/db", small())?
             defer db.close()
@@ -1382,14 +1381,14 @@ priv fn save_during_a_tidy_up(at: u64, mix: u64) -> bool needs { std.sys.Fs, std
                 let _ = std.tasks.Task.join_ok(move tidy)
             }
             if !is_ready { fail wrong("the save didn't make the file longer during the flush, so this showed nothing") }
-            had_power = Disk.done().edges < at
+            if Disk.done().edges < at { fail wrong("the power never went, so this showed nothing") }
         }
         Disk.cut(mix)
         after_both(heard)?
-        !had_power
     }
 }
 
+@timeout(ms: 60_000)
 test "power: a tidy-up doesn't trust its flush after somebody else's failed" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
         let pages = pages_to_tidy() catch { Wrong { why } => { say_wrong("before anything fails", why); 0 }, e => fail e }
@@ -1399,12 +1398,14 @@ test "power: a tidy-up doesn't trust its flush after somebody else's failed" {
     }
 }
 
+@timeout(ms: 60_000)
 test "power: a root doesn't count on a length that came after its flush began" {
     provide { std.sys.MemFs, std.tasks.PoolTasks } {
-        for mix in 0..16u64 {
-            let at: u64 = 1
-            while save_during_a_tidy_up(at, mix) catch { Wrong { why } => { say_wrong("write or flush $at, mix $mix", why); false }, e => fail e } { at += 1 }
-            assert at > 4
+        for at in 1..4u64 {
+            // The last five leave a whole root in a file with its old length, if the root is wrong. Few others do.
+            for mix in [0u64, 1, 3, 11, 13, 19, 27, 35] {
+                save_during_a_tidy_up(at, mix) catch { Wrong { why } => say_wrong("write or flush $at, mix $mix", why), e => fail e }
+            }
         }
     }
 }
