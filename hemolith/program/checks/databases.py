@@ -802,6 +802,21 @@ def removal_in_doubt(program):
         time.sleep(2)
         check(" stays" not in server.log(), f"the files of a database that never came to be are still there: {server.odd_lines()[-3:]}")
         check(server.stop() == 0, "it didn't stop")
+    # Setup shows a password only once it's saved. If nobody knows whether it was, following the advice has to end with an admin.
+    unsure = 0
+    for works in range(20):
+        with Real(program, (), plug=True) as server:
+            data = server.folder / "new"
+            server.fail_flush("/users/", always=100, after=works)
+            env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
+            ran = subprocess.run([server.program, "setup", data, "ann"], env=env, capture_output=True, text=True, timeout=60)
+            if ran.returncode == 0:
+                break
+            check(not ran.stdout, f"setup failed and showed a password: {ran.stderr}")
+            unsure += "nobody knows" in ran.stderr
+            again = server.command("setup", data, "bea" if "another name" in ran.stderr else "ann", works=False)
+            check(again.returncode == 0 and again.stdout.strip(), f"setup said {ran.stderr!r}, and then {again.stderr!r}")
+    check(ran.returncode == 0 and unsure > 0, f"setup was in doubt {unsure} times, and at last it ended with {ran.returncode}")
     # The commands have to say it too, wherever in their work the disk stops working.
     for action, name, done in (("remove-database", "shop", "Removed"), ("create-database", "new", "Made")):
         unsure = 0
