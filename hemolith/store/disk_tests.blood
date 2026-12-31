@@ -1,0 +1,412 @@
+/// A pretend disk for the other tests. It's the log's one, with folders added: files can be made, removed, renamed and locked.
+///
+/// Blood's own simulator can only cut a write short. A real disk can also land a later piece without an earlier one, so this one
+/// keeps every write since the last flush in 512-byte pieces, and a power cut keeps any mix of them. A file can also go back to a size
+/// it had before, unless a `.Stable` flush came after. It can fail any one write, flush or read, and fill up at any size.
+namespace hemolith.store
+
+priv const PIECE: u64 = 512
+/// Which operation goes wrong, counting from 1. 0 is none.
+@derive(Copy)
+priv struct Faults {
+    /// The power goes during this write or flush, and nothing works after it.
+    priv power: u64 = 0,
+    priv write: u64 = 0,
+    /// This write only lands halfway before it fails.
+    priv short: u64 = 0,
+    priv flush: u64 = 0,
+    priv read: u64 = 0,
+    /// The read that goes wrong only stops halfway, without an error, as it does when a file has got shorter.
+    priv read_stops: bool = false,
+    /// Asking how long a file is fails.
+    priv size: bool = false,
+    /// Making a file shorter fails.
+    priv truncate: bool = false,
+    /// Every read, write and flush of the data file goes wrong from this many writes and flushes on.
+    priv dies: u64 = 0,
+    /// The most bytes all the files can have together. 0 is no limit.
+    priv room: u64 = 0,
+    /// After a flush fails, reads still show what it didn't save, as Linux does. Otherwise they show the old bytes.
+    priv shows_lost: bool = false,
+    /// The write or flush that fails says the disk is full. A flush can say that too, on a disk that promises more than it has.
+    priv says_full: bool = false,
+    /// `room` is a quota, so running out of it has its own error.
+    priv quota: bool = false,
+    /// This flush stops partway until `Drive.let_go`.
+    priv hold: u64 = 0,
+    /// This flush does its work, and then waits for `Drive.let_go` before it says so.
+    priv hold_done: u64 = 0,
+    /// This write waits for `Drive.let_go` before it does anything.
+    priv hold_write: u64 = 0,
+    /// This read waits for `Drive.let_go` before it does anything.
+    priv hold_read: u64 = 0,
+    /// Every flush takes a while, as real ones do, so that callers pile up behind it.
+    priv slow: bool = false,
+}
+
+@derive(Copy)
+priv struct Counts {
+    priv edges: u64 = 0,
+    priv writes: u64 = 0,
+    priv flushes: u64 = 0,
+    /// How many of those flushes were `.Stable`.
+    priv stable: u64 = 0,
+    /// How many were of the data file.
+    priv data: u64 = 0,
+    priv reads: u64 = 0,
+}
+
+priv struct Going { priv at: u64, priv bytes: Vec<u8> }
+
+/// `now` is what reads show and `safe` is what's flushed. `going` is every write in between, oldest first. `sizes` is every size the
+/// file has had since the last `.Stable` flush, and what it was then.
+/// `locked` is whichever open copy of the file has the lock, or 0.
+priv struct DiskFile { priv locked: u64, priv now: Vec<u8>, priv safe: Vec<u8>, priv going: Vec<Going>, priv sizes: Vec<u64> }
+
+/// A name in the folder, and which file it is.
+priv struct Name { priv name: str, priv file: u64 }
+
+/// `folders` is what the folder has held since it was last flushed, oldest first. After a power cut it's any one of those, because
+/// Linux's disk formats keep the order of such changes.
+priv struct DiskState { priv alone: bool, priv opened: u64, priv files: Vec<DiskFile>, priv folders: Vec<Vec<Name>>, priv faults: Faults, priv counts: Counts }
+
+priv shareable service Drive {
+    fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError }
+    fn exists(path: str) -> bool
+    fn remove(path: str) fails { std.sys.IoError }
+    fn rename(from: str, to: str) fails { std.sys.IoError }
+    fn flush_folder() fails { std.sys.IoError }
+    /// False if it's locked already.
+    fn lock(fd: u64) -> bool
+    /// Closing a file lets go of its lock, if this copy has it.
+    fn unlock(fd: u64)
+    /// The program died, so nothing is locked any more.
+    fn all_let_go()
+    /// Which file has this name.
+    fn find(name: str) -> u64
+    fn size(file: u64) -> u64
+    fn can_tell_size() -> bool
+    fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError }
+    fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError }
+    fn truncate(file: u64, len: u64) fails { std.sys.IoError }
+    fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError }
+    /// Starts counting again from 0.
+    fn set_faults(f: Faults)
+    /// While one thread does everybody's work, a disk that says it's full only fails. The store would wait for a tidy-up, and nobody
+    /// else is there to finish it. A test with real threads does that one.
+    fn set_alone(alone: bool)
+    fn counts() -> Counts
+    /// The power goes, then comes back. The seed picks which unflushed pieces landed.
+    fn cut(seed: u64)
+    /// What reads show, or only what's flushed, at the shortest the file could be.
+    fn bytes(file: u64, flushed: bool) -> Vec<u8>
+    /// What's flushed in every file at the same moment.
+    fn flushed() -> Vec<Vec<u8>>
+    /// Waits until the held flush, write or read has begun, then lets it finish. A test can only hold one.
+    fn wait_for_hold()
+    fn let_go()
+    fn replace(file: u64, bytes: [u8])
+}
+
+priv fn stir(n: u64) -> u64 {
+    let x = (n % 1_000_003 * 48271 + 11) % 2147483647
+    (x * 48271 + 11) % 2147483647
+}
+
+priv fn paste(mut v: Vec<u8>, at: u64, bytes: [u8]) {
+    if v.len() < at + bytes.len { v.append_move(Vec.filled<u8>(at + bytes.len - v.len(), 0)) }
+    v.copy_from_slice(at, bytes, 0, bytes.len)
+}
+
+/// Whether one unflushed piece landed. Some seeds keep all, none, only one or all but one of them.
+priv fn lands(seed: u64, n: u64, pieces: u64) -> bool {
+    match seed % 8 {
+        0 => false,
+        1 => true,
+        2 => n == stir(seed) % pieces,
+        3 => n != stir(seed) % pieces,
+        4 => stir(seed * 31 + n) % 8 == 0,
+        5 => stir(seed * 31 + n) % 8 != 0,
+        _ => stir(seed * 31 + n) % 2 == 0,
+    }
+}
+
+/// What's sure to be there after a power cut.
+priv fn sure(f: DiskFile) -> Vec<u8> {
+    let least = f.safe.len()
+    for size in f.sizes { least = std.num.min(least, size) }
+    f.safe.slice(0, least)
+}
+
+/// A flush fails, and only some of the pieces reach the disk. None of them make the file longer, because that's a change of its own.
+priv fn land_some(mut f: DiskFile, seed: u64) {
+    let pieces: u64 = 0
+    for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
+    let n: u64 = 0
+    let landed = std.mem.take(mut f.safe)
+    let size = landed.len()
+    for g in f.going {
+        let at: u64 = 0
+        while at < g.bytes.len() {
+            let to = std.num.min(at + PIECE, g.bytes.len())
+            if g.at + to <= size && lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            at = to
+            n += 1
+        }
+    }
+    f.safe = landed
+}
+
+/// The size a file has after a power cut.
+priv fn size_after(sizes: [u64], seed: u64) -> u64 {
+    match seed % 8 { 0 => sizes[0], 1 => sizes[sizes.len - 1], _ => sizes[stir(seed * 17) % sizes.len] }
+}
+
+priv fn cut_file(mut f: DiskFile, seed: u64) {
+    let pieces: u64 = 0
+    for g in f.going { pieces += (g.bytes.len() + PIECE - 1) / PIECE }
+    let n: u64 = 0
+    let landed = f.safe.clone()
+    for g in f.going {
+        let at: u64 = 0
+        while at < g.bytes.len() {
+            let to = std.num.min(at + PIECE, g.bytes.len())
+            if lands(seed, n, pieces) { paste(mut landed, g.at + at, g.bytes.view_of()[at..to]) }
+            at = to
+            n += 1
+        }
+    }
+    let size = size_after(f.sizes.view_of(), seed)
+    landed.truncate(size)
+    if landed.len() < size { landed.append_move(Vec.filled<u8>(size - landed.len(), 0)) }
+    f.now = landed.clone()
+    f.safe = landed
+    f.going.clear()
+    f.sizes = [size]
+}
+
+priv fn broken(why: str) -> std.sys.IoError { std.sys.io(.Other { code: 5 }, why) }
+
+/// What a full disk says, or a quota that has run out.
+priv fn out_of_room(quota: bool, why: str) -> std.sys.IoError { std.sys.io(.Other { code: if quota { EDQUOT } else { std.os.ENOSPC } }, why) }
+
+/// What the operation that a test chose to fail says.
+priv fn chosen(f: Faults, why: str) -> std.sys.IoError { if f.says_full { out_of_room(f.quota, why) } else { broken(why) } }
+
+priv fn blank_disk() -> DiskState { DiskState { alone: false, opened: 0, files: Vec.new<DiskFile>(), folders: [Vec.new<Name>()], faults: Faults {}, counts: Counts {} } }
+
+priv fn blank_file() -> DiskFile { DiskFile { locked: 0, now: Vec.new<u8>(), safe: Vec.new<u8>(), going: Vec.new<Going>(), sizes: [0] } }
+
+priv fn leaf(path: str) -> str { if path.starts_with("/db/") { path[4..path.len()].clone() } else { path.clone() } }
+
+priv fn found(d: DiskState, path: str) -> Option<u64> {
+    let folder = d.folders[d.folders.len() - 1]
+    let name = leaf(path)
+    match folder.find_index({ n => n.name == name }) { .Some(i) => .Some(folder[i].file), .None => .None }
+}
+
+/// The folder as it is, without `name`.
+priv fn others(d: DiskState, path: str) -> Vec<Name> {
+    let name = leaf(path)
+    [Name { name: n.name.clone(), file: n.file } for n in d.folders[d.folders.len() - 1] if n.name != name]
+}
+
+/// Counts something that changes the disk. False once the power has gone.
+priv fn edge(mut d: DiskState) -> bool {
+    d.counts.edges += 1
+    d.faults.power == 0 || d.counts.edges < d.faults.power
+}
+
+priv layer DriveState(): Drive {
+    let disk: std.sync.Shared<std.sync.Mutex<DiskState>> = std.sync.Shared.new_mutex<DiskState>(blank_disk())
+    let begun: std.sync.Latch = std.sync.Latch.new(1)
+    let gone: std.sync.Latch = std.sync.Latch.new(1)
+
+    fn open(path: str, make: bool, fresh: bool) -> i32 fails { std.sys.IoError } {
+        let got: Option<u64> = std.sync.Shared.with_mutex(disk) { mut d =>
+            let there = found(d, path)
+            if there.is_some() || !make { if fresh { Option<u64>.None } else { there } }
+            else if !edge(mut d) { .None }
+            else {
+                let folder = others(d, path)
+                folder.push(Name { name: leaf(path), file: d.files.len() })
+                d.files.push(blank_file())
+                d.folders.push(folder)
+                .Some(d.files.len() - 1)
+            }
+        }
+        let .Some(file) = got else { fail std.sys.io(if fresh { .Exists } else { .NotFound }, path) }
+        let copy = std.sync.Shared.with_mutex(disk) { mut d => d.opened += 1; d.opened }
+        1000 + (copy * MOST_FILES + file).to_i32()
+    }
+    fn exists(path: str) -> bool { std.sync.Shared.with_mutex(disk) { mut d => found(d, path).is_some() } }
+    fn find(name: str) -> u64 { (std.sync.Shared.with_mutex(disk) { mut d => found(d, name) }) ?? std.u64.MAX }
+    fn remove(path: str) fails { std.sys.IoError } {
+        let ok = std.sync.Shared.with_mutex(disk) { mut d =>
+            if found(d, path).is_none() || !edge(mut d) { false } else { let folder = others(d, path); d.folders.push(folder); true }
+        }
+        if !ok { fail broken("remove") }
+    }
+    fn rename(from: str, to: str) fails { std.sys.IoError } {
+        let ok = std.sync.Shared.with_mutex(disk) { mut d =>
+            if found(d, from) is .Some(file) && edge(mut d) {
+                let folder = [Name { name: n.name.clone(), file: n.file } for n in others(d, from) if n.name != leaf(to)]
+                folder.push(Name { name: leaf(to), file })
+                d.folders.push(folder)
+                true
+            } else { false }
+        }
+        if !ok { fail broken("rename") }
+    }
+    fn flush_folder() fails { std.sys.IoError } {
+        let ok = std.sync.Shared.with_mutex(disk) { mut d =>
+            if edge(mut d) { let last = d.folders.pop() ?? Vec.new<Name>(); d.folders = [last]; true } else { false }
+        }
+        if !ok { fail broken("flush of the folder") }
+    }
+    fn lock(fd: u64) -> bool { std.sync.Shared.with_mutex(disk) { mut d => let ok = d.files[fd % MOST_FILES].locked == 0; if ok { d.files[fd % MOST_FILES].locked = fd }; ok } }
+    fn all_let_go() { std.sync.Shared.with_mutex(disk) { mut d => for f in mut d.files { f.locked = 0 } } }
+    fn unlock(fd: u64) { std.sync.Shared.with_mutex(disk) { mut d => if d.files[fd % MOST_FILES].locked == fd { d.files[fd % MOST_FILES].locked = 0 } } }
+    fn size(file: u64) -> u64 { std.sync.Shared.with_mutex(disk) { mut d => d.files[file].now.len() } }
+    fn can_tell_size() -> bool { std.sync.Shared.with_mutex(disk) { mut d => !d.faults.size } }
+    fn read_at(file: u64, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } {
+        let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.reads + 1 == d.faults.hold_read; if held { d.faults.hold_read = 0 }; held }
+        if held { begun.count_down(); gone.wait() }
+        let part: Option<Vec<u8>> = std.sync.Shared.with_mutex(disk) { mut d =>
+            d.counts.reads += 1
+            let size = d.files[file].now.len()
+            let hit = d.counts.reads == d.faults.read || dying(d, file)
+            let most = if hit { len / 2 } else { len }
+            if hit && !d.faults.read_stops { .None }
+            else if at >= size { .Some(Vec.new<u8>()) }
+            else { .Some(d.files[file].now.view_of()[at..std.num.min(size, at + most)].to_vec()) }
+        }
+        let .Some(p) = part else { fail broken("read") }
+        into.push_bytes(p.view_of())
+        p.len()
+    }
+    fn write_at(file: u64, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let held = std.sync.Shared.with_mutex(disk) { mut d => let held = d.counts.writes + 1 == d.faults.hold_write; if held { d.faults.hold_write = 0 }; held }
+        if held { begun.count_down(); gone.wait() }
+        let wrote: Result<u64, std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
+            d.counts.edges += 1
+            d.counts.writes += 1
+            let f = d.faults
+            let others: u64 = 0
+            for i in 0u64..d.files.len() { if i != file { others += d.files[i].now.len() } }
+            // A full disk takes what fits, then fails.
+            let fits = f.room == 0 || others + std.num.max(at + bytes.len, d.files[file].now.len()) <= f.room
+            let most = if fits { bytes.len } else if f.room > others + at { f.room - others - at } else { 0 }
+            let dead = f.power != 0 && d.counts.edges > f.power
+            let bad = d.counts.writes == f.write || dying(d, file)
+            let take = if dead || bad { 0 } else if d.counts.writes == f.short { bytes.len / 2 } else { most }
+            if take > 0 {
+                paste(mut d.files[file].now, at, bytes[0..take])
+                d.files[file].going.push(Going { at, bytes: bytes[0..take].to_vec() })
+                note_size(mut d.files[file])
+            }
+            if dead || d.counts.edges == f.power { .Err(broken("write")) }
+            else if bad || d.counts.writes == f.short { .Err(if d.alone { broken("write") } else { chosen(f, "write") }) }
+            else if !fits { .Err(out_of_room(f.quota, "write")) }
+            else { .Ok(take) }
+        }
+        match move wrote { .Ok(n) => n, .Err(e) => fail e }
+    }
+    fn truncate(file: u64, len: u64) fails { std.sys.IoError } {
+        let refused = std.sync.Shared.with_mutex(disk) { mut d => d.faults.truncate }
+        if refused { fail broken("truncate") }
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            // Nothing beyond `len` was ever flushed, so the shorter file can't lose anything that was.
+            d.files[file].now.truncate(len)
+            note_size(mut d.files[file])
+            for g in mut d.files[file].going { if g.at + g.bytes.len() > len { g.bytes.truncate(if len > g.at { len - g.at } else { 0 }) } }
+        }
+    }
+    fn flush(file: u64, how: std.os.SyncMode) fails { std.sys.IoError } {
+        let (held, held_after, slow) = std.sync.Shared.with_mutex(disk) { mut d =>
+            // It isn't counted until it's done, and only one can be held.
+            let held = d.counts.flushes + 1 == d.faults.hold
+            if held { d.faults.hold = 0 }
+            let held_after = d.counts.flushes + 1 == d.faults.hold_done
+            if held_after { d.faults.hold_done = 0 }
+            (held, held_after, d.faults.slow)
+        }
+        if held { begun.count_down(); gone.wait() }
+        if slow { for i in 0u64..40_000 { let _ = i.black_box() } }
+        let failed: Option<std.sys.IoError> = std.sync.Shared.with_mutex(disk) { mut d =>
+            d.counts.edges += 1
+            d.counts.flushes += 1
+            if how is .Stable { d.counts.stable += 1 }
+            if file == 1 { d.counts.data += 1 }
+            let f = d.faults
+            if f.power != 0 && d.counts.edges >= f.power { .Some(broken("flush")) }
+            else if d.counts.flushes == f.flush || dying(d, file) {
+                // Some of it may have landed all the same, and the rest is never saved, whatever reads show.
+                land_some(mut d.files[file], d.counts.edges * 7 + file)
+                if !f.shows_lost { d.files[file].now = d.files[file].safe.clone(); note_size(mut d.files[file]) }
+                d.files[file].going.clear()
+                .Some(chosen(f, "flush"))
+            } else {
+                let landed = std.mem.take(mut d.files[file].safe)
+                for g in d.files[file].going { paste(mut landed, g.at, g.bytes.view_of()) }
+                d.files[file].safe = landed
+                d.files[file].going.clear()
+                // If a flush failed while the file grew, reads still show the longer file, and flushing again doesn't make that true.
+                if how is .Stable { d.files[file].sizes = [d.files[file].safe.len()] }
+                .None
+            }
+        }
+        if held_after { begun.count_down(); gone.wait() }
+        if failed is .Some(e) { fail e.clone() }
+    }
+    fn set_faults(f: Faults) { std.sync.Shared.with_mutex(disk) { mut d => d.faults = f; d.counts = Counts {} } }
+    fn set_alone(alone: bool) { std.sync.Shared.with_mutex(disk) { mut d => d.alone = alone } }
+    fn counts() -> Counts { std.sync.Shared.with_mutex(disk) { mut d => d.counts } }
+    fn cut(seed: u64) {
+        std.sync.Shared.with_mutex(disk) { mut d =>
+            for i in 0u64..d.files.len() { cut_file(mut d.files[i], seed + i * 8 * 977); d.files[i].locked = 0 }
+            let last = d.folders.swap_remove(match seed % 8 { 0 => 0, 1 => d.folders.len() - 1, _ => stir(seed * 13) % d.folders.len() }) ?? Vec.new<Name>()
+            d.folders = [last]
+            d.faults = Faults {}
+            d.counts = Counts {}
+        }
+    }
+    fn bytes(file: u64, flushed: bool) -> Vec<u8> { std.sync.Shared.with_mutex(disk) { mut d => if flushed { sure(d.files[file]) } else { d.files[file].now.clone() } } }
+    fn flushed() -> Vec<Vec<u8>> { std.sync.Shared.with_mutex(disk) { mut d => [sure(f) for f in d.files] } }
+    fn wait_for_hold() { begun.wait() }
+    fn let_go() { gone.count_down() }
+    fn replace(file: u64, bytes: [u8]) {
+        std.sync.Shared.with_mutex(disk) { mut d => d.files[file] = DiskFile { locked: 0, now: bytes.to_vec(), safe: bytes.to_vec(), going: Vec.new<Going>(), sizes: [bytes.len] } }
+    }
+}
+
+priv fn note_size(mut f: DiskFile) {
+    let size = f.now.len()
+    if f.sizes[f.sizes.len() - 1] != size { f.sizes.push(size) }
+}
+
+/// Whether the data file has had enough. It's always the first file that was made after the lock.
+priv fn dying(d: DiskState, file: u64) -> bool { d.faults.dies != 0 && file == 1 && d.counts.edges >= d.faults.dies }
+
+/// Each time a file is opened it gets its own number, which also says which file it is.
+priv const MOST_FILES: u64 = 64
+priv fn number_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+priv fn slot_of(fd: std.os.Fd) -> u64 { number_of(fd) % MOST_FILES }
+
+/// The store's own file calls, answered by the pretend disk.
+priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Drive.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
+    fn exists(path: str) -> bool fails { std.sys.IoError } { Drive.exists(path) }
+    fn remove(path: str) fails { std.sys.IoError } { Drive.remove(path)? }
+    fn rename(from: str, to: str) fails { std.sys.IoError } { Drive.rename(from, to)? }
+    fn make_dir_all(path: str) fails { std.sys.IoError } { let _ = path }
+    fn lock(fd: std.os.Fd, how: std.os.FlockMode) fails { std.sys.IoError } { let _ = how; if !Drive.lock(number_of(fd)) { fail std.sys.io(.WouldBlock, "lock") } }
+    fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { if !Drive.can_tell_size() { fail broken("size") }; Drive.size(slot_of(fd)) }
+    fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { Drive.read_at(slot_of(fd), at, len, mut into)? }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { Drive.write_at(slot_of(fd), at, bytes)? }
+    fn truncate(fd: std.os.Fd, len: u64) fails { std.sys.IoError } { Drive.truncate(slot_of(fd), len)? }
+    fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } { Drive.flush(slot_of(fd), how)? }
+    fn sync_dir_os(dir: std.path.OsPath) fails { std.sys.IoError } { let _ = dir; Drive.flush_folder()? }
+    fn close(move fd: std.os.Fd) fails { std.sys.IoError } { Drive.unlock(number_of(fd)); let _ = std.os.into_raw(move fd) }
+    ..
+}
