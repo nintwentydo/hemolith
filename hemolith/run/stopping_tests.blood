@@ -368,6 +368,44 @@ test "a write that's cut short while it's checked isn't on record, so sending it
     }
 }
 
+test "a refusal that's cut short while it waits to be kept isn't on record, and says that an earlier copy may have worked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_refusals(watch)?
+    }
+}
+
+priv fn cut_refusals(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        // One is refused by the check, and the other once it has run and been undone.
+        for (text, code, mend) in [("insert into Shop set name = 'North', size = 1", "unknown_field", "alter table Shop add column size int optional; delete from Shop where true"), ("insert into Shop set name = 'North'", "unique_clash", "delete from Shop where true")] {
+            for (what, cut) in [(CutShort.Stopped, "stopped"), (.OutOfTime, "time_limit")] {
+                for is_kept in [false, true] {
+                    let store = store_with("create table Shop (name text unique); insert into Shop set name = 'North'")?
+                    defer MemoryStore.release(move store)
+                    reset_watch(watch)
+                    // Left alone, the refusal is on record.
+                    if is_kept { assert send_cut(store, watch, text, .Some(test_key(1, 1))) == code }
+                    reset_watch(watch)
+                    cut_short_at(watch, .KeepRefusal, 1, what)
+                    let said = send_cut(store, watch, text, .Some(test_key(1, 1)))
+                    // Once it's on record, a write that ran would have found it before it got here. The check doesn't look.
+                    let wanted = if is_kept && code == "unique_clash" { code.clone() } else { "not this time: $cut" }
+                    if said != wanted { dbg("$text, $what: $said, not $wanted") }
+                    assert said == wanted
+                    assert say(store, mend, Params.new(), anything).starts_with("changed 1")
+                    for _ in 0..2 {
+                        reset_watch(watch)
+                        assert send_cut(store, watch, text, .Some(test_key(1, 1))) == (if is_kept { code.clone() } else { "changed 1" })
+                    }
+                    assert say(store, "select count(*) as n from Shop", Params.new(), anything) == "changed 0 n | ${if is_kept { "0" } else { "1" }}"
+                }
+            }
+        }
+    }
+}
+
 /// Every spot has a way to every other, so there are far more routes than anyone could walk.
 priv fn tangle() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let store = store_with("create table Spot (n int); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b)")?

@@ -42,7 +42,7 @@ priv layer ToyTables: Rows, Changes {
     fn restructure(_next: hemolith.schema.Schema, _steps: [hemolith.schema.Step], _cutoff: Cutoff) fails { ChangeError } { }
     fn earlier(_write: WriteKey) -> Earlier fails { ChangeError } { .New }
     fn finish(_reply: Option<SavedReply>, _cutoff: Cutoff) fails { ChangeError } { }
-    fn keep_refusal(_reply: SavedReply) -> Earlier fails { ChangeError } { .New }
+    fn keep_refusal(_reply: SavedReply, _cutoff: Cutoff) -> Earlier fails { ChangeError } { .New }
     fn undo() { std.sync.Shared.with_mutex<Toy, ()>(toy) { mut t => t.rows.clear() } }
     fn settle() fails { ChangeError } { }
 }

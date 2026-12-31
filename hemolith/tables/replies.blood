@@ -97,11 +97,11 @@ fn forget_oldest(m: Here) { m.s.db.common.with { mut c => if c.len() > 0 { c[0].
 
 /// Saves the reply to a write that was refused, in a write of its own. If another copy got there first, this gives what it left.
 ///
-/// Whatever it gives back is safe by then.
-fn save_refusal(m: Here, mut d: Desk, r: hemolith.run.SavedReply) -> hemolith.run.Earlier needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
+/// Whatever it gives back is safe by then. `cutoff` only counts until it has its turn. From there on, this is quick.
+fn save_refusal(m: Here, mut d: Desk, r: hemolith.run.SavedReply, cutoff: hemolith.run.Cutoff) -> hemolith.run.Earlier needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if d.phase is .Open | .Failed { fail refused("already_begun", 0) }
     if r.reply.len() > hemolith.run.MAX_REPLY_BYTES { fail refused("reply_too_long", r.reply.len()) }
-    let w = m.s.inner.begin() catch { e => fail store_refusal(e) }
+    let w = take_turn(m, mut d, cutoff)?
     d.common = m.s.db.common.with { mut c => std.mem.take(mut c) }
     d.trees.write.push_linear(move w)
     let saved = try {

@@ -8,6 +8,9 @@
                 hears that nobody knows. It never hears that nothing was changed, because then someone could make it twice.
   client left   The client goes while it works, so it isn't saved. Sent again, it happens, once.
   in the queue  A write runs out of time while it waits for another one, so it never began. Sent again, it happens, once.
+  a mistake that waits
+                The same for a write with a mistake in it, whose refusal waits to be kept. It ends in time and says that its time is up. By
+                then it isn't a mistake any more, so sent again it happens, once.
   stopped       The server is told to stop while it works, and starts again. Sent again, it has happened once, whether or not the
                 first one got to its end.
   cut short     The same, with a server that doesn't give it the time to end.
@@ -171,6 +174,38 @@ def in_the_queue(server):
     return f"{cut} ran out of time before they began"
 
 
+def a_mistake_that_waits(server):
+    c, other, cut = server.client(timeout=120), server.client(timeout=120), 0
+    # The second one can't even be read, so the engine keeps its refusal. The first is refused by whoever runs it.
+    for ms, table in ((30, "Soon30"), (60, "Soon60"), (90, None)):
+        before, id, got = times(c), uuid7(), []
+        query = f"insert into {table} set n = 1" if table else "insert into Queue sett n = 1"
+        slow = threading.Thread(target=lambda: got.append(other.send(body(SLOW, uuid7()))))
+        slow.start()
+        time.sleep(0.05)
+        began = time.monotonic()
+        status, answer = c.send(body(query, id, time_limit_ms=ms))
+        took, was_going = time.monotonic() - began, slow.is_alive()
+        slow.join()
+        need(got[0][0] == 200 and times(c) == before + 1, f"the slow write got {got[0]}")
+        error = json.loads(answer)["error"]
+        need(error["code"] == "out_of_time" or took * 1000 < ms + 50, f"it had {ms} ms, and heard {error['code']} after {took * 1000:.0f} ms")
+        if error["code"] == "out_of_time":
+            need(not error["settled"] and not error["maybe_done"] and "If you sent this write before, that one may have worked" in error["message"], f"waiting for {ms} ms, it got {status} {error}")
+            cut += was_going
+        if table:
+            c.ask(f"create table {table} (n int)")
+        for _ in range(2):
+            status, answer = c.send(body(query, id, time_limit_ms=100_000))
+            if table and error["code"] == "out_of_time":
+                need(status == 200, f"its refusal wasn't kept, and sent again it got {status} {answer[:300]}")
+            else:
+                need(status != 200 and json.loads(answer)["error"]["settled"], f"sent again, it got {status} {answer[:300]}")
+        need(not table or c.value(f"select count(*) as n from {table}") == (error["code"] == "out_of_time"), "it didn't happen once")
+    need(cut, "none ran out of time while it waited, so this shows nothing")
+    return f"{cut} ran out of time before they were kept"
+
+
 def cut_short(server):
     server.settings["stop_time_ms"] = 1
     server.stop()
@@ -255,7 +290,7 @@ def main():
         c = server.client(timeout=120)
         c.ask("create table Slow (k int, n int); create table Other (m int); create table Once (n int unique); create table Queue (n int); create table Many (n int)")
         c.ask(";".join(f"insert into Slow set k = {k}, n = 0; insert into Other set m = {k}" for k in range(ROWS)))
-        for name, check in (("out of time", out_of_time), ("before it ran", before_it_ran), ("client left", client_left), ("in the queue", in_the_queue), ("stopped", stopped), ("cut short", cut_short),
+        for name, check in (("out of time", out_of_time), ("before it ran", before_it_ran), ("client left", client_left), ("in the queue", in_the_queue), ("a mistake that waits", a_mistake_that_waits), ("stopped", stopped), ("cut short", cut_short),
                             ("refused", refused), ("never ran", never_ran), ("too old", too_old)):
             try:
                 print(f"{name}: {check(server)}", flush=True)

@@ -116,6 +116,35 @@ test "starting again: a write whose client leaves during a wait ends at the next
     }
 }
 
+test "a refusal whose time is up before it's kept isn't the write's answer, and says that an earlier copy may have worked" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small_options())?
+        let who = an_admin()?
+        let o = open_database("/db", 1, small_options())?
+        for (query, code, n) in [("insert into Thing set day = date 'soon'", "bad_date", 1u64), ("insert into Thing set n = 1", "unknown_table", 2)] {
+            let once = id_number(n)
+            let .Some(e) = asked_for(o, work(who, .Query, query, .Some(once), 0)) else { assert false; return }
+            if e.code != "out_of_time" { dbg("$query: ${e.code}, ${e.message}") }
+            assert e.code == "out_of_time" && !e.maybe_done() && !e.settled()
+            assert e.message.contains("This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID")
+            // With time, the same ID gets the refusal itself, and that's its answer from then on.
+            let first = answer_to(o, work(who, .Query, query, .Some(once), std.u64.MAX))
+            assert first.contains("\"code\":\"$code\"") && first.contains("\"settled\":true")
+            assert answer_to(o, work(who, .Query, query, .Some(once), std.u64.MAX)) == first
+        }
+        close_opened(move o)
+    }
+}
+
+/// The bytes that a request sends, if it doesn't fail.
+priv fn answer_to(o: Opened, w: hemolith.server.Work) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let answer = hemolith.wire.AnswerWriter.new()
+    match (try answer_request(o, Options {}, w, std.sync.Atomic.new(false), mut answer) { mut _ => .None }) {
+        .Ok(_) => std.text.from_utf8_lossy(answer.ready()).clone(),
+        .Err(e) => "failed: ${e.code}",
+    }
+}
+
 test "a refusal that can't be kept says what to do about an earlier copy" {
     for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
         let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))

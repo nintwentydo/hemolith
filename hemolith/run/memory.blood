@@ -365,9 +365,10 @@ pub layer Tables.InMemory(store: MemoryStore): Rows, Changes needs { std.sys.Clo
         r?
     }
 
-    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError } {
+    fn keep_refusal(reply: SavedReply, cutoff: Cutoff) -> Earlier fails { ChangeError } {
         if !is_ours { fail .Failed(mem_busy()) }
-        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_keep_refusal(mut s, reply) }
+        let seen = mem_look(cutoff)
+        let r = std.sync.Shared.with_mutex(store.state) { mut s => try mem_keep_refusal(mut s, reply, seen) }
         r?
     }
 
@@ -459,9 +460,10 @@ priv fn mem_structure(s: MemState, mut known: Structure) fails { ReadError } {
     if known.id != s.structure { known = Structure { id: s.structure, schema: s.schema.clone() } }
 }
 
-priv fn mem_keep_refusal(mut s: MemState, reply: SavedReply) -> Earlier fails { ChangeError } {
+priv fn mem_keep_refusal(mut s: MemState, reply: SavedReply, cutoff: MemCutoff) -> Earlier fails { ChangeError } {
     if s.phase is .Lost { fail .Failed(mem_fault("undo_failed", 0)) }
     if !(s.phase is .Idle) { fail .Failed(mem_fault("already_begun", 0)) }
+    mem_check_cutoff(cutoff)?
     let standing = mem_standing(s, reply.write)?
     if standing is .New {
         mem_check_reply(reply)?

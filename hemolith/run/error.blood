@@ -180,6 +180,17 @@ priv fn before_its_turn(e: Error) -> Error {
     refusal(e.kind, .None, "$why This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID to find out.")
 }
 
+/// What to say if a refusal had to give up before it had its turn to be kept, and `.None` if `why` is anything else.
+///
+/// **The refusal isn't the write's answer then, so don't send it.** Nobody has looked whether an earlier copy worked.
+pub fn gave_up_waiting(why: ChangeError) -> Option<Error> {
+    match why {
+        .Stopped => .Some(before_its_turn(was_stopped())),
+        .OutOfTime => .Some(before_its_turn(took_too_long())),
+        _ => .None,
+    }
+}
+
 /// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly
 /// every function in it can fail without carrying a big error around.
 @derive(Copy, Eq, Show)

@@ -764,10 +764,27 @@ priv fn give_the_turn_back(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.
             // If the turn were still taken, this would run out of time after a second.
             cut_at_look(w, 20, true)
             assert run_it(db, .Looks, .None, cutoff_of(w))? == "worked"
+            // The same for a refusal that was about to be kept. It isn't, so its ID is as good as new.
+            let key = write_key(0, if by_time { 1 } else { 2 }, 3)
+            cut_at_look(w, 2, by_time)
+            assert keep_no(key, cutoff_of(w)) == (if by_time { "out of time" } else { "stopped" })
+            cut_at_look(w, 20, true)
+            assert run_it(db, .Looks, .Some(key), cutoff_of(w))? == "worked"
+            // From there on nobody looks, so it's kept.
+            cut_at_look(w, 3, by_time)
+            assert keep_no(write_key(0, if by_time { 3 } else { 4 }, 3), cutoff_of(w)) == "Earlier.New"
             cut_at_look(w, 0, false)
             hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff {})?
             hemolith.run.Changes.undo()
         }
+    }
+}
+
+/// Keeps a refusal, and says how that went.
+priv fn keep_no(key: hemolith.run.WriteKey, cutoff: hemolith.run.Cutoff) -> str needs { hemolith.run.Changes } {
+    match (try hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key, reply: [8] }, cutoff)) {
+        .Ok(before) => "$before",
+        .Err(e) => outcome(.Err(e)),
     }
 }
 
@@ -778,13 +795,13 @@ test "stopping: a request that gives up once it has its turn hands it back, with
 priv fn with_give_the_turn_back(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.run.ReadError, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { give_the_turn_back(w)? } }
 
 /// One request in a session of its own, up to where it's told to give up. It says so in `answered`.
-priv fn wait_and_give_up(db: Database, w: Watch, key: hemolith.run.WriteKey, answered: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+priv fn wait_and_give_up(db: Database, w: Watch, key: hemolith.run.WriteKey, is_refusal: bool, answered: std.sync.Atomic<u64>) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
     let s = db.open_session()?
     defer s.close()
     let m = s.start()?
     defer m.close()
     provide { Tables.Stored(m) } {
-        let said = outcome(try do_it(.Works, .Some(key), cutoff_of(w)))
+        let said = if is_refusal { keep_no(key, cutoff_of(w)) } else { outcome(try do_it(.Works, .Some(key), cutoff_of(w))) }
         answered.store(1, .Release)
         hemolith.run.Changes.settle()?
         said
@@ -801,22 +818,22 @@ priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     defer s.close()
     let m = s.start()?
     defer m.close()
-    let key = write_key(0, 1, 3)
+    let (key, refused) = (write_key(0, 1, 3), write_key(0, 2, 3))
     provide { Tables.Stored(m) } {
         begin_now()?
         let _ = put_row(m.schema(), "P", 90, [("name", .Text("first"))])?
-        for by_time in [false, true] {
+        for (by_time, is_refusal) in [(false, false), (true, false), (false, true), (true, true)] {
             for nth in 1u64..=4 {
                 cut_at_look(w, nth, by_time)
                 let answered = std.sync.Atomic.new<u64>(0)
                 let said = "nothing"
                 scope {
-                    let waiter = fork { wait_and_give_up(db, w, key, answered) ?? "it didn't get as far as asking" }
+                    let waiter = fork { wait_and_give_up(db, w, if is_refusal { refused } else { key }, is_refusal, answered) ?? "it didn't get as far as asking" }
                     // If it never gave up, this gives it a turn, so that the test fails and doesn't wait for ever.
                     if !wait_for(answered) { hemolith.run.Changes.undo() }
                     said = std.tasks.Task.join_ok(move waiter)
                 }
-                if said != (if by_time { "out of time" } else { "stopped" }) { let _ = dbg("cut at look $nth, by time: $by_time, it heard $said") }
+                if said != (if by_time { "out of time" } else { "stopped" }) { let _ = dbg("cut at look $nth, by time: $by_time, a refusal: $is_refusal, it heard $said") }
                 assert said == (if by_time { "out of time" } else { "stopped" })
                 assert count_in(w.looks) == (if by_time { nth } else { nth - 1 })
             }
@@ -826,6 +843,8 @@ priv fn give_up_waiting(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Ran
     }
     check_database(db)?
     assert run_it(db, .Works, .Some(key), hemolith.run.Cutoff {})? == "worked"
+    // The refusal was never kept, so nothing knows its ID.
+    assert run_it(db, .Looks, .Some(refused), hemolith.run.Cutoff {})? == "worked"
     check_database(db)?
 }
 
@@ -836,7 +855,7 @@ test "stopping: a request that's waiting for its turn can be cut short, and star
 priv fn with_give_up_waiting(w: Watch) needs { std.sys.Random, std.tasks.Tasks, std.sys.Fs } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { give_up_waiting(w)? } }
 
 /// Asks for a turn on a real clock, and runs out of time after `wait_ms`, or never if that's 0. Gives what it heard, and how many milliseconds after `until` or after the flag went up it heard it.
-priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>, wait_ms: u64) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
+priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: std.sync.Atomic<u64>, answered: std.sync.Atomic<u64>, wait_ms: u64, is_refusal: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ReadError } {
     let s = db.open_session()?
     defer s.close()
     let m = s.start()?
@@ -846,7 +865,8 @@ priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: 
     provide { Tables.Stored(m) } {
         let known = hemolith.run.Structure.unknown()
         hemolith.run.Rows.structure(mut known)?
-        let said = outcome(try hemolith.run.Changes.begin(known.id, hemolith.run.Cutoff { until, stop: .Some(stop) }))
+        let cutoff = hemolith.run.Cutoff { until, stop: .Some(stop) }
+        let said = if is_refusal { keep_no(write_key(0, 1, 3), cutoff) } else { outcome(try hemolith.run.Changes.begin(known.id, cutoff)) }
         answered.store(1, .Release)
         let from = until ?? raised.load(.SeqCst)
         // It can't be early. If it were, this subtraction would trap.
@@ -855,14 +875,14 @@ priv fn wait_on_a_real_clock(db: Database, stop: std.sync.Atomic<bool>, raised: 
 }
 
 /// How long it takes somebody who waits for a turn to give up, once the flag goes up or the time runs out.
-priv fn time_to_give_up(db: Database, by_time: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hemolith.run.Changes } {
+priv fn time_to_give_up(db: Database, by_time: bool, is_refusal: bool) -> (str, u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks, hemolith.run.Changes } {
     let answered = std.sync.Atomic.new<u64>(0)
     let stop = std.sync.Atomic.new(false)
     let raised = std.sync.Atomic.new<u64>(0)
     let heard = ("nothing", 0u64)
     let has_answered = false
     scope {
-        let waiter = fork { wait_on_a_real_clock(db, stop, raised, answered, if by_time { 120 } else { 0 }) ?? ("it didn't get as far as asking", 0u64) }
+        let waiter = fork { wait_on_a_real_clock(db, stop, raised, answered, if by_time { 120 } else { 0 }, is_refusal) ?? ("it didn't get as far as asking", 0u64) }
         if !by_time {
             std.tasks.sleep(std.time.millis(120)) ?? {}
             raised.store(std.sys.Clock.now(), .SeqCst)
@@ -889,16 +909,16 @@ priv fn wait_and_see() needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.ta
     defer m.close()
     provide { Tables.Stored(m) } {
         begin_now()?
-        for by_time in [false, true] {
+        for (by_time, is_refusal) in [(false, false), (true, false), (false, true), (true, true)] {
             // A busy machine can hold any one of these up, so the quickest of a few is what counts.
             let quickest: u64 = 1_000_000
             for _ in 0..5u64 {
-                let (said, ms) = time_to_give_up(db, by_time)
-                if said is "nothing for half a minute" { let _ = dbg("by time: $by_time, it heard $said") }
+                let (said, ms) = time_to_give_up(db, by_time, is_refusal)
+                if said is "nothing for half a minute" { let _ = dbg("by time: $by_time, a refusal: $is_refusal, it heard $said") }
                 assert said == (if by_time { "out of time" } else { "stopped" })
                 quickest = std.num.min(quickest, ms)
             }
-            if quickest > 100 { let _ = dbg("by time: $by_time, it took $quickest ms") }
+            if quickest > 100 { let _ = dbg("by time: $by_time, a refusal: $is_refusal, it took $quickest ms") }
             assert quickest <= 100
         }
         save_it()?

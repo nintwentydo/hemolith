@@ -349,10 +349,10 @@ pub layer Tables.Stored(m: view Moment): hemolith.run.Rows, hemolith.run.Changes
         done?
     }
 
-    fn keep_refusal(reply: hemolith.run.SavedReply) -> hemolith.run.Earlier fails { hemolith.run.ChangeError } {
+    fn keep_refusal(reply: hemolith.run.SavedReply, cutoff: hemolith.run.Cutoff) -> hemolith.run.Earlier fails { hemolith.run.ChangeError } {
         if !is_ours { fail .Failed(busy()) }
         let d = here.take_desk()
-        let done = try save_refusal(here, mut d[0], reply)
+        let done = try save_refusal(here, mut d[0], reply, cutoff)
         here.give_desk(move d)
         done?
     }
@@ -382,11 +382,7 @@ priv fn start_change(mut d: Desk) fails { hemolith.run.ChangeError } {
 
 priv fn begin_request(m: Here, mut d: Desk, structure: hemolith.run.StructureId, cutoff: hemolith.run.Cutoff) needs { std.sys.Fs, std.sys.Clock } fails { hemolith.run.ChangeError } {
     if d.phase is .Open | .Failed { fail refused("already_begun", 0) }
-    let w = take_turn(m, cutoff)?
-    if (try cutoff.check()) is .Err(why) {
-        d.unsure.push_linear(w.give_up(m.s.inner, ()))
-        fail why
-    }
+    let w = take_turn(m, mut d, cutoff)?
     match move (try check_structure(m, mut w, structure)) {
         .Ok(own) => d.plan = own,
         .Err(why) => {
@@ -408,11 +404,19 @@ priv fn begin_request(m: Here, mut d: Desk, structure: hemolith.run.StructureId,
 priv const TURN_WAIT_MS: i64 = 50
 
 /// Waits until no other request is writing, or until the cutoff says to give up. The store has no queue, so asking again loses nothing.
-priv fn take_turn(m: Here, cutoff: hemolith.run.Cutoff) -> hemolith.store.Write needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
+///
+/// It looks once more when it has its turn. Then it hands the turn back, with nothing to undo.
+fn take_turn(m: Here, mut d: Desk, cutoff: hemolith.run.Cutoff) -> hemolith.store.Write needs { std.sys.Clock } fails { hemolith.run.ChangeError } {
     loop {
         cutoff.check()?
         match move (try m.s.inner.begin_within(std.time.millis(TURN_WAIT_MS))) {
-            .Ok(.Some(w)) => return w,
+            .Ok(.Some(w)) => {
+                if (try cutoff.check()) is .Err(why) {
+                    d.unsure.push_linear(w.give_up(m.s.inner, ()))
+                    fail why
+                }
+                return w
+            },
             .Ok(.None) => {},
             .Err(e) => fail store_refusal(e),
         }
