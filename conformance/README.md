@@ -39,11 +39,13 @@ If the program crashes or hangs, that question fails and the next one starts a f
 
 ### Over HTTP
 
-There's no HTTP target yet. A small program between the two could do it without any special server commands:
+[over_http.py](../hemolith/program/checks/over_http.py) puts the questions to a real server. [questions.py](../hemolith/program/checks/questions.py) builds the server and runs all of them, a few files at once:
 
-- **`open`**: make a new database, send the `create table` text, then insert the rows. Pass values as parameters and set each `id`. Send every row in one request, so rows that point at each other can go in together.
-- **`ask`**: pass the text and parameters straight through.
-- **`dump`**: select every field of every table, in the format's own forms. Two things can't be read directly. For a reference to several tables, look for the row in each table. For a two-way link, `paths(Knows, 1)` gives both ends in both orders, so nothing can say which end was saved as `a`. An HTTP target has to compare those as a pair.
+```sh
+python3 hemolith/program/checks/questions.py
+```
+
+A server can't say which end of a two-way link was saved first, so either order counts as right there.
 
 ## Adding a question
 
