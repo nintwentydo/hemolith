@@ -82,6 +82,8 @@ MISTAKES = [
      "if same_field(c.plan, field, wanted) { .Row(level) } else { return .None }", ".Row(level)"),
     ("a filter that can be refused is skipped", "lead.blood",
      "        if !safe[i] { return .None }\n", "        if !safe[i] { continue }\n"),
+    ("asking for no rows hides a total that's too big", "reads.blood",
+     "&& columns_safe && !hides_total", "&& columns_safe"),
     ("a request is refused for what a shortcut tried", "turns.blood",
      "    r.work_left = t.left\n    r.spare", "    r.spare"),
     ("a shortcut that has everything that's left and runs out ends the request", "turns.blood",

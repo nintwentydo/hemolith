@@ -15,8 +15,8 @@ priv struct Lead {
     priv field: u32,
     /// The plain way: a place in `Plan.ways`.
     priv otherwise: u32,
-    /// Whether that loop finds one row at most.
-    priv from_one: bool,
+    /// Whether it most likely leads to a few rows, so it's worth trying before the plain way.
+    priv is_likely: bool,
 }
 
 /// The rows that point at each row that another loop finds.
@@ -26,7 +26,7 @@ priv struct Each {
     /// How to find the ones that point at one of them, while that one is the row at this loop's level: a place in `Plan.ways`.
     priv inner: u32,
     priv otherwise: u32,
-    priv from_one: bool,
+    priv is_likely: bool,
 }
 
 /// Which way a loop went, if its plan had a choice.
@@ -71,10 +71,16 @@ priv fn is_tight(p: Plan, t: hemolith.schema.Table, way: Way) -> bool {
     false
 }
 
-/// Whether a loop finds one row at most: by its ID, or by all of a unique rule.
-priv fn finds_one(p: Plan, q: Asked, n: u32) -> bool {
+/// Whether a loop most likely finds only a few rows: one row at most, what points at one row, or what those lead to.
+priv fn finds_few(p: Plan, q: Asked, n: u32) -> bool {
     let l: view Loop = p.loops[n.to_u64()]
-    if l.way is .ById(_) { return true }
+    if l.source is .Back { .. } | .Pair { .. } { return true }
+    match l.way {
+        .ById(_) | .ByLink { .. } => return true,
+        .Lead(x) => return x.is_likely,
+        .Each(x) => return x.is_likely,
+        _ => {},
+    }
     let .ByIndex(w) = l.way else { return false }
     let .Table(table) = l.source else { return false }
     let .Some(t) = seen_table(q, table) else { return false }
@@ -93,11 +99,11 @@ priv fn from_afar(mut c: Checker, q: Asked, t: hemolith.schema.Table, level: u32
     c.leads -= 1
     if found is .Some((from, field)) {
         let otherwise = add_way(mut c, move way)
-        return .Lead(Lead { from, field, otherwise, from_one: finds_one(c.plan, q, from) })
+        return .Lead(Lead { from, field, otherwise, is_likely: finds_few(c.plan, q, from) })
     }
     if move each is .Some((from, inner)) {
         let otherwise = add_way(mut c, move way)
-        return .Each(Each { from, inner: add_way(mut c, move inner), otherwise, from_one: finds_one(c.plan, q, from) })
+        return .Each(Each { from, inner: add_way(mut c, move inner), otherwise, is_likely: finds_few(c.plan, q, from) })
     }
     move way
 }
