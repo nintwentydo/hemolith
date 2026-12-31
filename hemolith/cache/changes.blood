@@ -168,16 +168,20 @@ priv const NO_CLAIM: Claim = Claim { frame: NONE, seats: 0, held: EMPTY }
 /// because each would take more memory, so a small file that's always changing stays small in memory. Frames that were
 /// retired up to the count `checked` come last of all. It considers each page once, and passes at most `MARKS` more that were
 /// only marked as used.
-fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64) -> Claim { c.claim_except(mut b, checked, []) }
+///
+/// Of the retired frames, those that the last check found in use come second. A look can stay open for a long time, and
+/// otherwise every `put` until it's over would try its frame first.
+fn Cache.claim<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64) -> Claim { c.claim_with(mut b, checked, false) }
 
-/// The same, but passes over any page whose frame is one of `in_use`, as if it were pinned.
-fn Cache.claim_except<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64, in_use: [u32]) -> Claim {
+/// The same, but with `just_checked`, it passes over every frame that the last check found in use, as if it were pinned.
+fn Cache.claim_with<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, checked: u64, just_checked: bool) -> Claim {
     let free = b.first(.Free)
     // The mistake: a free frame before any that has been used.
     let used_first = free == NONE || !c.steps.skips(.RetiredFirst)
     let vacant = b.first(.Vacant)
     if vacant != NONE && used_first { b.place(vacant, .Filling); return Claim { frame: vacant, seats: 0, held: EMPTY } }
-    let retired = c.first_retired(b, checked)
+    let retired = c.first_retired(b, checked, !c.steps.skips(.PassNoted))
+    if retired == NONE && !just_checked { retired = c.first_retired(b, checked, false) }
     if retired != NONE && used_first { return c.claim_retired(mut b, retired) }
     // Nobody has ever looked at a free frame, so there are no seats to read.
     if free != NONE { b.place(free, .Filling); return Claim { frame: free, seats: 0, held: EMPTY } }
@@ -193,7 +197,7 @@ fn Cache.claim_except<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, check
                 continue
             }
             let held = c.frames.head(f).holds(.Relaxed)
-            if !is_among(in_use, f) && c.take(mut b, f, page_of(held)) {
+            if !(just_checked && b.is_noted(f)) && c.take(mut b, f, page_of(held)) {
                 if from == .New { b.ghosts.add(page_of(held)) }
                 b.dropped += 1
                 c.steps.at(.Dropped { page: page_of(held) })
@@ -204,18 +208,19 @@ fn Cache.claim_except<S: Steps + std.Shareable>(c: Cache<S>, mut b: Books, check
             left -= 1
         }
     }
-    let last = c.first_retired(b, 0)
+    let last = c.first_retired(b, 0, false)
     if last == NONE { NO_CLAIM } else { c.claim_retired(mut b, last) }
 }
 
 /// The frame that has been retired for longest, out of those that aren't pinned and were retired after the count `since`.
-fn Cache.first_retired<S: Steps>(c: Cache<S>, b: Books, since: u64) -> u32 {
+/// With `pass_noted`, not one that the last check found in use.
+fn Cache.first_retired<S: Steps>(c: Cache<S>, b: Books, since: u64, pass_noted: bool) -> u32 {
     // They're in the order they were retired, so often the last one says there's no need to go through them.
     let last = b.last(.Retired)
     if last == NONE || b.frames[last.to_u64()].ticket <= since { return NONE }
     let f = b.first(.Retired)
     // A pin can't be added to a retired frame, because nobody can find it.
-    while f != NONE && (b.frames[f.to_u64()].ticket <= since || c.is_pinned(b, f, .MindRetiredPins)) {
+    while f != NONE && (b.frames[f.to_u64()].ticket <= since || pass_noted && b.is_noted(f) || c.is_pinned(b, f, .MindRetiredPins)) {
         f = if c.steps.skips(.PassRetired) { NONE } else { b.frames[f.to_u64()].after }
     }
     f
@@ -286,11 +291,11 @@ fn Cache.claim_again<S: Steps + std.Shareable>(c: Cache<S>, used: Claim, go: u64
     if go == GOES || c.steps.skips(.TryAgain) { return NO_CLAIM }
     let in_use = c.in_use(seats)
     c.locked { mut b =>
-        if !c.steps.skips(.TryRetired) { c.make_vacant(mut b, in_use, began) }
+        c.make_vacant(mut b, in_use, began)
         // While we checked, others may have been through the whole list, so that every frame on it was retired since. Then
         // we try one of those before a free frame. Only once, or they could keep us here until we give up.
         let checked = if (go == 1 || c.steps.skips(.NewerOnce)) && !c.steps.skips(.TryNewer) { began } else { std.u64.MAX }
-        if c.steps.skips(.PassInUse) { c.claim(mut b, checked) } else { c.claim_except(mut b, checked, in_use.noted()) }
+        c.claim_with(mut b, checked, !c.steps.skips(.PassInUse))
     }
 }
 
@@ -298,8 +303,6 @@ fn Cache.claim_again<S: Steps + std.Shareable>(c: Cache<S>, used: Claim, go: u64
 struct InUse { priv frames: [u32; 256], priv len: u64 }
 
 fn InUse.noted(u: InUse) -> [u32] from { u } { u.frames[0..std.num.min(u.len, NOTED)] }
-
-fn is_among(frames: [u32], f: u32) -> bool { for g in frames { if g == f { return true } }; false }
 
 /// Notes every frame that one of the first `seats` seats is looking at. Reads each word once.
 fn Cache.in_use<S: Steps>(c: Cache<S>, seats: u64) -> InUse {
@@ -318,16 +321,19 @@ fn Cache.in_use<S: Steps>(c: Cache<S>, seats: u64) -> InUse {
     u
 }
 
-/// Makes up to `BATCH` retired frames vacant, if nobody was looking at them. `began` is how many had been retired just before
-/// `in_use` was noted. One that was retired after that may have been filled since, so there may be looks that we missed.
+/// Notes which frames are in use, and makes up to `BATCH` retired ones vacant if nobody was looking at them. `began` is how
+/// many had been retired just before `in_use` was read. One that was retired after that may have been filled since, so there
+/// may be looks that we missed.
 fn Cache.make_vacant<S: Steps>(c: Cache<S>, mut b: Books, in_use: InUse, began: u64) {
-    if in_use.len > NOTED && !c.steps.skips(.NoteThemAll) { return }
+    b.checks += 1
+    for f in in_use.noted() { b.frames[f.to_u64()].noted = b.checks }
+    if c.steps.skips(.TryRetired) || in_use.len > NOTED && !c.steps.skips(.NoteThemAll) { return }
     let made: u64 = 0
     let f = b.first(.Retired)
     // The first one that's newer has only newer ones behind it.
     while f != NONE && made < BATCH && (b.frames[f.to_u64()].ticket <= began || c.steps.skips(.LeaveNewer)) {
         let next = b.frames[f.to_u64()].after
-        if !is_among(in_use.noted(), f) && !c.is_pinned(b, f, .MindRetiredPins) { b.place(f, .Vacant); made += 1 }
+        if !b.is_noted(f) && !c.is_pinned(b, f, .MindRetiredPins) { b.place(f, .Vacant); made += 1 }
         f = next
     }
 }

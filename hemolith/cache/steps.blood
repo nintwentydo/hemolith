@@ -81,6 +81,7 @@ pub enum Rule {
     LeaveNewer,
     NoteThemAll,
     PassInUse,
+    PassNoted,
     CheckSpare,
     RefusedFirst,
     RefusedNotFree,

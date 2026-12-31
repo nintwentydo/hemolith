@@ -7,6 +7,7 @@ queues, and compares what it gets with the formula that `used_tests.blood` check
 Run: python3 looks.py
 """
 from collections import deque
+from multiprocessing import Pool
 
 PAGES, BATCH = 10, 8
 
@@ -15,15 +16,18 @@ def run(held, lasts, writes, batch=BATCH):
     # Which write each frame is free of looks from. The long looks never end.
     clear = {f: writes for f in range(held)}
     retired, vacant, used, home = deque(range(held)), deque(), held, {}
+    noted = set()  # What the last check found in use.
     for w in range(writes):
         take = None
         if vacant: take = vacant.popleft()
         elif retired:
-            first = retired.popleft()
+            first = next((f for f in retired if f not in noted), retired[0])
+            retired.remove(first)
             if clear[first] <= w: take = first
             else:
                 # Every frame that nobody is looking at can go, up to a batch. The others keep their places.
                 retired.append(first)
+                noted = {f for f in [*retired, *home.values()] if clear.get(f, 0) > w}
                 free = [f for f in retired if clear[f] <= w][:batch]
                 for f in free: retired.remove(f)
                 vacant.extend(free)
@@ -43,9 +47,8 @@ def formula(held, lasts):
 
 
 if __name__ == '__main__':
-    for lasts in (0, 1, 2, 5, 20):
-        for held in range(41):
-            for writes in (1000, 50_000):
-                got = run(held, lasts, writes)
-                assert got == formula(held, lasts), (held, lasts, writes, got)
+    cases = [(held, lasts, writes) for writes in (50_000, 1000) for held in range(41) for lasts in (0, 1, 2, 5, 20)]
+    with Pool(8) as pool:
+        for case, got in zip(cases, pool.starmap(run, cases, chunksize=1)):
+            assert got == formula(*case[:2]), (*case, got)
     print('The formula holds for 0 to 40 long looks, with short ones that last 0, 1, 2, 5 and 20 writes.')

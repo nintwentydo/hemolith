@@ -521,6 +521,68 @@ test "a frame claimed on a later go is checked against the seats there are by th
     }
 }
 
+test "a frame's seats are all checked, with those opened after another frame was claimed" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        let c = Cache.new(small(4, 2))?
+        defer Cache.close(move c)
+        let seat = c.open_seat()?
+        defer Seat.close(move seat)
+        for p in 1u32..5 { assert c.written(c.put(at(p, 1), page_words(p, 1)?.as_view())?) }
+        let looked_at = c.frames.find(2)
+        let seen = Seen.Nothing
+        let got = NONE
+        let new = page_words(9, 9)?
+        let _ = seat.reader(file).look(at(1, 1)) { _ =>
+            // Page 1 is claimed while there's one seat. Then somebody takes another, looks at page 2, and it's forgotten.
+            let first = c.locked { mut b => c.claim(mut b, 0) }
+            if (try c.open_seat()) is .Ok(late) {
+                let _ = late.reader(file).look(at(2, 1)) { p =>
+                    c.forget(2)
+                    got = c.vacate(first)
+                    if got != NONE { c.fill(got, pack(at(9, 9)), new.as_view()) }
+                    seen = check(p, 2, 1)
+                }
+                Seat.close(move late)
+            }
+        }
+        assert got != NONE && got != looked_at
+        assert seen == .Whole { version: 1 }
+        c.locked { mut b => b.place(got, .Vacant) }
+        assert audit(c) == ""
+    }
+}
+
+/// Opens `held` looks, forgets their pages, and writes ten others 1,000 times. Returns how many of those writes found a frame
+/// in use.
+priv fn checks_with_looks(broken: Rule, held: u32, file: view std.os.Fd) -> u64 needs { std.test.Asserts } fails { Error, std.NotFound } {
+    let c = Cache.with_steps(Tries.new(broken), small(100, 6))?
+    defer Cache.close(move c)
+    let page = page_words(1, 1)?
+    for p in 1..held + 1 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+    hold_many(c, file, 1, held) { =>
+        for p in 1..held + 1 { c.forget(p) }
+        for n in 0u32..1000 { put_saved(c, 1000 + n % 10, n, page.as_view()) }
+    }
+    assert audit(c) == ""
+    c.steps.used.load(.Relaxed)
+}
+
+test "a look that stays open doesn't make every put check all the frames" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.write("/data", Vec.new<u8>())?
+        let file = std.sys.Fs.open("/data", .Read)?
+        defer std.sys.Fs.close_quiet(move file)
+        for held in [1u32, 8, 40] {
+            // Only the first eleven do, until every page has a frame and there's one over.
+            assert checks_with_looks(.None, held, file)? <= 11
+            assert checks_with_looks(.PassNoted, held, file)? > 400
+        }
+    }
+}
+
 priv fn put_or_read<S: Steps + std.Shareable>(c: Cache<S>, r: Reader<S>, p: u32, writes: bool, page: hemolith.pages.PageView) {
     if writes { let _ = try c.put(at(p, 1), page) } else { let _ = r.look(at(p, 1)) { _ => {} }; r.keep(at(p, 1), page) }
 }

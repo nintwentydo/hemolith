@@ -38,6 +38,8 @@ struct Entry {
     priv pins: u64,
     /// Which `put` filled it. For a retired frame, when it was retired, as a count of `retirements`.
     priv ticket: u64,
+    /// The last check that found somebody looking at it, as a count of `checks`.
+    priv noted: u64,
 }
 
 @derive(Copy)
@@ -82,6 +84,8 @@ struct Books {
     priv tickets: u64,
     /// Counts every time a frame was retired.
     priv retirements: u64,
+    /// Counts every time somebody checked which frames are in use. Starts at 1, so that none is noted before the first.
+    priv checks: u64,
     priv misses: u64,
     priv kept: u64,
     priv twice: u64,
@@ -92,14 +96,15 @@ fn Books.new(frames: u64, seats: u64) -> Books {
     let entries = Vec.with_capacity<Entry>(frames)
     let reads = Vec.with_capacity<Reads>(seats)
     let changed = Vec.with_capacity<u64>(chains_for(frames))
-    for _ in 0u64..frames { entries.push(Entry { place: .Filling, before: NONE, after: NONE, pins: 0, ticket: 0 }) }
+    for _ in 0u64..frames { entries.push(Entry { place: .Filling, before: NONE, after: NONE, pins: 0, ticket: 0, noted: 0 }) }
     for _ in 0u64..seats { reads.push(Reads { open: false, under_way: 0, since: 0 }) }
     for _ in 0u64..chains_for(frames) { changed.push(0) }
     let none = List { first: NONE, last: NONE, len: 0 }
     let b = Books {
         frames: entries, lists: [none, none, none, none, none, none], ghosts: Ghosts.new(ghosts_for(frames)), reads,
         changes: 0, changed, ever_open: 0, unwritten: 0, most_unwritten: frames - std.num.max(frames / 4, 1),
-        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, retirements: 0, misses: 0, kept: 0, twice: 0, dropped: 0,
+        sets_aside: frames / 16 >= seats, most_new: std.num.max(frames / 10, 1), tickets: 0, retirements: 0, checks: 1,
+        misses: 0, kept: 0, twice: 0, dropped: 0,
     }
     for f in 0u64..frames { b.place(f.to_u32(), .Free) }
     b
@@ -141,6 +146,10 @@ fn Books.retire(mut b: Books, f: u32) {
     b.frames[f.to_u64()].ticket = b.retirements
     b.place(f, .Retired)
 }
+
+/// Whether the last check found somebody looking at this frame. They may have finished since, and others may have started.
+@inline
+fn Books.is_noted(b: Books, f: u32) -> bool { b.frames[f.to_u64()].noted == b.checks }
 
 /// A page that can be dropped again has arrived. One that left not long ago has shown it's worth keeping.
 fn Books.arrive(mut b: Books, f: u32, page: u32) {

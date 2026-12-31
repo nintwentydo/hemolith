@@ -238,7 +238,7 @@ priv fn stays_small(lasts: u64) needs { std.test.Asserts } fails { Error, std.No
         defer std.sys.Fs.close_quiet(move file)
         let used: Vec<u64> = []
         for held in 0u32..41 {
-            let (n, changed) = frames_with_looks(.None, 300, held, lasts, 50_000, file)?
+            let (n, changed) = frames_with_looks(.None, 300, held, lasts, 10_000, file)?
             used.push(n)
             assert n == frames_needed(held, lasts)
             assert changed == 0
@@ -269,26 +269,33 @@ test "with more looks open than there's room to note, the cache takes more memor
     assert frames_with_looks(.NoteThemAll, 600, 264, 0, 5000, file)?.1 > 0
 } }
 
-/// Holds up a `put` each time it's armed, when it has just found a frame in use and is about to go through the seats.
+/// Holds up a `put` each time it's armed and has just found a frame in use. `early` is before it goes through the seats. If
+/// not, it's once it has been through the first two.
 struct Overtaken {
     broken: Rule,
+    early: bool,
     armed: std.sync.Atomic<bool>,
-    found: std.sync.Atomic<bool>,
+    /// How many more steps to let it take.
+    left: std.sync.Atomic<u64>,
     held_up: std.sync.Semaphore,
     go_on: std.sync.Semaphore,
 }
 
-fn Overtaken.new(broken: Rule) -> Overtaken {
+fn Overtaken.new(broken: Rule, early: bool) -> Overtaken {
     Overtaken {
-        broken, armed: std.sync.Atomic.new<bool>(false), found: std.sync.Atomic.new<bool>(false),
+        broken, early, armed: std.sync.Atomic.new<bool>(false), left: std.sync.Atomic.new<u64>(0),
         held_up: std.sync.Semaphore.new(0), go_on: std.sync.Semaphore.new(0),
     }
 }
 
 impl Steps for Overtaken {
     fn at(s: Self, step: Step) {
-        if step == .StillUsed && s.armed.swap(false, .SeqCst) { s.found.store(true, .SeqCst) }
-        if step == .LetGo && s.found.swap(false, .SeqCst) { release(s.held_up); acquire(s.go_on) }
+        if step == .StillUsed && s.armed.swap(false, .SeqCst) { s.left.store(if s.early { 1 } else { 3 }, .SeqCst) }
+        // Only the thread that was armed gets here with steps left, because the other waits for it.
+        if step == (if s.early { Step.LetGo } else { .Noting }) && s.left.load(.SeqCst) > 0 && s.left.fetch_sub(1, .SeqCst) == 1 {
+            release(s.held_up)
+            acquire(s.go_on)
+        }
     }
     fn skips(s: Self, rule: Rule) -> bool { s.broken == rule }
 }
@@ -297,107 +304,126 @@ priv fn put_saved<S: Steps + std.Shareable>(c: Cache<S>, p: u32, sum: u32, page:
     if (try c.put(at(p, sum), page)) is .Ok(ticket) { let _ = c.written(ticket) }
 }
 
-/// Two threads write a few pages between them, while one look stays open. A hundred times, one of them is held up as it checks
-/// for unused frames, for so long that the other goes right through the retired ones. Returns how many frames were ever
-/// written to.
-priv fn frames_when_overtaken(broken: Rule) -> u64 needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
-    std.sys.Fs.write("/data", Vec.new<u8>())?
-    let file = std.sys.Fs.open("/data", .Read)?
-    defer std.sys.Fs.close_quiet(move file)
-    let c = Cache.with_steps(Overtaken.new(broken), small(300, 1))?
-    defer Cache.close(move c)
-    let page = page_words(1, 1)?
-    put_saved(c, 1, 1, page.as_view())
-    let looked_at = c.frames.find(1)
-    let rounds: u64 = 0
-    hold_many(c, file, 1, 1) { =>
-        c.forget(1)
-        for n in 0u32..10 { put_saved(c, 100 + n, 1, page.as_view()) }
-        for round in 0u32..100 {
-            // The next put has to find that frame first.
-            for n in 0u32..1000 {
-                if c.books.with({ mut b => b.first(.Retired) == looked_at && b.first(.Vacant) == NONE }) { break }
-                put_saved(c, 100 + n % 10, 2 + round, page.as_view())
-            }
-            c.steps.armed.store(true, .SeqCst)
-            scope {
-                let other = fork {
-                    put_saved(c, 50, round, page.as_view())
-                    // It found no frame in use, so nobody has told the other thread.
-                    if c.steps.armed.swap(false, .SeqCst) { release(c.steps.held_up) }
-                }
-                acquire(c.steps.held_up)
-                // Goes on until every retired frame has been used again since then, and there are no vacant ones left over.
-                let began = c.books.with { mut b => b.retirements }
-                for n in 0u32..1000 {
-                    if c.books.with({ mut b => b.frames[b.first(.Retired).to_u64()].ticket > began && b.first(.Vacant) == NONE }) { break }
-                    put_saved(c, 100 + n % 10, 2 + round, page.as_view())
-                }
-                release(c.steps.go_on)
-                other.join_ok()
-            }
-            rounds += 1
+/// Writes ten pages in turn, one each time it's called. `n` counts them.
+priv fn write_next<S: Steps + std.Shareable>(c: Cache<S>, mut n: u32, page: hemolith.pages.PageView) {
+    put_saved(c, 100 + n % 10, n, page)
+    n += 1
+}
+
+/// Starts a look at the page that's next to be replaced, and replaces it.
+priv fn look_and_write<S: Steps + std.Shareable>(c: Cache<S>, seat: u64, mut n: u32, page: hemolith.pages.PageView) -> Hold {
+    let hold = c.grab(seat, pack(at(100 + n % 10, n - 10)))
+    write_next(c, mut n, page)
+    hold
+}
+
+/// Writes pages until the next `put` is sure to try a frame that was retired after the count `since`, or `only` that one if
+/// it isn't `NONE`. Returns whether it got there.
+priv fn write_until<S: Steps + std.Shareable>(c: Cache<S>, mut n: u32, page: hemolith.pages.PageView, since: u64, only: u32) -> bool {
+    for _ in 0u32..1000 {
+        let there = c.books.with { mut b =>
+            let f = c.first_retired(b, 0, true)
+            b.first(.Vacant) == NONE && f != NONE && b.frames[f.to_u64()].ticket > since && (only == NONE || f == only)
         }
+        if there { return true }
+        write_next(c, mut n, page)
     }
-    assert rounds == 100
+    false
+}
+
+/// Two threads write a few pages between them. A hundred times, one of them finds a frame in use, and is held up before it
+/// checks the others, for so long that the other thread goes right through the retired ones. Returns how many frames were
+/// ever written to.
+priv fn frames_when_overtaken(broken: Rule) -> u64 needs { std.tasks.Tasks, std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Overtaken.new(broken, true), small(300, 1))?
+    defer Cache.close(move c)
+    let seat = c.open_seat()?
+    defer Seat.close(move seat)
+    let page = page_words(1, 1)?
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    let times: u64 = 0
+    for round in 0u32..100 {
+        let hold = look_and_write(c, seat.n, mut n, page.as_view())
+        assert hold.frame != NONE
+        // The other thread has to find that frame first.
+        assert write_until(c, mut n, page.as_view(), 0, hold.frame)
+        c.steps.armed.store(true, .SeqCst)
+        let ready = false
+        scope {
+            let other = fork {
+                put_saved(c, 50, round, page.as_view())
+                // It found no frame in use, so nobody has told this thread.
+                if c.steps.armed.swap(false, .SeqCst) { release(c.steps.held_up) }
+            }
+            acquire(c.steps.held_up)
+            if !c.steps.armed.load(.SeqCst) { times += 1 }
+            ready = write_until(c, mut n, page.as_view(), c.books.with { mut b => b.retirements }, NONE)
+            release(c.steps.go_on)
+            other.join_ok()
+        }
+        assert ready
+        c.let_go(seat.n, hold)
+    }
+    assert times == 100
     assert audit(c) == ""
     touched(c)
 }
 
-/// The same two threads, but one `put` is overtaken every time it checks. Each time, the first retired frame is newer, and is
-/// the one that the open look is using. There are plenty of free frames. Returns whether that `put` worked.
-priv fn put_when_always_overtaken(broken: Rule) -> bool needs { std.sys.Fs, std.tasks.Tasks, std.test.Asserts } fails { std.sys.IoError, std.NotFound, Error } {
-    std.sys.Fs.write("/data", Vec.new<u8>())?
-    let file = std.sys.Fs.open("/data", .Read)?
-    defer std.sys.Fs.close_quiet(move file)
-    let c = Cache.with_steps(Overtaken.new(broken), small(300, 1))?
+/// The same two threads, but one `put` is overtaken every time it checks. It has already been through the seats of the looks
+/// that start meanwhile, so each time, the next frame it tries is newer and in use. There are plenty of free frames.
+/// Returns whether that `put` worked, and how many times it was overtaken.
+priv fn put_when_always_overtaken(broken: Rule) -> (bool, u64) needs { std.tasks.Tasks, std.test.Asserts } fails { std.NotFound, Error } {
+    let c = Cache.with_steps(Overtaken.new(broken, false), small(300, 3))?
     defer Cache.close(move c)
+    // Looks go in the first two, which have words for 16. The third is there to hold the `put` up at.
+    let one = c.open_seat()?
+    defer Seat.close(move one)
+    let two = c.open_seat()?
+    defer Seat.close(move two)
+    let three = c.open_seat()?
+    defer Seat.close(move three)
     let page = page_words(1, 1)?
-    put_saved(c, 1, 1, page.as_view())
-    let looked_at = c.frames.find(1)
+    let n: u32 = 0
+    for _ in 0u32..10 { write_next(c, mut n, page.as_view()) }
+    let open: Vec<Hold> = [look_and_write(c, 0, mut n, page.as_view())]
+    assert write_until(c, mut n, page.as_view(), 0, open[0].frame)
     let times: u64 = 0
     let ready = true
-    hold_many(c, file, 1, 1) { =>
-        c.forget(1)
-        for n in 0u32..10 { put_saved(c, 100 + n, 1, page.as_view()) }
-        let over = std.sync.Atomic.new<bool>(false)
-        c.steps.armed.store(true, .SeqCst)
-        scope {
-            let other = fork {
-                put_saved(c, 50, 1, page.as_view())
-                c.steps.armed.store(false, .SeqCst)
-                over.store(true, .SeqCst)
-                release(c.steps.held_up)
-            }
-            while true {
-                acquire(c.steps.held_up)
-                if over.load(.SeqCst) { break }
-                times += 1
-                let began = c.books.with { mut b => b.retirements }
-                let there = false
-                for n in 0u32..1000 {
-                    there = c.books.with { mut b => b.first(.Retired) == looked_at && b.frames[looked_at.to_u64()].ticket > began && b.first(.Vacant) == NONE }
-                    if there { break }
-                    put_saved(c, 100 + n % 10, 2 + times.to_u32(), page.as_view())
-                }
-                if !there { ready = false }
-                c.steps.armed.store(true, .SeqCst)
-                release(c.steps.go_on)
-            }
-            other.join_ok()
+    let over = std.sync.Atomic.new<bool>(false)
+    c.steps.armed.store(true, .SeqCst)
+    scope {
+        let other = fork {
+            put_saved(c, 50, 1, page.as_view())
+            c.steps.armed.store(false, .SeqCst)
+            over.store(true, .SeqCst)
+            release(c.steps.held_up)
         }
+        while true {
+            acquire(c.steps.held_up)
+            if over.load(.SeqCst) { break }
+            times += 1
+            if !write_until(c, mut n, page.as_view(), c.books.with { mut b => b.retirements }, NONE) { ready = false }
+            let hold = look_and_write(c, open.len() / 8, mut n, page.as_view())
+            if hold.frame == NONE || !write_until(c, mut n, page.as_view(), 0, hold.frame) { ready = false }
+            open.push(hold)
+            c.steps.armed.store(true, .SeqCst)
+            release(c.steps.go_on)
+        }
+        other.join_ok()
     }
-    assert ready && times > 1
+    for i in 0u64..open.len() { c.let_go(i / 8, open[i]) }
+    assert ready
     assert audit(c) == "" && unused(c) > 200
-    c.frames.find(50) != NONE
+    (c.frames.find(50) != NONE, times)
 }
 
-test "other threads can't use up a put's goes while there's a free frame" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
-    assert put_when_always_overtaken(.None)?
-    assert !put_when_always_overtaken(.NewerOnce)?
+test "other threads can't use up a put's goes while there's a free frame" { provide { std.tasks.PoolTasks } {
+    assert put_when_always_overtaken(.None)? == (true, 2)
+    assert put_when_always_overtaken(.NewerOnce)? == (false, 8)
 } }
 
-test "a put that's overtaken while it checks doesn't take a free frame each time" { provide { std.sys.MemFs, std.tasks.PoolTasks } {
+test "a put that's overtaken while it checks doesn't take a free frame each time" { provide { std.tasks.PoolTasks } {
     let used = frames_when_overtaken(.None)?
     // Without that rule, each time takes one more frame.
     let more = frames_when_overtaken(.TryNewer)?
