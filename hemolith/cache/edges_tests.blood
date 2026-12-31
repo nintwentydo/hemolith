@@ -525,6 +525,35 @@ priv fn put_or_read<S: Steps + std.Shareable>(c: Cache<S>, r: Reader<S>, p: u32,
     if writes { let _ = try c.put(at(p, 1), page) } else { let _ = r.look(at(p, 1)) { _ => {} }; r.keep(at(p, 1), page) }
 }
 
+test "each claim gets a frame of its own, until there are none left" {
+    // The second time, the retired frames come last.
+    for checked in [0u64, std.u64.MAX] {
+        let c = Cache.new(small(8, 1))?
+        defer Cache.close(move c)
+        let page = page_words(1, 1)?
+        // Two frames are left free, three hold a page, two are retired and one is vacant.
+        for p in 1u32..7 { assert c.written(c.put(at(p, 1), page.as_view())?) }
+        for p in 1u32..4 { c.forget(p) }
+        let from: Vec<Place> = []
+        let got: Vec<u32> = []
+        c.locked { mut b =>
+            let f = b.first(.Retired)
+            b.place(f, .Vacant)
+        }
+        for _ in 0u64..8 {
+            let was = c.books.with { mut b => [b.frames[f].place for f in 0u64..8] }
+            let f = c.locked({ mut b => c.claim(mut b, checked) }).frame
+            assert f != NONE && !got.contains(f)
+            got.push(f)
+            from.push(was[f.to_u64()])
+        }
+        assert c.locked({ mut b => c.claim(mut b, checked) }).frame == NONE
+        assert from == if checked == 0 { [.Vacant, .Retired, .Retired, .Free, .Free, .New, .New, .New] } else { [.Vacant, .Free, .Free, .New, .New, .New, .Retired, .Retired] }
+        for f in got { c.locked { mut b => b.retire(f) } }
+        assert audit(c) == ""
+    }
+}
+
 /// The oldest pages in memory are all being read, and there are idle ones behind them. Then a page is put, or is read from the
 /// file. Returns whether it's in memory, and how many of the seven pages that are being read still are.
 ///
