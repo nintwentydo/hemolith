@@ -34,6 +34,22 @@ pub struct Settings {
     /// Memory for the bodies of all requests together. One of 8 MiB counts as 27 MB, because the text and
     /// the parameters read out of it count too.
     pub max_bodies_bytes: u64 = 268_435_456
+    /// Memory for answers that wait for their readers, of all requests together. With no room left, a request is refused before
+    /// anything is saved.
+    ///
+    /// **This isn't all that answers can take.**
+    ///
+    /// - Every connection can hold 1 MiB of its answer without asking, so that a small one never needs any room, and 256 KiB that's
+    ///   copied to be sent. With 200 connections that's 250 MiB more, so 506 MiB in all.
+    /// - **What a [[Database.run]] keeps for itself while it calls `send` isn't counted,** and a slow reader makes `send` wait. A `run` that
+    ///   finds every row before it writes the first one keeps them all until the last piece is sent. The setting `running` limits how many can
+    ///   do that at once, and `run` has to limit how much each one keeps.
+    /// - Linux keeps what it has taken from the server and the client hasn't read yet. That's memory of the machine, and doesn't show as
+    ///   the server's. The most for one connection is the last number in `net.ipv4.tcp_wmem`, which is usually 4 MiB. With 200
+    ///   connections that's 800 MiB more.
+    /// - What a request wrote since it last called `send` isn't counted yet. No reader can make that last, unless a `run` writes to its
+    ///   answer after its last `send`, which it mustn't. How much it is depends on how often `run` calls `send`.
+    pub max_answers_bytes: u64 = 268_435_456
     /// Structure requests at once.
     pub structures_running: u64 = 1
     /// Memory for reading the text of all requests together. Reading takes far more than the text itself,
@@ -88,6 +104,8 @@ priv fn check_settings(s: Settings) -> std.sys.SocketAddr fails { StartError } {
         // told to try again for ever.
         // In chunks, that's the body, the start of a line, and as much again as one read can bring.
         ("max_bodies_bytes", s.max_bodies_bytes, body_cost(largest_body(s).saturating_add(2 * READ_BYTES)), LARGEST_BYTES),
+        // The longest row, and what may be written before it. The buffer can be twice as long as it needs to be.
+        ("max_answers_bytes", s.max_answers_bytes, 2 * (hemolith.wire.MAX_ROW_BYTES + UNCOUNTED_BYTES), LARGEST_BYTES),
         ("structures_running", s.structures_running, 1, 1_000), ("reading_bytes_per_byte", s.reading_bytes_per_byte, 1, 1_000_000),
         ("query_reading_bytes", s.query_reading_bytes, 1, LARGEST_BYTES), ("structure_reading_bytes", s.structure_reading_bytes, 1, LARGEST_BYTES),
         ("max_reading_bytes", s.max_reading_bytes, std.num.max(s.query_reading_bytes, s.structure_reading_bytes), LARGEST_BYTES),

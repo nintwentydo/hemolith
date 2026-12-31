@@ -628,6 +628,11 @@ alter table Near add column c text default 'LONG(z, 200)'
 delete from Owner where n = 1
 --- row_too_big
 none: a row over 8 MB takes many requests to save. hemolith/program/checks/together.py gets it.
+# A write's whole answer goes out at once. This one has 4 MB in each row.
+--- answer_too_big
+insert into Warehouse set name = 'Hobart'; select number, $t as a, $t as b, $t as c, $t as d from Shipment
+parameters: {"t": "LONG(x, 1000000)"}
+server: max_answers_bytes=18874368
 --- write_too_large
 none: one write has to need more than 256 MB of memory
 
@@ -658,6 +663,8 @@ Content-Length: 500
 {
 --- too_busy
 none: it takes several requests at the same moment. hemolith/server/checks/attack.py gets it.
+--- answers_busy
+none: other clients have to leave big answers unread. hemolith/server/checks/attack.py gets it.
 --- too_many_bodies
 none: it takes several big requests at the same moment. hemolith/server/checks/attack.py gets it.
 --- memory_busy

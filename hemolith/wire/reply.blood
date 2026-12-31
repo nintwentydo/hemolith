@@ -46,9 +46,11 @@ priv fn is_about_the_id(code: str) -> bool {
 /// Puts a saved reply in place of everything the answer holds, finished or not. Afterwards the answer has
 /// ended, and is a refusal if the first reply was one.
 ///
-/// It fails with `damaged_reply` if the bytes aren't a saved reply, and leaves the answer as it was.
+/// It fails with `damaged_reply` if the bytes aren't a saved reply, and leaves the answer as it was. After
+/// [[AnswerWriter.drop_rest]] it always fails, because whoever dropped the answer has refused it.
 pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error } {
     if w.started { fail broken("part of another answer was already sent") }
+    if w.stage is .Dropped { fail broken("part of it was dropped") }
     let (kind, rows) = read_saved(saved) catch { Damaged {} => fail damaged() }
     let reply = saved[SAVED_HEAD_BYTES..]
     let refusal: Option<Refusal> = .None
@@ -59,7 +61,8 @@ pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error }
             _ => fail damaged(),
         }
     }
-    w.out.clear()
+    // No bigger than it has to be. The server can't refuse this for want of memory, because the write is saved.
+    w.out = std.bytes.Bytes.with_capacity(reply.len())
     w.out.push_bytes(reply)
     w.open.clear()
     w.stage = .Ended
