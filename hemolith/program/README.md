@@ -196,7 +196,7 @@ rm -r ~/hemolith-trial
 | `hemolith setup FOLDER NAME` | Makes the folder, if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases. If one can't be used, it says why and ends with 1 |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 Everything in the folder can only be read by the user who ran `setup`. One program uses a folder at a time, so stop the server before you run any of the others. A second one is refused.
