@@ -82,6 +82,8 @@ class Shapes:
             n += count
             return [row_id(i) for i in range(n - count + 1, n + 1)]
 
+        # Text long enough to cost work and memory by itself, now and then.
+        cat, z = ("cat" * 500, "z" * 1_500) if self.chance(0.15) else ("cat", "z")
         people = ids(size)
         busy = people[:2]
 
@@ -89,7 +91,7 @@ class Shapes:
             return r.choice(busy) if busy and self.chance(0.35) else r.choice(people)
         rows = {"Person": [], "Link": [], "Post": [], "Liked": []}
         for i, id in enumerate(people):
-            rows["Person"].append({"id": id, "name": self.pick("ann", "bob", "cat", f"p{i}", f"p{i}"), "n": self.pick(None, "0", "1", "2", "3"),
+            rows["Person"].append({"id": id, "name": self.pick("ann", "bob", cat, f"p{i}", f"p{i}"), "n": self.pick(None, "0", "1", "2", "3"),
                                    "boss": None if self.chance(0.4) else r.choice(people)})
         if people:
             pairs = set()
@@ -105,7 +107,7 @@ class Shapes:
             for id in ids(self.pick(0, 1, 5, 15, 40, 80)):
                 rows["Post"].append({"id": id, "author": None if self.loose and self.chance(0.2) else anyone(),
                                      "at": None if self.at_missing and self.chance(0.2) else str(r.randrange(self.pick(3, 12, 60))),
-                                     "score": self.pick(None, "0", "1", "2", "3"), "kind": self.pick("x", "y", "z"), "about": self.pick(None, anyone())})
+                                     "score": self.pick(None, "0", "1", "2", "3"), "kind": self.pick("x", "y", z), "about": self.pick(None, anyone())})
             r.shuffle(rows["Post"])
             pairs = set()
             for id in ids(self.pick(0, 2, 10, 40, 80) if rows["Post"] else 0):
@@ -186,7 +188,7 @@ class Shapes:
     def request(self):
         self.params = {}
         make = self.pick(self.of_friends, self.of_friends, self.joined, self.joined, self.reaching, self.feed, self.feed, self.feed, self.newest, self.newest, self.pair_of_ends,
-                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted)
+                         self.lists, self.lists, self.through, self.through, self.through, self.afterwards, self.afterwards, self.deleted, self.deleted, self.beside, self.beside)
         text = make()
         return tuple(t.parse(text))
 
@@ -303,6 +305,21 @@ class Shapes:
         if self.chance(0.3):
             return f"select id as i from {table} where {self.wheres(asked if 'exists' in asked else f'exists({small})', likely=0.3, extra=[lambda: 'id is not null'])}{self.tail('id')}"
         return f"select id as i, {asked} as c from {table}{self.tail('id', likely=0.4)}"
+
+    def beside(self):
+        """Several small tables for each row. They look in a whole table, so each can start from another one, and none of them can disturb the rest."""
+        def one(name):
+            table, value, number, path = self.pick(("Post", "kind", "at", "author"), ("Post", "kind", "score", "about"), ("Post", "author.name", "at", "author"), ("Liked", "person.name", "m", "person"),
+                                                   ("Liked", "post.kind", "m", "post.author"), ("Person", "name", "n", "boss"))
+            tests = [f"{path}.name = {self.pick(repr('ann'), repr('bob'), repr('p3'))}", f"{path}.boss = {self.person('p.boss', whole=True)}", f"exists({self.linked(path, 'p')})", f"{path}.id = {self.person('p')}",
+                     f"exists({path}.posts where at < {self.pick(2, 5)})"]
+            where = self.where(self.rng.choice(tests), likely=0.4, extra=[lambda: f"{name}.{number} {self.pick('<', '>=')} p.n", lambda: self.simple(f"{name}.{number}"), lambda: self.risky(f"{name}.{number}")])
+            order = self.tail(number, value, "id", likely=0.9)
+            source = f"{table} as {name}{where}"
+            return self.pick(f"list({value} from {source}{order})", f"list({number}, {value} from {source}{order})", f"list(distinct {value} from {source} order by {value})", f"count({source})",
+                             f"exists({source})", f"max({value} from {source})", f"sum({number} from {source})")
+        columns = ", ".join(f"{one(f's{k}')} as c{k}" for k in range(self.pick(2, 2, 3)))
+        return f"select p.id as i, {columns} from Person as p{self.where(likely=0.5, extra=[lambda: self.simple('p.n')])}{self.tail('p.id', likely=0.6)}"
 
     def through(self):
         """Rows picked out by what a reference leads to."""
@@ -466,13 +483,15 @@ class Kept:
 
 
 class Two(Checks):
-    """Asks Hemolith with shortcuts, without them, and giving up on them, and compares each with the reference."""
+    """Asks Hemolith with shortcuts, without them, giving up on them and sticking to them, and compares each with the reference."""
 
     def __init__(self, program, codes):
         super().__init__(program, codes=codes)
         self.plain = Checks(f"{program} --no-shortcuts", codes=codes)
         self.wary = Checks(f"{program} --wary", codes=codes)
-        for checks in (self, self.plain, self.wary):
+        self.stubborn = Checks(f"{program} --stubborn", codes=codes)
+        self.ways = {"With shortcuts": self, "Without shortcuts": self.plain, "Giving up on shortcuts": self.wary, "Sticking to shortcuts": self.stubborn}
+        for checks in self.ways.values():
             checks.program = Kept(checks.program)
         self.reference = (None, None, None, None, None)
         self.troubles = []
@@ -481,13 +500,14 @@ class Two(Checks):
         super().close()
         self.plain.close()
         self.wary.close()
+        self.stubborn.close()
 
     def confirm(self):
-        for checks in (self, self.plain, self.wary):
+        for checks in self.ways.values():
             checks.program.confirm()
 
     def compare_one(self, how, checks, case, asked):
-        """Compares one of the three with the reference. If it's refused for another reason, that has to be one it could have."""
+        """Compares one of the ways with the reference. If it's refused for another reason, that has to be one it could have."""
         try:
             found = checks.compare_program(case, asked)
         except Different as error:
@@ -515,9 +535,9 @@ class Two(Checks):
         return Asked(None, answer, changed, before if only_reads(case) else db.dump())
 
     def quickly(self, case):
-        """Asks Hemolith all three ways, and only asks the reference if they don't say exactly the same."""
+        """Asks Hemolith all four ways, and only asks the reference if they don't say exactly the same."""
         said = []
-        for checks in (self, self.plain, self.wary):
+        for checks in self.ways.values():
             checks.program.reads = only_reads(case)
             try:
                 if checks.program.open(case.schema, case.rows):
@@ -536,16 +556,14 @@ class Two(Checks):
         asked = self.ask(case)
         if asked.code == "work_limit":
             return "too much for the reference"
-        for checks in (self, self.plain, self.wary):
+        for checks in self.ways.values():
             checks.program.reads = only_reads(case)
-        found = self.compare_one("With shortcuts", self, case, asked)
-        plainly = self.compare_one("Without shortcuts", self.plain, case, asked)
-        warily = self.compare_one("Giving up on shortcuts", self.wary, case, asked)
+        found = {how: self.compare_one(how, checks, case, asked) for how, checks in self.ways.items()}
         # A request can break two rules at once, and which one it meets first depends on the order it reads rows in. Either will do, as
         # `any-one-error` in `conformance/readings.md` says. Each has already been held against the reference.
-        if len({"refused" if x.startswith("refused") else x for x in (found, plainly, warily)}) > 1:
-            raise Different(f"With shortcuts it's {found}, without them it's {plainly}, and giving up on them it's {warily}.")
-        return found
+        if len({"refused" if x.startswith("refused") else x for x in found.values()}) > 1:
+            raise Different("They don't agree. " + ". ".join(f"{how}: {what}" for how, what in found.items()))
+        return found["With shortcuts"]
 
 
 def main():
@@ -556,7 +574,7 @@ def main():
     parser.add_argument("--codes", default=str(HERE.parents[2] / "conform" / "codes.json"))
     parser.add_argument("--stop-after", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=0, help="start no more requests after this long")
-    parser.add_argument("--quick", action="store_true", help="only ask the reference when Hemolith's two answers aren't exactly the same")
+    parser.add_argument("--quick", action="store_true", help="only ask the reference when Hemolith's four answers aren't exactly the same")
     parser.add_argument("--show", type=int, default=0, help="print this many requests, and ask nothing")
     options = parser.parse_args()
     shapes = Shapes(options.seed)
