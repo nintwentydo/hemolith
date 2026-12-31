@@ -34,6 +34,7 @@ BLOOD_SERVER, BLOOD_WIRE = ("blood", "hemolith/server"), ("blood", "hemolith/wir
 BLOOD_ALLOWED = ("blood", "hemolith/access/allowed_tests.blood")
 BLOOD_USERS, BLOOD_LISTS = ("blood", "hemolith/server/users_tests.blood"), ("blood", "hemolith/server/lists_tests.blood")
 BLOOD_SOCKET, BLOOD_LOG = ("blood", "hemolith/server/socket_tests.blood"), ("blood", "hemolith/server/log_tests.blood")
+BLOOD_REPLY = ("blood", "hemolith/server/reply_tests.blood")
 BLOOD_KIND = ("blood", "hemolith/access/access_tests.blood")
 
 
@@ -574,6 +575,10 @@ priv fn wait_on(mut poll: std.sys.Poller, mut out: Out, log: Log) -> bool needs 
      "        if !head.chunked { hold_body(mut room, head.content_length, shared)? }\n", "", attack("too many bodies")),
     ("a web page can ask for /health", S + "head.blood",
      "let from_page = h.origin.is_some() || ", "let from_page = !health && h.origin.is_some() || ", attack("health with an Origin")),
+    ("long answers can be kept on the way", S + "reply.blood",
+     "chunked\\r\\nCache-Control: no-store\\r\\n", "chunked\\r\\n", BLOOD_REPLY),
+    ("what a client calls its request can end a header", S + "reply.blood",
+     "let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }", "tx.push_str(\"$REQUEST_HEADER: $id\\r\\n\") }", BLOOD_REPLY),
     ("a byte that no character has counts as cut short", W + "scan.blood",
      "if b >= 0xc2 && b <= 0xdf { 2 }", "if b >= 0xc0 && b <= 0xdf { 2 }", answers("broken text")),
     ("two bytes that no character has count as cut short", W + "scan.blood",
