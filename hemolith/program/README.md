@@ -224,7 +224,7 @@ If the caches of all the databases could take more than the computer or the cont
 
 A higher `log_mb` puts that off. In one long load here, with `cache_mb=2048`, 1024 took in three times as many rows as 64 did in the same time, and 256 did as well as 4096. More didn't help, because the changed pages have to fit in the cache too, and that was full first. It costs this:
 
-- **Time to start.** After a crash, the server goes through the whole log before it listens. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop doesn't clear it either.
+- **Time to start.** After a crash, the server goes through the whole log of a database before it can be used. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop clears it, but reading it to the end still takes a while.
 - **Disk space.** Each database has two log files, and each can grow to twice `log_mb`. They never get shorter, not even with a lower `log_mb` later. If the disk is too small for them, the server clears the log when the disk is full and goes on.
 
 It doesn't take more memory. You can change it at every start, up or down, and the most is 16384.

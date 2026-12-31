@@ -2,7 +2,7 @@
 
 One program, one folder. Everything the server keeps is in the folder you give it, and one program uses that folder at a time.
 
-> There's no release yet, and a newer version doesn't have to open an older one's files. Don't keep anything in Hemolith that you can't lose.
+> There's no release yet, and a newer version doesn't have to open an older one's files. It also has [known faults](differences.md#known-faults), so never keep your only copy of anything in Hemolith.
 
 ## The commands
 
@@ -11,12 +11,14 @@ One program, one folder. Everything the server keeps is in the folder you give i
 | `hemolith setup FOLDER NAME` | Makes the folder if there isn't one, and an admin. Shows the password once. |
 | `hemolith create-database FOLDER NAME` | Makes an empty database |
 | `hemolith remove-database FOLDER NAME` | Removes a database and everything in it, for good |
-| `hemolith databases FOLDER` | Lists the databases, and says why if one can't be used |
+| `hemolith databases FOLDER` | Lists the databases, one on each line, and says why if one can't be used |
 | `hemolith serve FOLDER [SETTING=VALUE …]` | Runs the server. It won't start until there's an admin. |
 
 **Only give `setup` a new folder, or one that Hemolith made.** Anywhere else it can replace files of yours that are called `data.new`, `log0` or `log1`, in a folder called `users`. If the first setup was stopped partway, start again with a new folder.
 
 Stop the server before you run any of the others. While it's running, you can make, remove and list databases [over HTTP](users.md#every-action).
+
+The folder's name and any name you give have to be UTF-8, without the character U+FFFD. If a database's name has a line break in it, the list shows that as `\u{a}`.
 
 To stop the server, send it `SIGTERM`, as `kill` does, or press Ctrl+C. It gives the requests that are running 10 seconds to finish. Then it moves what's in the logs into the databases' own files, so that the next start is quicker, and ends with 0.
 
@@ -39,10 +41,20 @@ Give them after the folder, as in `hemolith serve data port=8000 cache_mb=256`. 
 | `memory_mb` | `128 MB` | The most memory that **one request** can use to work out its answer. It isn't a limit for the whole server. See [memory](#memory). |
 | `work` | `1000000000` | The most work that one request can do. Each row, link or index entry it reads counts as one. |
 | `rows` | `10000000` | The most rows in one answer |
+| `log_mb` | `64 MB` | How big each database's log gets before the server clears it. At most 16384. See [below](#a-bigger-log). |
 | `host_name` | none | A name that the server can be reached by. You can give it more than once. See [other computers](#other-computers). |
 | `unprotected_address` | none | Another address to listen on, in place of `127.0.0.1`. See [other computers](#other-computers). |
 
-These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes`, `stop_time_ms` and `log_mb`. `hemolith/server/settings.blood` says what each one does.
+These are rarely worth changing: `turn_wait_ms`, `max_head_bytes`, `max_headers`, `max_body_bytes`, `max_structure_body_bytes`, `max_manage_body_bytes`, `max_bodies_bytes`, `structures_running`, `max_reading_bytes`, `reading_bytes_per_byte`, `query_reading_bytes`, `structure_reading_bytes`, `small_reading_bytes`, `head_time_ms`, `request_time_ms`, `idle_time_ms`, `first_piece_bytes`, `piece_bytes` and `stop_time_ms`. `hemolith/server/settings.blood` says what each one does.
+
+### A bigger log
+
+**If long loads keep stopping, try `log_mb=256`.** Every change goes to the database's log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait. A bigger log puts that off, and costs this:
+
+- **Disk space.** The log can take up to four times `log_mb` for each database, and its files never get shorter.
+- **Time to start after a crash.** The server goes through the whole log of a database before it can be used.
+
+`hemolith/program/README.md` says what was measured.
 
 ## Memory
 
@@ -94,12 +106,12 @@ It never has a password, a value or the text of a query in it. If the log can't 
 
 Then start the server. It finishes what was saved but not yet tidied up, and then it listens. If that takes a database more than 5 seconds, the server listens without it. Until that one is ready, requests to it get `database_unavailable`, so send them again in a moment.
 
-- **A change that was answered is still there.** The server only answers once the change is on the disk.
+- **If you got a whole answer with `"complete":true`, the change is still there,** apart from what's in [known faults](differences.md#known-faults). The server only answers once the change is on the disk. An error [says what it means](changes.md#what-an-error-tells-you).
 - A change that wasn't answered happened as a whole, or not at all. If it had a [`write_id`](changes.md#if-you-dont-hear-back), send it again to find out which.
 
 ## Backups
 
-**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, make a folder with a database in it:
+**For now, the only backup is a copy of the folder, made while the server is stopped.** To try it, with `hemolith` on your `PATH`, make a folder with a database in it:
 
 ```sh
 cd "$(mktemp -d)" &&
@@ -111,7 +123,7 @@ This copies the folder, waits until the copy is on its disk, and lists what's in
 
 ```sh
 cp -aL data copy &&
-find copy -exec sync {} + &&
+find copy -exec sync {} + && sync . &&
 hemolith databases copy
 ```
 
@@ -120,11 +132,14 @@ shipping
 ```
 
 - **Stop the server first.** The files change while it runs, and a copy made then may be no good.
-- **Don't leave out `sync`.** Until it's finished, a power cut can still take the copy. If any of the three commands fails, don't trust the copy.
+- **If a database is on another disk, make sure that the disk is there.** Without it, the copy can have an older version of the database, or none.
+- **Don't leave out `sync`.** Until both have finished, a power cut can still take the copy. The `.` is the folder that the copy is in, so change it if you copy to somewhere else. If any of the commands fails, don't trust the copy.
+- **Read the whole list.** If a database can't be used, the list says so, and the command still ends as if all was well.
 - **Use `-L`, as above.** If you've put a database on another disk and left a link to it, `cp -a` alone copies the link and leaves the database out.
 - **Copy to a name that isn't there yet.** If `copy` is there already, `cp` puts the new one inside it, and you'd be looking at the old one.
 - **Copy all of it, and put all of it back.** The list of databases and the users are in `users`, and the rows are in `databases`. An older `users` doesn't know the databases that were made after it.
-- **Check the copy by starting a server on it,** on another port, and asking it something you know the answer to. `hemolith databases` only shows that the files open.
+- **Check the copy by starting a server on it,** on another port. Ask each database for something that you changed just before the copy. `hemolith databases` only shows that the files open.
+- Keep your last good copy until you've done that.
 - **Keep it as private as the server.** It has every row, and a hash of everybody's password.
 - Keep it on another computer or disk. A copy can only be opened by a version that uses the same files.
 
@@ -161,6 +176,6 @@ Without that, you get `unknown_host`. The check is there so that a web page can'
 One database in trouble doesn't stop the others.
 
 - **It can't be opened.** Requests to it are refused with `database_unavailable`, and the log says why. If the trouble could pass, such as a full disk, the server tries again after 1, 10 and 60 seconds, then leaves it until the next start. If it can't pass, such as damage or a folder that's missing, it doesn't try again.
-- **Its disk doesn't answer at all.** Requests to that database can wait for as long as the disk does, whatever their time limit, and new ones soon get `too_busy`. The other databases carry on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
+- **Its disk doesn't answer, and gives no error.** Requests that need it wait until it does, whatever their time limit, and new ones soon get `too_busy`. The other databases go on. If it happens while the server starts, it runs without that database, and opens it once the disk answers.
 - **Its disk fails while the server is running.** The server closes the database and opens it again by itself. A change that was being saved gets an error with `"maybe_done":true`.
 - **Its disk fails just as you make it or remove it.** If the answer has `"maybe_done":true`, nobody knows yet whether it's there. Requests to it are refused until the server has found out. Then it's either there with everything in it, or gone.
