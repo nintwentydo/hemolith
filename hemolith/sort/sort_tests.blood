@@ -146,13 +146,42 @@ test "sort: any amount of memory gives what a plain sort gives" (seed: u64) {
     }
 }
 
-test "sort: a file left by a crash is cleared up" {
+test "sort: a file that's there already is somebody else's, and stays as it is" {
     provide { std.sys.MemFs, SpoilerState, SpoiltFs } {
-        std.sys.Fs.write("/tmp-sort", Vec.filled<u8>(5000, 9))?
+        let own = Vec.filled<u8>(5000, 9)
+        std.sys.Fs.write("/tmp-sort", own.clone())?
+        std.sys.Fs.make_dir_all("/tmp-sort.1")?
         let r = std.rand.seeded(5)
         let all = some(mut r, 300)
-        assert same(all, plainly(all), sort_them(all, 1000)?)
-        assert !std.sys.Fs.exists("/tmp-sort")?
+        for memory in [1000u64, 10_000_000] {
+            assert same(all, plainly(all), sort_them(all, memory)?)
+            // Its own file is gone, and nothing else is.
+            assert std.sys.Fs.read("/tmp-sort")? == own && std.sys.Fs.exists("/tmp-sort.1")? && !std.sys.Fs.exists("/tmp-sort.2")?
+        }
+        // So it is after an error, whether that's from the disk or because every name is taken.
+        Spoiler.set(Faults { write: 2 })
+        assert (try sort_them(all, 1000)) is .Err(.DiskFull)
+        Spoiler.set(Faults { remove: 1 })
+        assert (try sort_them(all, 1000)) is .Err(.Disk { .. })
+        assert std.sys.Fs.read("/tmp-sort")? == own
+        for n in 2u64..MOST_NAMES { std.sys.Fs.write("/tmp-sort.$n", [n.to_u8()])? }
+        Spoiler.set(Faults {})
+        assert (try sort_them(all, 1000)) is .Err(.Disk { kind: .Exists })
+        assert Spoiler.seen().opened == 0 && Spoiler.seen().removes == 0
+        for n in 2u64..MOST_NAMES { assert std.sys.Fs.read("/tmp-sort.$n")? == [n.to_u8()] }
+        assert std.sys.Fs.read("/tmp-sort")? == own
+    }
+}
+
+test "sort: two at once with the same path don't get in each other's way" {
+    provide { std.sys.MemFs } {
+        let r = std.rand.seeded(6)
+        let (one, two) = (some(mut r, 200), some(mut r, 200))
+        let a = Sorter.open("/tmp-sort", 1000)?
+        defer a.give_up()
+        for e in one { a.add(e.group, e.key, e.value)? }
+        assert same(two, plainly(two), sort_them(two, 1000)?)
+        assert a.len() == 200 && !std.sys.Fs.exists("/tmp-sort")?
     }
 }
 
