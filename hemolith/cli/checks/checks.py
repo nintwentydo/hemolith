@@ -504,6 +504,10 @@ def again_is_about_the_last_unclear_write(b):
     ends(b.run("shell", stdin=b"add 1;\nadd 2;\nagain\n", port=server.port), 4, "Request: add 1;")
     assert [json.loads(s[4])["query"] for s in server.seen] == ["add 1;", "add 2;", "add 1;"]
     ends(b.run("shell", stdin=b"add 1;\nagain\n", port=shop().port), 0, "every write so far has a clear ending")
+    # A refusal of `again` says nothing about the write it asked about, which may have happened.
+    server = hostile.Server(unsure("odd"), hostile.reply(hostile.BAD_LOGIN, 401))
+    said = ends(b.run("shell", stdin=b"add 1;\nagain\n", port=server.port), 4)[2]
+    assert len(server.seen) == 2 and "Code: bad_login" in said and "Nothing changed" not in said, said
 
 
 @check
@@ -666,7 +670,7 @@ def a_stopped_write_is_never_lost(b):
 
     with client.Server(b.server.program) as server, ThreadPoolExecutor(each) as pool:
         file, before = b.write("its password", server.passwords["ann"] + "\n"), 0
-        for turn in range(18):
+        for turn in range(72):
             jobs = [(k, ("started", "connected", "asked", "answered")[(k + turn) % 4], chance.uniform(0, 0.03), chance.choice((signal.SIGINT, signal.SIGTERM)), (k * 5 + turn) % 3 == 0)
                     for k in range(each)]
             seen += pool.map(stop_one, jobs)
@@ -674,9 +678,12 @@ def a_stopped_write_is_never_lost(b):
             times = [(total - before) // 4 ** k % 4 for k in range(each)]
             assert times == [1] * each and total - before < 4 ** each, f"these happened this many times: {dict(zip(range(each), times))}, after {list(zip(jobs, seen[-each:]))}"
             before = total
-    # Enough of them have to have been stopped at each point, or this shows nothing.
-    stopped = [len(got_to) for kind, got_to in seen if kind == "stopped"]
-    assert len(seen) == 252 and all(stopped.count(n) >= 10 for n in (1, 2, 3)), f"stopped after this many steps: {sorted(stopped)}"
+            # Enough of them have to be stopped at each point, or this shows nothing. A slow build or a busy machine needs more turns.
+            stopped = [len(got_to) for kind, got_to in seen if kind == "stopped"]
+            enough = all(stopped.count(n) >= 10 for n in (1, 2, 3))
+            if turn >= 17 and enough:
+                break
+    assert enough, f"stopped after this many steps: {sorted(stopped)}"
 
 
 @check
@@ -1046,6 +1053,12 @@ def the_shell_from_a_pipe(b):
     server = shop(lose=range(2, 8))
     ends(run("bad;\nadd 1;\nadd 2;\n", server.port), 4)
     assert len(server.kept) == 2
+    # `exit` doesn't hide it, and nothing after that is sent.
+    for word in ("exit", "quit"):
+        server = shop()
+        ends(run(f"bad;\nselect 1;\n{word}\nselect 2;\n", server.port), 1, "Code: bad")
+        assert len(server.asked) == 2
+        ends(run(f"add 1;\n{word}\n", hostile.Server(hostile.reply(hostile.error(False, True), 500)).port), 4)
     # A request with no end is never sent.
     server = shop()
     got = ends(run("select 1;\ndelete a", server.port), 2, "no ; at its end")

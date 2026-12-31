@@ -723,7 +723,11 @@ def check_early(command, folder):
                         found = e
                     quickest = min(quickest, time.monotonic() - started)
                     # Without a name, it says nothing about this write. The server never had all of it, so it can't have happened either.
-                    if matches(found, "body_too_big", do == "write") != named or isinstance(found, typed.Whole):
+                    if named:
+                        right = matches(found, "body_too_big", do == "write")
+                    else:
+                        right = isinstance(found, typed.NotRun) if who == "Python" else found.outcome == "no_answer"
+                    if not right:
                         failures.append(f"{who}: a {do} got an early refusal {'with' if named else 'without'} its name, and made this of it: {str(found)[:300]}")
                     if quickest < 4:
                         break
@@ -802,7 +806,7 @@ def check(stand_in, command, folder, only=None, seed=1):
 
 # Mistakes in stub_driver.py, and which part has to notice each.
 CAUGHT_BY = {"rounds": "values", "loses_places": "values", "empty_is_missing": "values", "sorts_json": "values", "short_answer": "odd", "ignores_http_end": "odd",
-             "reads_a_change": "odd", "trusts_nameless": "odd", "forgets_time": "endless", "deaf_while_sending": "endless"}
+             "reads_a_change": "odd", "trusts_nameless": "odd", "forgets_time": "endless", "early_is_refusal": "endless", "deaf_while_sending": "endless"}
 
 
 def main():
