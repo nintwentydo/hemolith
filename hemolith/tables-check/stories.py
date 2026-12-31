@@ -516,12 +516,32 @@ def a_reply_that_went_doesnt_come_back():
     return events + request(key="went", print=1) + request(key="went", print=2)
 
 
-@story("write ID: expired", needs="expiry")
+@story("the clock went back", "write ID: expired", needs="expiry")
+def a_write_below_a_reply_that_went():
+    """A layer that forgets which replies went takes this write as new. It could be one that already ran."""
+    events = restructure(table("A", field("n", "int"))) + request(key="above", print=1) + [["clock", {"ms": 2 * DAY}]]
+    # This clears the reply away, and then the clock goes back to when it was saved.
+    events += request(key="later", print=1) + [["clock", {"ms": -2 * DAY}]] + request(key="below", print=1, at=-1) + [["clock", {"ms": 2 * DAY}]]
+    return events + request(key="above", print=1) + request(key="below", print=1)
+
+
+@story("the clock went back", "write ID: same", "write ID: different", needs="expiry")
+def a_write_saved_after_the_clock_went_back():
+    """Its reply is new, whatever the clock said before."""
+    events = restructure(table("A", field("n", "int"))) + request(key="before", print=1) + [["clock", {"ms": -DAY * 5 // 4}]]
+    again = request(key="after", print=1) + request(key="after", print=2)
+    return events + again + [["reopen"]] + again
+
+
+@story(BELOW, GONE, needs="expiry")
 def a_new_id_that_hears_about_a_higher_one():
-    """One that was never saved can hear that it's too old, because a reply with a higher ID has gone. Then so does every lower one."""
+    """One that was never saved can hear that it's too old, because a reply with a higher ID has gone. Then so does every other one below that
+    reply, and the write that it was for."""
     hour = DAY // 24
     events = restructure(table("A", field("n", "int"))) + request(key="went", print=1, at=10 * hour) + [["clock", {"ms": 35 * hour}]]
-    return events + request(key="lower", print=1, at=-26 * hour) + [["clock", {"ms": -75 * hour}]] + request(key="lowest", print=1, at=48 * hour)
+    # Tables on the disk only clear it away with the next write.
+    events += request(key="lower", print=1, at=-26 * hour) + request(key="later", print=1) + [["clock", {"ms": -75 * hour}]]
+    return events + request(key="lowest", print=1, at=48 * hour) + request(key="between", print=1, at=49 * hour + 1) + request(key="went", print=1)
 
 
 @story("a row that takes several pages")
