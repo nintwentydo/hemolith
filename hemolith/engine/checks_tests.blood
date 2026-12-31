@@ -22,6 +22,7 @@ priv fn a_shop() -> str {
 }
 
 /// How the damage was noticed, for one changed byte at a time.
+@derive(Copy)
 priv struct Noticed { refused: u64 = 0, found: u64 = 0, same: u64 = 0, in_pages: u64 = 0 }
 
 /// Changes a byte in a server's files, one at a time, and fails if that made a difference that nobody noticed. With `is_moved`, all that's in

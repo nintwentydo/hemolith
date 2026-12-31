@@ -31,7 +31,7 @@ test "round trip: an empty database, and one with tables and no rows" {
 }
 
 /// Exports a table with one row of `size` bytes of text, from before a field with a default of 70,000 bytes was added.
-priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, std.sys.IoError, Error } {
+priv fn export_grown(size: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, hemolith.run.ChangeError, hemolith.value.Error, std.sys.IoError } {
     for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
     hemolith.tables.create("/db", small())?
     {
@@ -152,7 +152,7 @@ test "round trip: the time that old writes are refused from never goes back" {
 priv fn last_part(text: str) -> str { text[text.len() - std.num.min(300, text.len())..].clone() }
 
 /// Exports a table called T with this rule, and a row that keeps it. It gives back what a full check of that says.
-priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, std.sys.IoError, Error } {
+priv fn with_rule(rule: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.tables.Error, std.sys.IoError } {
     for folder in ["/db", "/out"] { if std.sys.Fs.exists(folder)? { std.sys.Fs.remove_tree(folder)? } }
     hemolith.tables.create("/db", small())?
     {

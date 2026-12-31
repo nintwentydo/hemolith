@@ -67,6 +67,6 @@ priv fn declared_choices(s: hemolith.schema.Schema, number: u32) -> str {
 /// With its length, so that no two lists of texts look the same.
 priv fn in_full(text: str) -> str { "${text.len()}:$text" }
 
-priv fn maybe(name: Option<str>) -> str { match name { .Some(name) => in_full(name), .None => "-" } }
+priv fn maybe(name: Option<str>) -> str { match name { .Some(text) => in_full(text), .None => "-" } }
 
 priv fn name_at(t: hemolith.schema.Table, slot: u16) -> str { match t.field(slot) { .Some(f) => f.name.clone(), .None => "?" } }
