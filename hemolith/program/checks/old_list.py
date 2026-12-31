@@ -236,13 +236,13 @@ def not_its_own(program):
 def mixed_up(program):
     """Someone's file has the name of one of the server's, or a folder was copied over another. The files of a removed database only go
     if they're surely its own, and nobody is ever given another database's rows."""
-    names = ("with a file", "with a link", "a mix", "copied over", "in use", "plain")
+    names = ("with a file", "with a link", "a mix", "copied over", "in use", "plain", "lock moved", "another's data")
     with Real(program, names) as server:
         server.start()
         for n, name in enumerate(names):
             fill(server.client(), name, n)
         end(server)
-        named, linked, mix, over, used, plain = (server.data / "databases" / str(i + 1) for i in range(6))
+        named, linked, mix, over, used, plain, locked, wrong = (server.data / "databases" / str(i + 1) for i in range(8))
         # A finished database has no file with this name, so the server didn't make it.
         (named / "data.new").write_text("mine")
         # Someone moved the log to another disk.
@@ -254,38 +254,46 @@ def mixed_up(program):
             if not path.name.startswith("database."):
                 shutil.copy(path, over)
         (over / next(plain.glob("database.*")).name).touch()
-        had = {path: contents(server, path.name) for path in (mix, over)}
+        # Its own mark says that it's this database, and only the file knows better.
+        shutil.copy(plain / "data", wrong)
+        had = {path: contents(server, path.name) for path in (mix, over, wrong)}
         rows_there = len(elsewhere.read_bytes())
 
-        # Another server was given a link to this one, and is using it.
+        # Another server was given a link to these two, and is using them. The lock of the second is somewhere else.
+        (locked / "lock").rename(server.folder / "lock-somewhere-else")
+        (locked / "lock").symlink_to(server.folder / "lock-somewhere-else")
         other = server.folder / "other"
         (other / "data/databases").mkdir(parents=True)
         shutil.copytree(server.data / "users", other / "data/users")
-        (other / "data/databases" / used.name).symlink_to(used)
+        for path in (used, locked):
+            (other / "data/databases" / path.name).symlink_to(path)
         with Real(program, there=(other, server.passwords)) as second:
             second.start()
-            need(rows(second.client(), "in use") == [4], "the other server can't use it, so this shows nothing")
+            need(rows(second.client(), "in use") == [4] and rows(second.client(), "lock moved") == [6], "the other server can't use them, so this shows nothing")
             server.start()
             c = server.client()
-            for name in ("a mix", "copied over"):
+            for name in ("a mix", "copied over", "another's data"):
                 need(rows(c, name) == "database_unavailable", f"{name}: a folder with two databases' files gave {rows(c, name)}")
-            need(rows(c, "in use") == "database_unavailable", f"two servers use one database at once: {rows(c, 'in use')}")
+            for name in ("in use", "lock moved"):
+                need(rows(c, name) == "database_unavailable", f"two servers use one database at once: {rows(c, name)}")
             for name in names:
                 c.manage("remove_database", database=name)
             until(lambda: not plain.exists(), "the plain database's files are gone")
             settle(server, c)
-            until(lambda: all(f"databases/{path.name} stays" in server.log() for path in (named, linked, mix, over, used)), "the log says which folders stay")
+            until(lambda: all(f"databases/{path.name} stays" in server.log() for path in (named, linked, mix, over, used, locked, wrong)), "the log says which folders stay")
             end(server)
-            second.client().ask("insert into T set n = 40", database="in use")
+            for name in ("in use", "lock moved"):
+                second.client().ask("insert into T set n = 40", database=name)
             end(second)
             second.start()
-            need(rows(second.client(), "in use") == [4, 40], f"another server's rows are gone: {rows(second.client(), 'in use')}")
+            for name, first in (("in use", 4), ("lock moved", 6)):
+                need(rows(second.client(), name) == [first, 40], f"another server's rows are gone from '{name}': {rows(second.client(), name)}")
             end(second)
         need([p.name for p in named.iterdir()] == ["data.new"] and (named / "data.new").read_text() == "mine", f"someone's data.new is gone: {sorted(p.name for p in named.iterdir())}")
         need((linked / "log0").is_symlink() and len(elsewhere.read_bytes()) >= rows_there > 0, "the log that someone moved is gone, or nobody can tell where it is")
         for path, files in had.items():
             need(contents(server, path.name) == files, f"files of a folder that's a mix of two databases have changed: {sorted(contents(server, path.name))}")
-        for path in (named, linked, mix, over, used):
+        for path in (named, linked, mix, over, used, locked, wrong):
             need(f"databases/{path.name} stays" in server.log(), f"it said nothing about databases/{path.name}, which it left: {server.log()}")
 
 

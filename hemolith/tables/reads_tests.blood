@@ -47,7 +47,7 @@ priv fn read_it_all(schema: hemolith.schema.Schema) needs { hemolith.run.Rows } 
 }
 
 test "reads: one call can go through hundreds of entries, and a delete finds every row that points at it" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([
             new_table("P", [int_field("n")], [], .None),
             new_table("C", [int_field("n"), ref_field("stays", ["P"], .Restrict), ref_field("goes", ["P"], .Cascade), ref_field("clears", ["P"], .SetNull)], [], .None),
@@ -105,7 +105,7 @@ priv fn last_copied(m: Moment) -> u64 { m.s.desk.with { mut d => if d.len_linear
 priv const PAST_A_PART: u64 = MOST_COPIED + 1
 
 test "reads: no more is copied out of a tree than the rows or numbers that a batch still takes, and one to see if there's more" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [int_field("n"), ref_field("p", ["P"], .Restrict)], [], .None), new_index("C", ["n"])])?
         defer db.close()
         let s = db.open_session()?
@@ -154,7 +154,7 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
 }
 
 test "reads: row number 0 has no links, not even from rows whose reference is missing, and the tree is still searched for them" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         // One tree for one target table, one for several, and one that has both ends of a link.
         let db = database_of([
             new_table("P", [int_field("n")], [], .None), new_table("Q", [int_field("n")], [], .None),

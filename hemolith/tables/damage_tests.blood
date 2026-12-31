@@ -113,7 +113,7 @@ priv fn try_every_place(m: Moment, tree: u64, spot: u64, mut page: u32, want: [u
 }
 
 /// A database where `SPREAD` rows of C point at the first P, and each row of D points at a P of its own. All of them have the same `n`.
-priv fn spread_out() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+priv fn spread_out() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
     let o = small()
     o.store.cache_bytes = 67_108_864
     create("/db", o)?
@@ -201,7 +201,7 @@ priv fn all_users(m: Moment, i: u64, target: RowKey) -> Vec<u64> needs { std.sys
 }
 
 test "damage: rows read in order are never left out without an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = spread_out()?
         defer db.close()
         let s = db.open_session()?
@@ -218,7 +218,7 @@ test "damage: rows read in order are never left out without an error" {
 }
 
 test "damage: an index read forwards or backwards never leaves rows out without an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = spread_out()?
         defer db.close()
         let page = FIRST_PAGE
@@ -239,7 +239,7 @@ test "damage: an index read forwards or backwards never leaves rows out without 
 }
 
 test "damage: the links of a row, and the rows that have links, are never left out without an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = spread_out()?
         defer db.close()
         let page = FIRST_PAGE
@@ -259,7 +259,7 @@ test "damage: the links of a row, and the rows that have links, are never left o
 }
 
 test "damage: a delete never misses a row that points at the one it deletes without an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = spread_out()?
         defer db.close()
         let s = db.open_session()?
@@ -278,7 +278,7 @@ test "damage: a delete never misses a row that points at the one it deletes with
 }
 
 test "damage: two rows with the same key are never the wrong two without an error" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = spread_out()?
         defer db.close()
         let s = db.open_session()?

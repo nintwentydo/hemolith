@@ -520,13 +520,25 @@ class Shapes:
             mend = [f"insert into Person set id = '{late}', name = 'late', n = 1, boss = {self.pick('null', someone())}"]
             return self.rng.sample(ways, self.pick(1, 1, 2)), mend + (["delete from Link where true"] if self.one_link else [])
 
+        def let_go(id):
+            other = f"'{self.people[-1]}'" if self.people else id
+            own = [f"update {table} set {to} = {other} where {to} = {id}" for table, to in (("Post", "author"), ("Post", "about"), ("Person", "boss"), ("Link", "by"))]
+            return own + ["delete from Link where true" if self.both else f"delete from Link where a = {id} or b = {id}", f"delete from Liked where person = {id}"]
+
         def gone():
             id = someone()
-            other = f"'{self.people[-1]}'" if self.people else id
-            mend = [f"update {table} set {to} = {other} where {to} = {id}" for table, to in (("Post", "author"), ("Post", "about"), ("Person", "boss"), ("Link", "by"))]
-            return [f"delete from Person where id = {id}"], mend + ["delete from Link where true" if self.both else f"delete from Link where a = {id} or b = {id}", f"delete from Liked where person = {id}"]
+            return [f"delete from Person where id = {id}"], let_go(id)
+
+        def gone_quietly():
+            """Nothing points at the row by the time it goes, or next to nothing. Then something may point at it all the same."""
+            id = someone()
+            own = let_go(id)
+            if self.chance(0.2):
+                own.pop(self.rng.randrange(len(own)))
+            again = self.pick("", "", f"update Post set {self.pick('author', 'about')} = {id} where {self.simple('at')}", f"insert into Post set id = '{fresh()}', author = {id}, at = 5, kind = 'x'")
+            return ["; ".join(own + [f"delete from Person where id = {id}"])] + [again] * bool(again), let_go(id) if again or self.chance(0.5) else []
         broken, mend = [], []
-        for make in self.rng.sample([lambda: twice("Link", f"update Link set {self.pick('a', 'b')} = {someone()} where {self.pick('true', self.simple('w'))}"), same_pair, same_name, not_yet, gone,
+        for make in self.rng.sample([lambda: twice("Link", f"update Link set {self.pick('a', 'b')} = {someone()} where {self.pick('true', self.simple('w'))}"), same_pair, same_name, not_yet, gone, gone_quietly, gone_quietly,
                                      lambda: twice("Liked", f"update Liked set {self.pick('post = ' + self.id_of('Post'), 'person = ' + someone())} where true")], self.pick(1, 1, 2)):
             a, b = make()
             broken += a

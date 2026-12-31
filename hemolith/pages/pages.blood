@@ -87,7 +87,7 @@ impl Show for Error {
             .WriteStopped => s.push("this write already failed, so it can only be dropped"),
             .OutOfOrder { at } => s.push("entry $at isn't after the one before it, and a bulk load needs its keys in order"),
             .NotHemolith => s.push("this isn't a Hemolith data file"),
-            .OtherFormat { found } => s.push("this file is in format $found, and this version of Hemolith reads format $FORMAT"),
+            .OtherFormat { found } => s.push("this file is in format $found, and this version of Hemolith reads format $FORMAT. ${if found < FORMAT { "Export it with the version that made it, and load that into this one" } else { "A newer version made it, so use that one" }}"),
             .OtherPageSize { found } => s.push("this file has pages of $found bytes, and this version of Hemolith uses $PAGE"),
             .ExtraTooLong { len } => s.push("a root slot was given $len extra bytes, and has room for $SLOT_EXTRA"),
             .OtherWritesLoad => s.push("this tree was loaded for another write"),

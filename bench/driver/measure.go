@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
 	"math/bits"
 	"os"
@@ -66,15 +67,41 @@ type Measurement struct {
 	Wrong        int64    `json:"wrong"`
 	Examples     []string `json:"examples,omitempty"`
 	StoppedEarly bool     `json:"stopped_early,omitempty"`
+	// How many orders there were when the timing of a workload that writes began. How far a database got while it warmed up makes a difference to it.
+	Orders int64 `json:"orders,omitempty"`
 	// When no client got an answer for a second or more, in the repeats that count and while settling. An empty list says that we looked.
 	Stops         []Stop `json:"stops"`
 	SettlingStops []Stop `json:"settling_stops,omitempty"`
 	ClientLimit   int    `json:"client_cores_allowed"`
 	PoolBytes     int64  `json:"client_pool_bytes"` // the client's own memory, before it asked anything
-	// Warming up, before the lock was taken.
+	// Warming up, before the lock was taken, and the short while just before the timing.
 	Settling []Stretch `json:"settling"`
+	Warming  Warming   `json:"warming"`
 	// One small write and flush on this disk, just before a workload that writes was timed.
 	Flush *Flush `json:"flush_us,omitempty"`
+}
+
+// Warming is how the requests went that weren't timed. A database that fails or gets something wrong there isn't clean when it's timed.
+type Warming struct {
+	Requests int64    `json:"requests"` // the ones with an answer
+	Errors   int64    `json:"errors"`
+	Timeouts int64    `json:"timeouts"`
+	Wrong    int64    `json:"wrong"`
+	Examples []string `json:"examples,omitempty"`
+}
+
+func (w *Warming) merge(o Warming) {
+	w.Requests, w.Errors, w.Timeouts, w.Wrong = w.Requests+o.Requests, w.Errors+o.Errors, w.Timeouts+o.Timeouts, w.Wrong+o.Wrong
+	w.Examples = append(w.Examples, o.Examples[:min(len(o.Examples), max(0, 5-len(w.Examples)))]...)
+}
+
+func (w *Warming) add(what string, ts []tally) {
+	for _, t := range ts {
+		for _, e := range t.examples { // if the rest goes wrong, there's no file to find them in
+			fmt.Fprintf(os.Stderr, "while warming up, %s: %s\n", what, e)
+		}
+		w.merge(Warming{t.took.total, t.errors, t.timeouts, t.wrong, t.examples})
+	}
 }
 
 type counters struct {
@@ -309,13 +336,20 @@ func (b *Bench) stillThere(ctx context.Context) (said string, answers bool) {
 	return fmt.Sprintf("but another connection got its answer in %.3f s", time.Since(began).Seconds()), true
 }
 
+// seedFor decides what a burst draws, and depends on nothing else. So for reads, every database gets the same questions, however long it took to warm up. Writes
+// are drawn in the same way too, but the ID and the time of a new order, the next status, and which order is deleted next follow from the writes before.
+func (b *Bench) seedFor(workload, what string, n, number int) uint64 {
+	h := fnv.New64a()
+	fmt.Fprintf(h, "%d %s %s %d %d", b.seed, workload, what, n, number)
+	return h.Sum64()
+}
+
 // burst runs one workload with n clients for a while, and returns what each saw, and when none of them saw anything.
-func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration) (*seen, error) {
+func (b *Bench) burst(ctx context.Context, workload string, n int, length time.Duration, seed uint64) (*seen, error) {
 	clients, err := b.connect(ctx, n)
 	if err != nil {
 		return nil, err
 	}
-	b.seed++
 	limited := slowKind(workload)
 	tallies := make([]tally, n)
 	var wg sync.WaitGroup
@@ -340,7 +374,7 @@ func (b *Bench) burst(ctx context.Context, workload string, n int, length time.D
 	end := start.Add(length)
 	for i := range n {
 		wg.Go(func() {
-			w := newWorker(b.work, clients[i], i, n, b.seed)
+			w := newWorker(b.work, clients[i], i, n, seed)
 			t := &tallies[i]
 			t.took = &times{}
 			before := time.Now()
@@ -422,27 +456,30 @@ const (
 	longestStretch  = 20.0 // for one that mostly waits for the disk
 )
 
+// settled is what we saw while a workload warmed up.
+type settled struct {
+	stretches []Stretch
+	stops     []Stop
+	warming   Warming
+}
+
 // settle runs a workload until each request costs the same as before, or until most.
-func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (out []Stretch, stops []Stop, err error) {
+func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Duration) (*settled, error) {
+	out := &settled{}
 	began := time.Now()
 	from, requests, seconds := b.meter.now(), int64(0), 0.0
-	for {
-		s, err := b.burst(ctx, workload, n, time.Second)
+	for number := 0; ; number++ {
+		s, err := b.burst(ctx, workload, n, time.Second, b.seedFor(workload, "settling", n, number))
 		if err != nil {
-			return nil, nil, err
+			return nil, err
 		}
-		stops = append(stops, s.stops...)
+		out.stops = append(out.stops, s.stops...)
+		out.warming.add(workload, s.tallies)
 		last, none := s.start, false
 		for _, t := range s.tallies {
 			requests += t.took.total
 			if t.last.After(last) {
 				last = t.last
-			}
-			for _, e := range t.examples {
-				if !strings.HasPrefix(e, "error") {
-					continue // wrong answers are counted when it's measured
-				}
-				fmt.Fprintf(os.Stderr, "while settling %s with %d clients: %s\n", workload, n, e)
 			}
 			none = none || t.none
 		}
@@ -455,11 +492,11 @@ func (b *Bench) settle(ctx context.Context, workload string, n int, most time.Du
 		over := time.Since(began) >= most || none || workload == "delete_order" && b.work.nextDelete.Load() > b.work.orders/4 // leave enough to time
 		if seconds >= shortestStretch && (cpu >= enoughCPU || seconds >= longestStretch) || over && seconds >= shortestStretch {
 			each := float64(max(requests, 1))
-			out = append(out, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
+			out.stretches = append(out.stretches, Stretch{seconds, float64(requests) / seconds, 1e6 * cpu / each, float64(now.rops-from.rops) / each})
 			from, requests, seconds = now, 0, 0
 		}
-		if over || level(out) {
-			return out, stops, nil
+		if over || level(out.stretches) {
+			return out, nil
 		}
 	}
 }
@@ -487,24 +524,20 @@ func level(s []Stretch) bool {
 
 func (b *Bench) measure(ctx context.Context, workload string, n, repeats int, warm, length time.Duration, cores int) (*Measurement, error) {
 	m := &Measurement{Database: b.name, Workload: workload, Clients: n, Started: time.Now().UTC().Format(time.RFC3339), ClientLimit: cores, Repeats: []Repeat{}, Stops: []Stop{}}
-	warming, err := b.burst(ctx, workload, n, warm)
+	warming, err := b.burst(ctx, workload, n, warm, b.seedFor(workload, "warming up", n, 0))
 	if err != nil {
 		return nil, err
 	}
-	// Nothing here is timed, but a failure still matters. It can leave a write with an unknown outcome.
-	for _, t := range warming.tallies {
-		for _, e := range t.examples {
-			if strings.HasPrefix(e, "error") {
-				fmt.Fprintf(os.Stderr, "while warming up %s with %d clients: %s\n", workload, n, e)
-			}
-		}
+	m.Warming.add(workload, warming.tallies)
+	if isWrite(workload) {
+		m.Orders = b.work.orders + b.ledger.Orders - int64(len(b.ledger.Deleted))
 	}
 	all := &times{}
 	for len(m.Repeats) < repeats {
 		retries, refused := b.db.Retries(), b.ledger.Refused
 		before := b.meter.now()
 		watch := watchForFreezes()
-		s, err := b.burst(ctx, workload, n, length)
+		s, err := b.burst(ctx, workload, n, length, b.seedFor(workload, "repeat", n, len(m.Repeats)))
 		frozen := watch.stop()
 		if err != nil {
 			return nil, err

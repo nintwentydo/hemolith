@@ -1523,8 +1523,8 @@ class Recording(unittest.TestCase):
                                            ("stopped", waits, "Stopping\n", False), ("killed", "echo; kill -TERM $$", "", False),
                                            ("stopped", waits, "Stopped\nStopping\n", False), ("stopped", waits, "Stopped", False)):
             with self.subTest(how=how, script=script, log=log):
-                real, before = histories.Real.__new__(histories.Real), self.recorder.problems
-                real.data, real.starts, real.log_path, real.plug = self.folder, 1, self.folder / "log", None
+                real, before = histories.Real("p", there=(self.folder, {})), self.recorder.problems
+                real.data, real.starts, real.log_path = self.folder, 1, self.folder / "log"
                 real.log_path.write_text(log)
                 real.process = subprocess.Popen(["sh", "-c", script], stdout=subprocess.PIPE)
                 real.process.stdout.readline()

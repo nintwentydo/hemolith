@@ -30,7 +30,7 @@ priv const MAX_LINE_BYTES: u64 = 268_435_456
 /// Far more than any question needs, apart from the ones that ask for too much on purpose.
 priv const LIMITS: hemolith.run.Limits = hemolith.run.Limits { work: 1_000_000, memory: 1_073_741_824, rows: 1_000_000, until: .None }
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { hemolith.direct.Disk } {
     provide { std.sys.Host } {
         let shortcuts: Shortcuts = .All
         let folder: Option<str> = .None

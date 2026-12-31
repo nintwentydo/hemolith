@@ -17,6 +17,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from real import need_tested_disk
+
 WORKSPACE = Path(__file__).resolve().parents[3]
 MARK = "== end of block"
 
@@ -25,6 +27,7 @@ def main():
     options = argparse.ArgumentParser()
     options.add_argument("--program", type=Path)
     program = options.parse_args().program
+    need_tested_disk()
     text = (WORKSPACE / "hemolith/program/README.md").read_text()
     blocks = re.findall(r"^```(sh|json)\n(.*?)^```$", text, re.M | re.S)
     commands = [body for kind, body in blocks if kind == "sh"]
@@ -41,7 +44,8 @@ def main():
     with socket.socket() as s:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-    script = "\n".join(f"{c}echo '{MARK}'" for c in commands).replace("7654", str(port)).replace("serve data", f"serve data port={port}")
+    script = "\n".join(f"{c}echo '{MARK}'" for c in commands).replace("7654", str(port))
+    script = re.sub("serve (data|copy)", rf"serve \1 port={port}", script)
     if program:
         script = re.sub(r"^blood build .*$", f"cp '{program.resolve()}' ~/hemolith-trial/hemolith", script, flags=re.M)
     try:

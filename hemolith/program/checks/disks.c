@@ -19,7 +19,8 @@
 // What a disk can do wrong, and why a real one could:
 //
 //   FAIL     The next flush that has something to write fails with EIO. A bad sector or a lost cable does this. Linux marks what it
-//            couldn't write as clean, so it says it once, and the flush after that looks fine.
+//            couldn't write as clean, so it says it once, and the flush after that looks fine. An ordinary read still shows what was lost.
+//            One straight from the disk (O_DIRECT) shows what's really there.
 //   LOSE     The same, and what was written since the last good flush is gone from memory too. Linux may drop a clean page at any time,
 //            and then it reads the old one from the disk.
 //   DEAD     Every change and flush fails with EIO from here on. That's a disk that has gone, and it's what xfs and ext4 do by
@@ -56,12 +57,12 @@ struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 enum { NONE = 0, FAIL = 1, LOSE = 2, DEAD = 3, FULL = 4, HANG = 5 };
 enum { HANG_WRITE = 1, HANG_FLUSH = 2, HANG_OPEN = 4 };
 enum { DISKS = 3, LOGS = 32 };
-enum { NEW_ROOT = 2 };  // what `dirty` says when that was the last thing written to a file, instead of 1
+enum { NEW_ROOT = 2 };  // what `dirty` says when a new root of database 1 was the last thing written to a file, instead of 1
 
 // Everything takes eight bytes, so that Python can read it without knowing C. both.py has the same names in the same order.
 struct disk {
     // Set by the check. The fault begins at step `from`, which counts changes and flushes on every disk.
-    // With `only_root`, a flush only fails if the last thing written to its file was a new root.
+    // With `only_root`, a flush only fails if the last thing written to its file was a new root of database 1.
     volatile uint64_t fault, from, times, room, hangs, only_root;
     // Set here. `struck` is the first step where the fault did something.
     volatile uint64_t steps, flushes, struck, hits, hanging;
@@ -76,6 +77,8 @@ struct control {
     volatile uint64_t step, stopped, stopped_kind, stopped_disk;
     // Writes that did something to a database's log, or may have, by the database's number. The users are 0, and the last is for numbers past that.
     volatile uint64_t log_writes[LOGS];
+    // Reads straight from the disk that gave something else than Linux would have shown.
+    volatile uint64_t past_linux;
     struct disk disks[DISKS];
     char paths[DISKS][16][240];  // those of disk 0 are looked at first
 };
@@ -89,7 +92,7 @@ static char root[PATH_MAX];
 static size_t root_len;
 
 #define REAL(name) ((__typeof__(&name))real_##name)
-#define EACH(X) X(write) X(pwrite) X(fdatasync) X(fsync) X(open) X(openat) X(mkdir) X(mkdirat) X(rename) X(rmdir) X(unlink) X(unlinkat) X(ftruncate) X(syscall)
+#define EACH(X) X(write) X(pread) X(pwrite) X(fdatasync) X(fsync) X(open) X(openat) X(mkdir) X(mkdirat) X(rename) X(rmdir) X(unlink) X(unlinkat) X(ftruncate) X(syscall)
 #define DECLARE(name) static void *real_##name;
 EACH(DECLARE)
 
@@ -102,7 +105,7 @@ static void go_on(void) {
     uint64_t at = 0, last = 0;
     struct head h;
     while (at + sizeof h <= (uint64_t)s.st_size) {
-        if (pread(journal, &h, sizeof h, at) != sizeof h) broken("reading the journal");
+        if (REAL(pread)(journal, &h, sizeof h, at) != sizeof h) broken("reading the journal");
         uint64_t end = at + sizeof h + h.path_len + h.len;
         if (end > (uint64_t)s.st_size) break;
         last = h.number;
@@ -264,10 +267,11 @@ static void note(uint32_t kind, const char *path, uint64_t offset, uint64_t len,
     journal_len += all;
 }
 
-// A data file starts with a page that says what it is, and then the eight places for roots.
+// A data file starts with a page that says what it is. Then come the places for roots, 1 MB apart, and everything else is after 8 MB. Only
+// database 1 counts. That's the first one that opens after a failure, so both.py knows when the server gets to it.
 static int is_root(const char *path, uint64_t offset) {
     const char *name = strrchr(path, '/');
-    return name && !strcmp(name, "/data") && offset >= 8192 && offset < 9 * 8192;
+    return name && name - path >= 2 && !strncmp(name - 2, "/1/data", 8) && offset >= 8192 && offset < 8 << 20;
 }
 
 static int all_zeros(const char *bytes, size_t len) { return !len || (!bytes[0] && !memcmp(bytes, bytes + 1, len - 1)); }
@@ -326,7 +330,7 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     ssize_t done = -1;
     if (!why) {
         for (size_t got = 0; got < len;) {
-            ssize_t r = pread(fd, old + got, len - got, offset + got);
+            ssize_t r = REAL(pread)(fd, old + got, len - got, offset + got);
             if (r < 0) broken("reading what was there");
             if (r == 0) break;  // past the end, where there were no bytes: zeros
             got += r;
@@ -343,6 +347,77 @@ ssize_t pwrite(int fd, const void *bytes, size_t len, off_t offset) {
     free(old);
     if (why) errno = why;
     return done;
+}
+
+// What Linux shows in this part of a file and the disk doesn't have, put back to what was there before. Linux writes what's waiting before it
+// reads straight from the disk, so only what a failed flush lost is different. It writes whole pages, so changing any of a page again also
+// saves what was lost of it before. The caller has the turn.
+static int as_on_disk(const char *path, char *bytes, uint64_t from, uint64_t len) {
+    enum { PAGE = 4096 };
+    struct change { uint64_t at, offset, len, data; int lost; } *all = NULL;
+    size_t count = 0, room = 0;
+    uint64_t kept = 0;
+    int differs = 0;
+    char name[PATH_MAX];
+    for (uint64_t at = 0; at < journal_len;) {
+        struct head h;
+        if (REAL(pread)(journal, &h, sizeof h, at) != sizeof h || h.path_len >= sizeof name || REAL(pread)(journal, name, h.path_len, at + sizeof h) != h.path_len) broken("reading the journal");
+        name[h.path_len] = 0;
+        uint64_t rest = at + sizeof h + h.path_len;
+        if (!strcmp(name, path)) {
+            if (h.kind == FLUSH && h.offset > kept) kept = h.offset;
+            if (h.kind == FAILED) {
+                uint64_t is_gone;
+                if (REAL(pread)(journal, &is_gone, sizeof is_gone, rest) != sizeof is_gone) broken("reading the journal");
+                // What's gone from memory too was put back in the file itself.
+                size_t left = 0;
+                for (size_t i = 0; i < count; i++) {
+                    if (all[i].at >= kept && all[i].at < h.offset) { if (is_gone) continue; all[i].lost = 1; }
+                    all[left++] = all[i];
+                }
+                count = left;
+            }
+            if (h.kind == WRITE || h.kind == ZEROS) {
+                uint64_t size = h.len;
+                if (h.kind == ZEROS && REAL(pread)(journal, &size, sizeof size, rest) != sizeof size) broken("reading the journal");
+                for (uint64_t start = h.offset, end; start < h.offset + size; start = end) {
+                    end = (start / PAGE + 1) * PAGE;
+                    if (end > h.offset + size) end = h.offset + size;
+                    if (start >= from + len || start / PAGE < from / PAGE) continue;
+                    for (size_t i = 0; i < count; i++) if (all[i].offset / PAGE == start / PAGE && all[i].lost) all[i].lost = 0, all[i].at = at;
+                    if (count == room) { room = room ? room * 2 : 256; all = realloc(all, room * sizeof *all); if (!all) broken("memory"); }
+                    all[count++] = (struct change){at, start, end - start, h.kind == ZEROS ? 0 : rest + start - h.offset, 0};
+                }
+            }
+        }
+        at = rest + h.len;
+    }
+    while (count-- > 0)
+        for (uint64_t i = 0; all[count].lost && i < all[count].len; i++) {
+            uint64_t to = all[count].offset + i;
+            char old = 0;
+            if (to < from || to >= from + len) continue;
+            if (all[count].data && REAL(pread)(journal, &old, 1, all[count].data + i) != 1) broken("reading the journal");
+            differs |= bytes[to - from] != old;
+            bytes[to - from] = old;
+        }
+    free(all);
+    return differs;
+}
+
+ssize_t pread(int fd, void *bytes, size_t len, off_t offset) {
+    if (!real_pread) real_pread = dlsym(RTLD_NEXT, "pread");
+    char path[PATH_MAX];
+    if (!c || !(fcntl(fd, F_GETFL) & O_DIRECT)) return REAL(pread)(fd, bytes, len, offset);
+    path_of(fd, path, sizeof path);
+    if (!is_ours(path)) return REAL(pread)(fd, bytes, len, offset);
+    pthread_mutex_lock(&turn);
+    ssize_t got = REAL(pread)(fd, bytes, len, offset);
+    int why = errno;
+    if (got > 0) c->past_linux += as_on_disk(path, bytes, offset, got);
+    pthread_mutex_unlock(&turn);
+    errno = why;
+    return got;
 }
 
 int ftruncate(int fd, off_t to) {
@@ -502,7 +577,7 @@ static void lose(int fd, const char *path) {
     char name[PATH_MAX];
     for (uint64_t at = 0; at < journal_len;) {
         struct head h;
-        if (pread(journal, &h, sizeof h, at) != sizeof h || h.path_len >= sizeof name || pread(journal, name, h.path_len, at + sizeof h) != h.path_len) broken("reading the journal");
+        if (REAL(pread)(journal, &h, sizeof h, at) != sizeof h || h.path_len >= sizeof name || REAL(pread)(journal, name, h.path_len, at + sizeof h) != h.path_len) broken("reading the journal");
         name[h.path_len] = 0;
         if (!strcmp(name, path)) {
             if (h.kind == FLUSH && h.offset > kept) kept = h.offset;
@@ -510,7 +585,7 @@ static void lose(int fd, const char *path) {
                 if (count == room) { room = room ? room * 2 : 256; all = realloc(all, room * sizeof *all); if (!all) broken("memory"); }
                 struct entry e = {at, h.offset, h.len, at + sizeof h + h.path_len};
                 if (h.kind == ZEROS) {
-                    if (pread(journal, &e.len, sizeof e.len, e.data) != sizeof e.len) broken("reading the journal");
+                    if (REAL(pread)(journal, &e.len, sizeof e.len, e.data) != sizeof e.len) broken("reading the journal");
                     e.data = 0;
                 }
                 all[count++] = e;
@@ -526,7 +601,7 @@ static void lose(int fd, const char *path) {
         uint64_t len = all[count].len;
         if (all[count].offset + len > (uint64_t)s.st_size) len = s.st_size - all[count].offset;
         char *old = calloc(1, len ? len : 1);
-        if (!old || (all[count].data && pread(journal, old, len, all[count].data) != (ssize_t)len)) broken("reading the journal");
+        if (!old || (all[count].data && REAL(pread)(journal, old, len, all[count].data) != (ssize_t)len)) broken("reading the journal");
         if (REAL(pwrite)(fd, old, len, all[count].offset) != (ssize_t)len) broken("putting bytes back");
         free(old);
     }

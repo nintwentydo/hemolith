@@ -254,7 +254,7 @@ priv fn way_used(p: Plan, r: Runner, n: u32) -> view Way from { p } {
 priv fn plain_of(p: Plan, r: Runner, n: u32, way: view Way) -> view Way from { p, way } {
     let plain: u32 = match way {
         .ByIndex(w) => if r.allowed is .OnlyPlainly { w.plain } else { NOTHING },
-        .InOrder(w) => if may_take_extras(r) && !r.states[n.to_u64()].not_by_id { NOTHING } else { w.plain },
+        .InOrder(w) => if may_take_extra(r) && !r.states[n.to_u64()].not_by_id { NOTHING } else { w.plain },
         _ => NOTHING,
     }
     if plain == NOTHING { way } else { p.ways[plain.to_u64()] }

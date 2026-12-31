@@ -1,0 +1,70 @@
+/// What it takes to put a whole database back: its structure in one go, and rows that nobody is asking to change.
+///
+/// Both use the same code as a request does. A rule that means one thing when a row is saved can't mean another when it's put back.
+namespace hemolith.run
+
+/// So much effort that nothing gets there. It's also counted in names, and that number has to fit too.
+priv const NO_LIMIT: u64 = std.u64.MAX / NAMES_PER_EFFORT
+
+/// [[check]], for the commands that make a whole structure. There's no login to refuse, and no limit on how much there is to check. A
+/// request has one, and a structure that was made by many requests can be past it. So this is only for a command on the machine.
+pub fn check_whole(request: hemolith.query.Request, text: [u8], known: view Structure) -> Ready from { known } needs { std.sys.Clock } fails { Error } {
+    let params = Params.new()
+    let c = new_checker(false)
+    c.effort_left = NO_LIMIT
+    let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden: [], may_restructure: true, params, now: 0 })
+    make_ready(move c, move result, known, false)?
+}
+
+/// The rules of one table, ready to be asked about its rows.
+pub struct TableRules { priv ready: Ready, priv has_any: bool }
+
+/// Works out how to check the rows of a table. `known` has to have a table with this number.
+pub fn table_rules(known: view Structure, table: u32) -> TableRules from { known } needs { std.sys.Clock } fails { Error } {
+    let .Some(t) = known.schema.table(table) else { fail refusal(.UnknownTable, .None, "There's no table with the number $table.") }
+    let request = hemolith.query.parse_structure([]) catch { e => fail refusal(.Unsupported, .None, e.message) }
+    let params = Params.new()
+    let c = new_checker(false)
+    c.effort_left = NO_LIMIT
+    let planned = try table_plan(mut c, Asked { request, text: [], everything: known.schema, hidden: [], may_restructure: true, params, now: 0 }, t)
+    let result: Result<Statements, Stop> = match planned { .Ok(_) => .Ok(Statements { steps: [], quicker: [], next: .None }), .Err(why) => .Err(why) }
+    TableRules { ready: make_ready(move c, move result, known, false)?, has_any: !t.checks.is_empty() }
+}
+
+pub fn TableRules.is_empty(t: TableRules) -> bool { !t.has_any }
+
+/// A row that breaks a rule, or that a rule can't be worked out for. `at` is its place among the rows that were given.
+pub struct Broken { pub at: u64, pub why: Error }
+
+/// Finds the first of these rows that couldn't be saved now, going by the table's rules and the fields that need a value.
+pub fn TableRules.first_broken(t: TableRules, rows: RowBatch) -> Option<Broken> needs { std.sys.Clock, std.sys.Random } fails { Error } {
+    // This isn't for a request, so nobody's waiting for it. Memory is for one row at a time.
+    let r = new_runner(t.ready, Limits { work: std.u64.MAX, memory: 1 << 30, rows: 0, until: .None }, .None)?
+    let plan: view TablePlan = t.ready.plan.tables[0]
+    provide { NoRows() } {
+        for i in 0..rows.len() {
+            let before = mark(r)
+            r.new_row.clear()
+            r.new_row.push_bytes(rows.row(i))
+            let done = try check_new_row(t.ready.plan, mut r, plan, rows.number(i), rows.id(i))
+            release(mut r, before)
+            if done is .Err(_) { return .Some(Broken { at: i, why: reason(move r) }) }
+        }
+    }
+    .None
+}
+
+/// A rule is about its own row, so it never asks for another.
+priv layer NoRows(): Rows {
+    fn structure(mut _known: Structure) fails { ReadError } { }
+    fn scan(_table: u32, _after: Option<u64>, mut _batch: RowBatch) -> bool fails { ReadError } { fail not_here() }
+    fn get(_table: u32, _numbers: [u64], mut _batch: RowBatch) fails { ReadError } { fail not_here() }
+    fn find(_table: u32, _ids: [std.Uuid], mut _batch: RowBatch) fails { ReadError } { fail not_here() }
+    fn in_order(_table: u32, _ids: IdRange, _backwards: bool, mut _batch: RowBatch) -> bool fails { ReadError } { fail not_here() }
+    fn number_of(_table: u32, _id: std.Uuid) -> Option<u64> fails { ReadError } { fail not_here() }
+    fn range(_index: u32, _keys: KeyRange, _backwards: bool, mut _place: Place, mut _batch: NumberBatch) -> bool fails { ReadError } { fail not_here() }
+    fn links(_index: u32, _target: RowAt, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { fail not_here() }
+    fn targets(_index: u32, _table: u32, _after: Option<u64>, mut _batch: NumberBatch) -> bool fails { ReadError } { fail not_here() }
+}
+
+priv fn not_here() -> ReadError { ReadError { code: "one_table_only", at: 0 } }

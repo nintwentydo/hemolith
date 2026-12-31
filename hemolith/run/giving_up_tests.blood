@@ -198,8 +198,10 @@ test "shortcuts: a request that can be answered without the order of ID is never
         defer end_watch(move watch)
         let by_id = "select n from Item where n = 9999 order by id limit 1"
         let by_index = "select n from Item order by k, id limit 1"
-        // It's an empty table, so the plain way never works out where to begin. By ID, that's the first thing to do, and it goes through every item.
-        let far = "select id from Hook where id > max(i.id from Item as i) order by id limit 1"
+        // Hook is empty, so the plain way never works out where to begin. By ID, that's the first thing to do, and here it reads a row for each step.
+        let steps = ["insert into Step set id = ${crowd_id(i)}, n = $i, next = ${crowd_id(i % 20 + 1)}" for i in 1..=20u64]
+        assert say(store, "create table Step (n int, next references Step, hook references Hook optional); create index on Step (n); ${std.text.join(steps, "; ")}", Params.new(), anything).starts_with("changed")
+        let far = "select list(h.id from Hook as h where h.id > s.${"next.".repeat(12)}hook.id order by h.id limit 1) as l from Step as s where s.n = 1"
         let list_by_id = "list(i.n from Item as i where i.n = o.none order by i.id limit 1) as a"
         let list_by_index = "list(j.n from Item as j where j.n < o.none order by j.k, j.id limit 1) as b"
         let led = "list(i.n from Item as i where i.owner.name = o.name and i.n >= o.last order by i.id limit 2) as a"
@@ -243,8 +245,8 @@ test "shortcuts: a request that can be answered without the order of ID is never
     }
 }
 
-/// Everything a request can try, and then be refused: a page in order of ID, the start of an order, and a second plan after a change. Anything new
-/// that a request can start over for goes in here, and the numbers have to stay. A page that's so long that it goes the plain way from the start
+/// Everything a request can try, and then be refused: a page in order of ID, routes in batches, the start of an order, and a second plan after a change.
+/// Anything new that a request can start over for goes in here, and the numbers have to stay. A page that's so long that it goes the plain way from the start
 /// didn't try anything.
 test "shortcuts: a read that falls short is tried at most three times, and a change four times" {
     provide { std.sys.Clock.Fixed } { count_tries(std.sync.Atomic.new(0u64))? }
@@ -258,13 +260,18 @@ priv layer CountedRandom(asked: std.sync.Atomic<u64>): std.sys.Random {
     }
 }
 
-priv fn count_tries(asked: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { ReadError } {
+priv fn count_tries(asked: std.sync.Atomic<u64>) needs { std.sys.Clock } fails { ReadError, Error } {
     provide { CountedRandom(asked) } {
         let store = ranked_store(1_500)?
         defer MemoryStore.release(move store)
         let watch = new_watch()
         defer end_watch(move watch)
-        let all = "select distinct n from Flag; select n from Item where owner.name = 'o1' and n < 20 order by n; select n from Item where none = 0 order by id limit 1; select n from Item order by k, id limit 1; select note from Item order by note, id"
+        let track = "create table Track (a references Owner, b references Owner, from a to b); insert into Track set a = ${crowd_id(1)}, b = ${crowd_id(2)}"
+        assert say(store, track, Params.new(), anything).starts_with("changed")
+        // Both of the extras. A request that changes something only takes the first.
+        let (page, routes) = ("select n from Item where none = 0 order by id limit 1", "select count(*) as n from paths(Track, 1) group by end")
+        assert went(store, watch, page, .Both, PLENTY)?.took_extra && went(store, watch, routes, .Both, PLENTY)?.took_extra
+        let all = "select distinct n from Flag; select n from Item where owner.name = 'o1' and n < 20 order by n; $page; $routes; select n from Item order by k, id limit 1; select note from Item order by note, id"
         for (text, changes, most) in [(all.clone(), false, 3u64), ("insert into Hook set item = ${crowd_id(5)}; $all; delete from Hook where true", true, 4), ("select distinct n from Flag; select n from Item order by id limit 100000", false, 1)] {
             let reached: u64 = 0
             for work in [0u64, 1, 5, 50, 200, 300, 500, 800, 1_000, 1_500, 1_800, 2_000, 2_500, 3_000, 4_000, 5_000, 6_000, 8_000, 12_000, 1_000_000] {

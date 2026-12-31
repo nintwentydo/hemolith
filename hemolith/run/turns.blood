@@ -15,12 +15,12 @@
 //
 // The same goes for an index that only gives the start of an order, though that takes no turns. It can cost more than it saves too.
 //
-// **Some shortcuts are extras.** Going in order of ID is one. If a request that took any falls short, it gives up all of them at once, and runs exactly
-// as if there were none. Going the plain way straight away could lose an index that it needs, and then it would be refused because of an extra. A
-// step's second plan after a change is given up by itself after that. So a read runs at most three times, and a change four, and each time it can use
-// all the work that it's allowed. [[next_try]] is the only place that decides.
+// **Some shortcuts are extras:** going in order of ID, and taking routes in batches. If a request that took any falls short, it gives up all of them at
+// once, and runs exactly as if there were none. Going the plain way straight away could lose an index that it needs, and then it would be refused
+// because of an extra. A step's second plan after a change is given up by itself after that. So a read runs at most three times, and a change four, and
+// each time it can use all the work that it's allowed. [[next_try]] is the only place that decides.
 //
-// To add an extra, call [[take_extra]] where it starts, and ask [[may_take_extras]] where it's chosen. **It never needs a try of its own.**
+// To add an extra, ask [[may_take_extra]] where it's chosen, and call [[take_extra]] before it does any work. **It never needs a try of its own.**
 //
 // **Time isn't like that.** However often a request starts over, it has the one deadline, and it can be stopped at any point.
 //
@@ -210,7 +210,7 @@ priv fn take_extra(mut r: Runner) {
 }
 
 /// Whether the request may take an extra shortcut. It can't once it has started over.
-priv fn may_take_extras(r: Runner) -> bool { !(r.allowed is .WithoutExtras | .Carefully | .OnlyPlainly) }
+priv fn may_take_extra(r: Runner) -> bool { !(r.allowed is .WithoutExtras | .Carefully | .OnlyPlainly) }
 
 /// How a request starts over, if it ran short. First it goes without extras, then without second plans, and then every loop goes the plain way. It skips
 /// what it never took.
@@ -218,6 +218,6 @@ priv fn may_take_extras(r: Runner) -> bool { !(r.allowed is .WithoutExtras | .Ca
 /// Each try is exactly what there'd be if nothing had what it leaves out. So a limit that was enough for that is still enough.
 priv fn next_try(r: Runner) -> Option<Allowed> {
     if r.allowed is .OnlyPlainly || !ran_short(r) { return .None }
-    if r.took_extra && may_take_extras(r) { return .Some(.WithoutExtras) }
+    if r.took_extra && may_take_extra(r) { return .Some(.WithoutExtras) }
     .Some(if r.took_second_plan && !(r.allowed is .Carefully) { .Carefully } else { .OnlyPlainly })
 }

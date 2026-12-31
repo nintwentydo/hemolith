@@ -275,6 +275,8 @@ priv struct ReadStep {
     priv stops_early: bool,
     /// Whether a row can be left out before all its columns are worked out. See [[rank]].
     priv lazy: bool,
+    /// Whether a group can be left out before `having` has seen it, because `having` can't refuse the request.
+    priv safe_having: bool,
 }
 
 priv struct InsertStep {
@@ -310,9 +312,6 @@ priv struct DeleteStep {
     priv body: u32,
     /// The tables that can have a reference cleared, and need checking again: places in `Plan.tables`.
     priv cleared: Vec<u32>,
-    /// Whether something could still point at the rows once they're gone. Then the request is refused at the end, unless a later step sees
-    /// to it.
-    priv leaves_links: bool,
     priv at: hemolith.query.Span,
 }
 

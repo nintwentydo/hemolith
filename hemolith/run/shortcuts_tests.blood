@@ -706,3 +706,34 @@ test "shortcuts: planning them never counts toward what checking can take, and s
         assert all_say(store, long) == "changed 0 n | 1"
     }
 }
+
+/// Each shop has the same ID as something in Pay, so only the table tells them apart. The plan can't start from the end of the reference
+/// then, because it doesn't know which table that is.
+test "shortcuts: a route to a reference to several tables finds the rows of each one" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let parts: Vec<str> = ["create table Shop (name text unique); create table Pay (k int unique); create table Person (name text unique, spot references Shop | Pay optional);
+            create table Knows (a references Person, b references Person, between a and b inverse friends)"]
+        for i in 1..=2u64 { parts.push("insert into Shop set id = ${crowd_id(i)}, name = 's$i'; insert into Pay set id = ${crowd_id(i)}, k = $i") }
+        for i in 1..=6u64 {
+            let spot = if i % 2 == 0 { "one(Shop where name = 's${1 + i / 2 % 2}')" } else { "one(Pay where k = ${1 + i / 2 % 2})" }
+            parts.push("insert into Person set id = ${crowd_id(10 + i)}, name = 'p$i', spot = $spot")
+        }
+        // From p1 through p2 to all the others.
+        for i in [1u64, 3, 4, 5, 6] { parts.push("insert into Knows set a = ${crowd_id(12)}, b = ${crowd_id(10 + i)}") }
+        let store = store_with(std.text.join(parts, "; "))?
+        defer MemoryStore.release(move store)
+        for (table, id, wanted) in [("Shop", 1u64, "p4"), ("Shop", 2, "p6"), ("Pay", 1, "p5"), ("Pay", 2, "p3")] {
+            let params = Params.new()
+            params.set("spot", named(table, id))
+            for wish in ["end.spot.id = $$spot", "$$spot = end.spot.id", "end.spot = $$spot"] {
+                for start in ["start.name = 'p1'", "start.id = ${crowd_id(11)}", "start.spot = one(Pay where k = 1) and start.name = 'p1'"] {
+                    let said = both_say(store, "select end.name from paths(Knows, 2) where $start and $wish order by end.name", params)
+                    if !(said.contains(wanted) && said.starts_with("changed 0 ")) { dbg("$table $id $start $wish: $said") }
+                    assert said.starts_with("changed 0 ") && said.contains(wanted)
+                }
+                let said = both_say(store, "select name from Person where exists(friends as f where f.id = ${crowd_id(12)}) and ${wish.replace("end.", "")}", params)
+                assert said.starts_with("changed 0 ") && said.contains(wanted)
+            }
+        }
+    }
+}

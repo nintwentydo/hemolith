@@ -21,7 +21,8 @@ A third disk never fails. It has a database called `other`, and that one has to 
 
 After each, this is what has to be true:
 
-  - The server opens. Only a database whose own files lost something because of a lie may refuse, and then it says why.
+  - The server opens. Only a database whose own files lost something because of a lie may refuse, and then it says why. It can also open, and
+    say `damaged_page` once it needs a page that's gone.
   - Every write that was answered as saved is there, whole, once, as it was sent. So is everything that anyone was shown. Nothing refused is
     there, nothing that nobody sent, and nothing that somebody saw to be deleted.
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
@@ -33,12 +34,12 @@ After each, this is what has to be true:
   - The server only ever ended because this ended it.
   - Someone's links to another disk stay when their database is removed, and the log says so.
   - The server starts while one database's disk hangs, and the others work.
+  - Being killed eight times in a row at one moment of opening does no harm.
 
-Three things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
+Two things are known to be wrong, and don't fail this. It prints them after KNOWN, for as long as they're true:
 
   - A write that's being saved waits for a hanging disk without end.
   - A write that was still waiting for its turn when the disk failed or hung gets `maybe_done`, though it surely wasn't saved.
-  - After being killed seven times in a row at one moment of opening, a server refuses to start or to open a database, and blames the disk.
 
 This can't show everything:
 
@@ -80,7 +81,7 @@ from concurrent.futures import CancelledError, ThreadPoolExecutor
 from pathlib import Path
 
 import plug
-from real import WORKSPACE, Incomplete, Real, Refused, build, uuid7
+from real import ANY_DISK, WORKSPACE, Incomplete, Real, Refused, build, uuid7
 
 sys.path.insert(0, str(WORKSPACE / "hemolith/tables-check"))
 from talk import Crashed, Program  # noqa: E402
@@ -99,9 +100,11 @@ HANG_WRITE, HANG_FLUSH, HANG_OPEN = 1, 2, 4
 WRITES = (plug.WRITE, plug.ZEROS)  # over something, and over nothing but zeros
 PAGE = 4096
 HOWS = ("all", "none", "some", "older")  # with the last, only the newest write to each file got there, and nothing from before it
-NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. Nobody here knows the numbers of the ones that are made later.
+NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. `Names` finds out about the ones that are made later.
+# Where a data file has its roots. The page before that says what it is.
+ROOTS = range(8192, 8 << 20)
 # How a refusal says that something is gone or damaged.
-DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot|changes keep failing to reach the disk")
+DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot")
 
 SPLITS = {
     "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",)), "shop": (1, 2), "users": ()},
@@ -146,7 +149,7 @@ class Fields:
 
 
 class Disks:
-    CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped", "stopped_kind", "stopped_disk", *(f"log_writes_{i}" for i in range(32)))
+    CONTROL = ("stop_at", "stop_after", "stop_both", "stop_disk", "stop_disk_at", "step", "stopped", "stopped_kind", "stopped_disk", *(f"log_writes_{i}" for i in range(32)), "past_linux")
     DISK = ("fault", "start", "times", "room", "hangs", "only_root", "steps", "flushes", "struck", "hits", "hanging", "last_hit")
 
     def __init__(self, path, split):
@@ -230,8 +233,9 @@ def read_unsafe(journal, root, disks, lies):
     as clean, and never writes it again unless somebody changes that page again. So a later flush looks fine and saves nothing of it.
     Every change has the place in the journal where it was made, and the place from where on a good flush saves it.
 
-    `lies` has the last few flushes of a disk that were never done."""
+    `lies` has the last few flushes of a disk that were never done. The last thing it gives back is every change of a name, saved or not."""
     found, ids, names, kept_names, next_id = {}, {}, collections.defaultdict(list), collections.Counter(), 0
+    renames = []
     good = collections.Counter()
     never = 1 << 62
     with open(journal, "rb") as f:
@@ -285,11 +289,14 @@ def read_unsafe(journal, root, disks, lies):
                     ids.pop(path)
                     u.path = text or None
                     if kind == plug.RENAMED:
+                        renames.append(names[os.path.dirname(path)][-1])
+                        for paths in (names, kept_names):
+                            plug.move_inside(paths, path, text)
                         ids[text] = file
                         for inside in [p for p in ids if p.startswith(path + "/")]:
                             ids[text + inside[len(path):]] = ids.pop(inside)
                             found[ids[text + inside[len(path):]]].path = text + inside[len(path):]
-    return found.values(), {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}
+    return found.values(), {folder: [c for c in changes if c.at >= kept_names[folder]] for folder, changes in names.items()}, renames
 
 
 def lie(journal, root, disks, disk, count):
@@ -326,10 +333,10 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
     """Each disk loses all, none, some or the older part of what isn't safe. Gives back how many sectors and names went on each, and whose files lost
     something that's only gone because of a lie."""
     gone, robbed = [0, 0, 0], set()
-    files, names = read_unsafe(journal, root, disks, lies)
+    files, names, renames = read_unsafe(journal, root, disks, lies)
     honest = set()
     if lies:
-        without, names_without = read_unsafe(journal, root, disks, ())
+        without, names_without, _ = read_unsafe(journal, root, disks, ())
         honest = {change[0] for u in without for changes in (u.sizes, *u.pages.values()) for change in changes} | {c.at for changes in names_without.values() for c in changes}
     with open(journal, "rb") as j:
         for u in files:
@@ -382,12 +389,17 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
         gone[disk] += len(chosen)
         robbed |= {owner(c.path, root) for c in chosen if lies and c.at not in honest}
         undone += chosen
+    gone_too = {c.at for c in undone}
     for change in sorted(undone, key=lambda c: -c.at):
-        plug.undo_name(change)
+        plug.undo_name(change, [r for r in renames if r.at not in gone_too])
     return gone, robbed
 
 
 # What the clients know
+
+class Hurt(Exception):
+    """A database that opened, and then needed a page that's only gone because a disk lied. It says so, so nothing wrong gets out."""
+
 
 class Answer:
     """What a write heard: "yes", "no" or "maybe", the bytes that came, and the error in them if there was one."""
@@ -587,8 +599,11 @@ def can_agree(writers, there, ways):
 class Names:
     """Someone who makes and removes roles and databases, and every state that the answers so far leave possible."""
 
-    def __init__(self, roles, databases, rng):
+    def __init__(self, roles, databases, rng, folder):
         self.could, self.rng = {(frozenset(roles), frozenset(databases))}, rng
+        self.folder = folder  # where the databases are
+        self.numbers = {}     # the folders that each database made here has had
+        self.unsure = set()   # the ones made here whose folder nobody saw
         self.ever = set(self.could)
         self.rows = {}   # what's in each database that was made here
         self.story = []
@@ -603,7 +618,15 @@ class Names:
         body = json.dumps({"action": action, "database" if place else "role": name})
         # Until there's an answer, it could be either.
         before, self.could = self.could, self.could | would
+        there = self.folders()
         answer = judge(client, body, None, None, NAMES[action])
+        if place and makes:
+            new = self.folders() - there
+            # If one was still being made when its answer came, a later look can find two, or the wrong one.
+            if len(new) == 1 and not self.unsure:
+                self.numbers.setdefault(name, set()).update(new)
+            elif new or answer.went != "no":
+                self.unsure.add(name)
         self.story.append(f"{action} {name}: {answer}")
         if answer.went != "no":
             self.ever |= would
@@ -616,6 +639,18 @@ class Names:
         elif answer.went == "no":
             self.could = before
         return answer.went
+
+    def folders(self):
+        return {p.name for p in self.folder.iterdir() if p.name.isdigit()}
+
+    def folders_of(self, name, among):
+        """Which of these folders can be this database's."""
+        if name in NUMBERS:
+            return {NUMBERS[name]} & set(among)
+        own = self.numbers.get(name, set())
+        if name in self.unsure or not own:
+            own = own | {f for f in among if f.isdigit()} - set(NUMBERS.values()) - set().union(*self.numbers.values())
+        return own & set(among)
 
     def look(self, client):
         roles, databases = client.manage("list_roles")["roles"], client.manage("list_databases")["databases"]
@@ -649,10 +684,11 @@ class Case:
         self.is_ending = False  # whether the server was told to end, so a broken connection is no surprise
         self.limit = 0       # in milliseconds, or 0 for the server's own
         self.refused, self.missing = {}, set()  # what the last look found after a disk lied
+        self.robbed = set()  # databases that may have lost any page that way
         self.log_lied = False  # whether a log could have lost something that way
         self.writers = [Writer("shop", i, random.Random(rng.random())) for i in (1, 2)]
         self.others = [Writer("other", i, random.Random(rng.random())) for i in (8, 9)]
-        self.names = Names(self.roles, ("shop", "other"), random.Random(rng.random()))
+        self.names = Names(self.roles, ("shop", "other"), random.Random(rng.random()), self.root / "data/databases")
         self.longest = self.looks = self.cautious = 0
         self.late = []       # answers that came long after their time limit, while a disk was hanging
         self.is_fine = False
@@ -706,6 +742,8 @@ class Case:
         if again and got == again.got:
             return answer
         self.counts[code + (", maybe" if error["maybe_done"] else "")] += 1
+        if code == "damaged_page" and database in self.robbed:
+            raise Hurt(error["message"])
         # A write that's being saved waits for the disk without end, and that's known. One that's still waiting for its turn mustn't.
         if is_late and code == "out_of_time":
             self.problem(f"a write with a limit of {self.limit} ms took {time.monotonic() - started:.1f} s to say {error}")
@@ -718,7 +756,7 @@ class Case:
             pass  # On a busy machine that takes no broken disk.
         elif not struck:
             self.problem(f"nothing had failed on any disk that {database or 'the users'} needs, and it said {error}")
-        elif code not in TROUBLE:
+        elif code not in TROUBLE or code == "damaged_page" and LOSE not in struck:
             self.problem(f"a disk had failed, and it said {error}")
         if error["maybe_done"]:
             if struck == {FULL}:
@@ -1012,10 +1050,6 @@ class Case:
         self.no_problems()
         return went
 
-    def may_lose(self, name, forgives):
-        # The number of a database that was made here isn't known.
-        return NUMBERS[name] in forgives if name in NUMBERS else any(o.isdigit() and int(o) > 2 for o in forgives)
-
     def look_inside(self, forgives):
         c = self.server.client()
         state = self.names.look(c)
@@ -1027,16 +1061,21 @@ class Case:
             self.missing.add("users")
         self.names.could = {state}
         for name in sorted(state[1]):
-            is_forgiven = self.may_lose(name, forgives)
+            is_forgiven = bool(self.names.folders_of(name, forgives))
+            self.robbed = {name} if is_forgiven else set()
             try:
                 if not self.look_at(c, name, is_forgiven):
                     self.missing.add(name if name in NUMBERS else "new")
             except Refused as e:
                 # A list that's older than the folders can still have a database that was removed since, or that was just being removed.
                 is_removed = "users" in forgives and any(line.startswith(f"remove_database {name}: ") for line in self.names.story)
-                need((is_forgiven or is_removed) and e.code == "database_unavailable" and DAMAGE.search(str(e)), f"{name}: {e}")
+                need(is_forgiven and e.code == "damaged_page" or (is_forgiven or is_removed) and e.code == "database_unavailable" and DAMAGE.search(str(e)), f"{name}: {e}")
                 self.note(f"{name} refused: {e}")
                 self.refused[name] = str(e)
+            except Hurt as e:
+                self.note(f"{name} has a damaged page: {e}")
+                self.refused[name] = f"it can't be used: {e}"
+        self.robbed = set()
         if self.split == "users | databases":
             for action in ("create_database", "remove_database"):
                 need(self.names.change(c, self.judge, action, "after") == "yes", f"after all that, {self.names.story[-1]}")
@@ -1046,7 +1085,8 @@ class Case:
         self.is_ending = True
         code = self.server.stop()
         said = self.server.log()
-        need(code == 0 and said.endswith("Stopped\n"), f"it didn't stop: {code}, {said[-300:]}")
+        # What its last moment brought comes after that. After a lie, it can be a folder that it was about to delete and no longer knows.
+        need(code == 0 and re.search(r"^Stopped\n(The folder databases/\d+ stays, because .*\n)*\Z", said, re.M), f"it didn't stop: {code}, {said[-300:]}")
         shut = set(re.findall(r"Database (\d+) can't be opened", said))
         if not forgives:
             # On a slow machine its last upkeep can take more than a second, and then it says that it's waiting. It ended well after that.
@@ -1060,10 +1100,7 @@ class Case:
         unknown = set(unknown[1].split(", ")) if unknown else set()
         # The list can be older than the folder, or a folder that was removed can be back.
         need("users" in forgives or unknown <= set(forgives), f"it doesn't know the folders {unknown}, and only {forgives} lost something")
-        skip = shut | unknown | {NUMBERS[name] for name in self.refused if name in NUMBERS}
-        if self.refused.keys() - NUMBERS.keys():
-            skip |= set(forgives) - {"users", *NUMBERS.values()}
-        self.check_files(skip)
+        self.check_files(shut.union(unknown, *(self.names.folders_of(name, forgives) for name in self.refused)))
         what = {"users": "the last changes to users and databases", "new": "the last saves of a new database"}
         quietly = "quietly without " + " and ".join(what.get(m, f"the last saves of {m}") for m in sorted(self.missing)) if self.missing else ""
         return " and ".join(filter(None, ("refused" if self.refused else "", quietly))) or "all there"
@@ -1237,9 +1274,9 @@ class Kit:
             ran = subprocess.run([self.program, *words], env=env, capture_output=True, text=True, timeout=120)
             need(ran.returncode == 0, f"{words}: {ran.stderr}")
             return ran.stdout.strip()
-        passwords = {"ann": command("setup", data, "ann")}
+        passwords = {"ann": command("setup", data, "ann", ANY_DISK)}
         for name in ("shop", "other"):
-            command("create-database", data, name)
+            command("create-database", data, name, ANY_DISK)
         server = Real(self.program, there=(folder / "disks", passwords), cache_mb=8)
         server.env = self.env(folder)
         roles = []
@@ -1496,10 +1533,10 @@ def case_again(kit, split, number, step, rng):
                 c.break_after(step, i, FULL)
         elif is_root:
             # Linux then still shows a root that never reached the disk. The next start mustn't use anything that an older one needs before its
-            # own root is safe. So the first kill comes about then, and the power always goes. There's a new root for every ten steps or so,
-            # and the last is well before the end.
+            # own root is safe. So the first kill comes about then, and the power always goes. The work never takes quite the same steps twice, so
+            # this leaves a good part of them before the root that it's after.
             c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
-            c.break_after((step + 1) // 2, 2, FAIL, only_root=1)
+            c.break_after(rng.choice(kit.shop_roots[split]) * 2 // 3, 2, FAIL, only_root=1)
         else:
             c.disks.all.stop_after = rng.choice((1, 2, 3, 5, 10))
             c.break_after(step, 1, rng.choice((FAIL, LOSE)))
@@ -1526,6 +1563,7 @@ def case_again(kit, split, number, step, rng):
                     c.found["and the power took something"] += was_killed and bool(sum(gone))
                     c.found["the same, and before that a root had only been in memory"] += is_aimed and has_struck and was_killed and bool(gone[2])
             need(c.look() == "all there", "it isn't all there")
+        c.found["a read straight from the disk didn't have what Linux showed"] += bool(c.disks.all.past_linux)
         return c
 
 
@@ -1540,7 +1578,7 @@ MUST = {
     "full": ("there was room again on DISK", "opened while it was full"),
     "hangs": ("DISK had a hanging disk", "it hung, and then it was back", "it hung, and then it was killed", "it hung, and then came SIGTERM"),
     "again": ("after a power cut", "after a failed flush", "after a failed flush of a new root", "after full disks", "killed while it opened", "and the power took something",
-              "the same, and before that a root had only been in memory"),
+              "the same, and before that a root had only been in memory", "a read straight from the disk didn't have what Linux showed"),
     "together": (f"both struck within {CLOSE} steps",),
 }
 
@@ -1586,8 +1624,10 @@ def measure(kit, split):
         roots = collections.Counter()
         with open(c.journal, "rb") as f:
             for _, kind, path, offset, _, _, n in plug.records(f):
-                if path.endswith("/data") and 8192 <= offset < 9 * 8192 and kind in WRITES and n > started:
+                if path.endswith("/data") and offset in ROOTS and kind in WRITES and n > started:
                     roots[owner(path, c.root)] += 1
+                    if owner(path, c.root) == "1":
+                        kit.shop_roots[split].append(n - started)
         for whose in ("1", *(["users"] if SPLITS[split]["users"] else [])):
             need(roots[whose], f"while it worked, {whose} got no new root, so it never tidied up and there's little to break")
         c.kill()
@@ -1640,16 +1680,11 @@ def starts_beside(kit):
         return "The server started while a database's disk hung, and the others worked."
 
 
-# What's known to be wrong. These don't fail the check, and they say so once it's no longer true.
-
-def known_kills(kit, number, data, log, what):
-    """Whether being killed again and again at one moment of opening makes a database refuse and blame the disk, though nothing failed. It's
-    after a new root is safe, and before the first block of the log says so.
-
-    The server opens its databases side by side, so `other` could be at that same moment each time, and then it refuses too. So its disk
-    hangs until the last of these kills. Then it's only this one that can refuse."""
-    with ready(kit, "log | data", "known", number, random.Random(1)) as c:
-        c.disks.put(((), (os.path.dirname(data), os.path.dirname(log)), ("data/databases/2",)))
+def killed_often(kit, number, data, log, what):
+    """Being killed again and again at one moment of opening, after a new root is safe and before the first block of the log says so."""
+    with ready(kit, "log | data", "killed", number, random.Random(1)) as c:
+        # The server opens its databases side by side, so only this one's steps say where it is. They're counted on a disk of its own.
+        c.disks.put(((), (os.path.dirname(data), os.path.dirname(log))))
         c.start()
         c.kill()
         # Opening after a kill takes other steps than after a clean stop, so the second time says where that moment is.
@@ -1661,47 +1696,22 @@ def known_kills(kit, number, data, log, what):
         c.kill()
         with open(c.journal, "rb") as f:
             seen = [(n, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
-        # Only the steps on its own disk count, because nobody knows how far everyone else is by then.
         own = sorted({n for n, _, path, _ in seen if c.disks.of(path) == 1})
         seen = [(own.index(n) + 1, kind, path, offset) for n, kind, path, offset in seen if n in own]
-        root = next(n for n, kind, path, offset in seen if kind in WRITES and path == data and offset < 9 * 8192)
+        root = next(n for n, kind, path, offset in seen if kind in WRITES and path == data and offset in ROOTS)
         step = next(n for n, kind, path, _ in seen if n > root and kind in WRITES and path.startswith(log))
-        kills = 0
-        c.disks.break_it(2, HANG, hangs=HANG_WRITE | HANG_FLUSH | HANG_OPEN)
-        try:
-            while kills < 8 and c.start_and_stop_at(step, 1):
-                kills += 1
-        except Bad as e:
-            need("it ended by itself with 1:" in str(e) and data.startswith("data/users"), f"killed {kills} times at step {step} of opening: {e}")
-        c.disks.mend()
-        try:
-            need(c.look() == "all there", "it isn't all there")
-        except Bad as e:
-            why = f"{e} {c.server.log()}"
-            need(kills >= 6 and "changes keep failing to reach the disk" in why, f"killed {kills} times at step {step} of opening: {e}")
-            if data.startswith("data/users"):
-                # A server that runs without another database isn't this fault.
-                need(re.match(r"Can't open .*: the server's own small database can't be used: .*changes keep failing to reach the disk", c.server.log().splitlines()[-1]), f"only the users were hit, and: {why}")
-            else:
-                # Everyone else still has a server.
-                need(str(e).startswith("shop: "), f"only `shop` was hit, and: {e}")
-                c.kill()
-                c.start()
-                client = c.server.client()
-                read_all(client, "other", c.others)
-                client.close()
-                c.kill()
-            return f"after {kills} kills in a row at one moment of opening, {what} and blames the disk, and no disk had failed", None
-        need(kills == 8, f"it was open before it got to step {step}")
-        return None, f"being killed eight times at one moment of opening doesn't mean that {what}"
+        for kills in range(8):
+            need(c.start_and_stop_at(step, 1), f"after {kills} kills, it was open before it got to step {step}")
+        need(c.look() == "all there", "it isn't all there")
+        return f"Being killed eight times at one moment of opening did {what} no harm."
 
 
-def known_kills_users(kit):
-    return known_kills(kit, 3, "data/users/data", "data/users/log", "the server refuses to start")
+def killed_often_users(kit):
+    return killed_often(kit, 3, "data/users/data", "data/users/log", "the server's own database")
 
 
-def known_kills_shop(kit):
-    return known_kills(kit, 4, "data/databases/1/data", "far/1/log", "the server refuses to open a database")
+def killed_often_shop(kit):
+    return killed_often(kit, 4, "data/databases/1/data", "far/1/log", "a database")
 
 
 def main():
@@ -1726,7 +1736,7 @@ def main():
     if given.every is not None and given.every < 1 or given.at_once < 1:
         options.error("--every and --at-once are 1 or more")
     kinds = {kind: count for kind, (_, count) in CASES.items() if not only or kind in only}
-    checks = (linked, starts_beside, known_kills_users, known_kills_shop) if (not only or "known" in only) and splits[0] == "log | data" else ()
+    checks = (linked, starts_beside, killed_often_users, killed_often_shop) if (not only or "known" in only) and splits[0] == "log | data" else ()
     if not kinds and not checks:
         options.error("the known faults are only looked at in log | data")
     stopped = []
@@ -1740,12 +1750,13 @@ def main():
         tables_check = Path(given.tables_check or build(into=base / "checker", entry="hemolith.tables_check.main")).resolve()
         kit = Kit(base, program, tables_check)
         kit.endings, kit.keep, kit.every = given.endings, given.keep, given.every
+        kit.shop_roots = {split: [] for split in SPLITS}  # the steps of the work that save a new root of the first database
         try:
             with ThreadPoolExecutor(given.at_once) as pool:
                 jobs = []
                 for split in splits if kinds else ():
                     opening, steps, roots = measure(kit, split)
-                    print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots", flush=True)
+                    print(f"{split}: opening takes {opening} steps and the work {steps}, with {sum(roots.values())} new roots. Those of shop come at {kit.shop_roots[split]}", flush=True)
                     for kind, count in kinds.items():
                         every = given.every or max(1, steps // count)
                         numbers = [(n, step) for n, step in enumerate(range(1 + given.seed % every, steps + 1, every)) if given.one in (None, n)]
@@ -1785,11 +1796,8 @@ def main():
                         found[key] += c.found
                         late += c.late
                         cautious += c.cautious
-                    elif isinstance(c, str):
-                        print(c, flush=True)
                     else:
-                        wrong, right = c
-                        print(f"KNOWN    {wrong}" if wrong else f"This is right now, so take it off the list of known faults: {right}", flush=True)
+                        print(c, flush=True)
         finally:
             kit.close()
     is_whole = given.one is None and not problems and not left

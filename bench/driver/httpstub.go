@@ -109,8 +109,11 @@ func (stubDB) Client(context.Context) (Client, error) {
 func (stubDB) Load(context.Context, string) error                { return nil }
 func (stubDB) Totals(context.Context) (map[string]int64, error)  { return nil, nil }
 func (stubDB) Changes(context.Context) (map[string]int64, error) { return nil, nil }
-func (stubDB) Retries() int64                                    { return 0 }
-func (stubDB) Close() error                                      { return nil }
+func (stubDB) Rows(context.Context, func(_, _ int64), func(_, _, _, _, _ int64)) error {
+	return nil
+}
+func (stubDB) Retries() int64 { return 0 }
+func (stubDB) Close() error   { return nil }
 func (d stubDB) Settings(ctx context.Context) (map[string]string, error) {
 	c, _ := d.Client(ctx)
 	_, err := c.UpdateOrder(ctx, 1, "new")

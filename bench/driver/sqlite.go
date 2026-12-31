@@ -115,6 +115,7 @@ func init() {
 	register(Spec{
 		Name: "sqlite", Label: "SQLite 3.55", IsDatabase: true, Embedded: true,
 		UnsafeArgs: []string{"-opt", "synchronous=OFF"},
+		Asked:      "Each statement is prepared once, inside the client",
 		Isolation:  "serialisable (the only one it has): one writer at a time",
 		Notes:      []string{"Runs inside the client, so it skips the network."},
 	}, func(ctx context.Context, c Config) (DB, error) {
@@ -459,6 +460,34 @@ func (d *liteDB) Totals(context.Context) (map[string]int64, error) {
 		{"posts", "SELECT count(*) FROM posts"},
 		{"likes", "SELECT count(*) FROM likes"},
 	})
+}
+
+func (d *liteDB) Rows(_ context.Context, stock func(product, left int64), line func(order, number, product, quantity, price int64)) error {
+	c, err := d.open(d.pragmas)
+	if err != nil {
+		return err
+	}
+	defer c.close()
+	for name, sql := range map[string]string{"stock": "SELECT id, stock FROM products",
+		"lines": fmt.Sprintf("SELECT order_id, line, product, quantity, price FROM order_lines WHERE order_id >= %d", newOrderBase)} {
+		if err := c.prepare(name, sql); err != nil {
+			return err
+		}
+	}
+	r, err := c.run("stock", nil)
+	if err != nil {
+		return err
+	}
+	for range r.rows {
+		stock(r.num(), r.num())
+	}
+	if r, err = c.run("lines", nil); err != nil {
+		return err
+	}
+	for range r.rows {
+		line(r.num(), r.num(), r.num(), r.num(), r.num())
+	}
+	return nil
 }
 
 func (d *liteDB) count(questions []liteCount) (map[string]int64, error) {

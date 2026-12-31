@@ -702,7 +702,7 @@ none: a server would have to have made four billion users and roles.
 
 --- broken_answer, broken_storage, saved_without_answer, no_users, impossible, lost_request, not_kept
 mistake: it says that one of Hemolith's own parts did something impossible.
---- damaged, damaged_entry, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
+--- damaged, damaged_entry, damaged_id, damaged_reply, damaged_row, damaged_schema, damaged_settings, bad_row, old_row_version, other_schema_format
 mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
 --- bad_step, lost_entries, lost_load, lost_sorter, nothing_to_blame
 mistake: a change that goes through every row would have to lose track of its own work.
@@ -721,7 +721,7 @@ mistake: another part checks this first, so the storage would have to be asked f
 never: a change to the structure is more work than the request has left, and a client gets work_limit for that.
 --- bad_root
 never: when a database is opened, a client gets database_unavailable or not_saved, with this in its words. While the store saves or tidies up, the database stops instead, and that has codes of its own.
---- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, disk_keeps_failing, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size
+--- bad_record, cache_too_small, too_many_seats, database_exists, database_in_use, database_not_found, unproven_disk, log_bad_mark, log_damaged, log_no_such_record, log_not_all_read, log_other_version, not_a_hemolith_file, not_enough_memory, other_format_version, other_page_size, wrong_data_file
 never: it only happens when a database is opened or made. A client gets database_unavailable or not_saved, with this in its words.
 --- too_many_sessions, no_seats
 never: it's sent as too_busy.

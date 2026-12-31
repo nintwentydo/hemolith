@@ -68,7 +68,7 @@ priv fn same_everywhere(schema: hemolith.schema.Schema, all: Vec<Noted>, near: [
 }
 
 test "reads: rows come in order of ID from any stretch, in batches of any size, right after changes too" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [text_field("body")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -145,7 +145,7 @@ priv fn next_two(t: u32, backwards: bool, mut left: hemolith.run.IdRange, mut se
 }
 
 test "reads: someone who's reading in order of ID sees one moment, whatever others save between two batches" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let (reader, writer) = (db.open_session()?, db.open_session()?)
@@ -210,7 +210,7 @@ priv fn stir_up(mut s: Session, turn: u64) needs { std.sys.Fs, std.sys.Clock, st
 }
 
 test "reads: an ID that leads nowhere, or to another row, is an error and not a row that's left out" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?

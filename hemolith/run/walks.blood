@@ -9,9 +9,11 @@ priv struct RouteBatch {
     priv count: u64,
     /// The one being read.
     priv current: u64,
-    priv starts: Vec<u64>,
-    priv ends: Vec<u64>,
-    priv hops: Vec<u64>,
+    priv at: hemolith.graph.EndPoints,
+    /// Whether anything asks about the steps in between. If not, the lists after this are empty.
+    priv whole: bool,
+    /// The filters that every route in hand has passed already.
+    priv tests: Vec<EndTest>,
     /// The links and rows of every route, one route after the other.
     priv links: Vec<u64>,
     priv rows: Vec<u64>,
@@ -28,16 +30,20 @@ priv struct RouteBatch {
     priv highest: Option<u64>,
 }
 
+/// A filter that only compares the row at one end of a route with a row that's the same for all of them. A whole batch can be checked by number.
+@derive(Copy)
+priv struct EndTest { priv of_start: bool, priv number: u64 }
+
 priv fn new_route_batch() -> RouteBatch {
-    RouteBatch { skipped: 0, highest: .None, walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, starts: [], ends: [], hops: [], links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
+    RouteBatch { at: hemolith.graph.EndPoints.new(), whole: true, tests: [], skipped: 0, highest: .None, walk_most: 0, walk_bytes: 0, walk: [], more: false, count: 0, current: 0, links: [], rows: [], link_ends: [], row_ends: [], room: FIRST_ROWS }
 }
 
 priv fn clear_routes(mut b: RouteBatch) {
     b.count = 0
     b.current = 0
-    b.starts.clear()
-    b.ends.clear()
-    b.hops.clear()
+    b.at.starts.clear()
+    b.at.ends.clear()
+    b.at.hops.clear()
     b.links.clear()
     b.rows.clear()
     b.link_ends.clear()
@@ -48,12 +54,13 @@ priv fn clear_routes(mut b: RouteBatch) {
 priv fn end_walk(mut b: RouteBatch) {
     clear_routes(mut b)
     b.walk.clear()
+    b.tests.clear()
     b.walk_bytes = 0
 }
 
-/// What the walk and the routes in hand take. Each route has its links and rows, and five numbers.
+/// What the walk, its tests and the routes in hand take. Each route has its links and rows, and five numbers.
 @inline
-priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 }
+priv fn routes_weight(b: RouteBatch) -> u64 { b.walk_bytes + (b.links.len() + b.rows.len() + b.count * 5) * 8 + b.tests.len() * std.mem.size_of<EndTest>() }
 
 /// Works out where routes can start and end, and sets out from there.
 priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
@@ -65,6 +72,11 @@ priv fn start_routes(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Row
     r.other_bytes = held
     let most = most_hops(p, mut r, l, found)?
     r.routes.more = most > 0
+    r.routes.whole = !r.batches || !may_take_extra(r) || r.reads_steps || found.ask is .Cheapest || l.rest.len() > MOST_END_TESTS
+    // Reading more links at once and looking up rows for the tests first can take a little more than one route at a time, before a filter would
+    // have ended the search. See [[next_try]].
+    if !r.routes.whole { take_extra(mut r) }
+    find_end_tests(p, mut r, l, found)?
     if most == 0 { return }
     r.routes.highest = if found.start.table == found.end.table { Rows.highest(found.start.table) catch { e => fail read_failed(mut r, e) } } else { .None }
     r.routes.room = FIRST_ROWS
@@ -126,24 +138,92 @@ priv fn numbers_found(p: Plan, mut r: Runner, n: u32) -> Vec<u64> needs { Rows, 
     numbers
 }
 
+/// Every one of these is looked up before the walk sets out, so it can't be any number. This many take about a millisecond.
+priv const MOST_END_TESTS: u64 = 1_024
+
+/// Looking up one row by its ID takes as long as many that come in a batch, and longer if it has to come from the disk. So as far as the time
+/// limit goes, it counts for this many.
+priv const ROWS_PER_LOOKUP: u64 = 16
+
+/// Finds the filters that a whole batch of routes can be held against at once. The rest are left to [[passes]], and so is everything after the
+/// first one of those, because they have to be tried in order.
+priv fn find_end_tests(p: Plan, mut r: Runner, l: Loop, found: Routes) needs { Rows, std.sys.Clock } fails { Stop } {
+    if r.routes.whole { return }
+    for i in 0..l.rest.len() {
+        let .Compare { op, left, right } = p.nodes[l.rest[i].to_u64()].op else { return }
+        // One that wants a certain row there isn't left for this, because the walk only goes from that row or to it. See [[pin_ends]].
+        if !(op is .NotEqual) { return }
+        let (part, other) = if end_named(p, left) is .Some(part) { (part, right) } else if end_named(p, right) is .Some(part) { (part, left) } else { return }
+        let .Constant(at) = p.nodes[other.to_u64()].op else { return }
+        let .Ref(to) = p.constants.items[at.to_u64()] else { return }
+        let of_start = part is .Start
+        let table = if of_start { found.start.table } else { found.end.table }
+        check_time(mut r, ROWS_PER_LOOKUP)?
+        // No row has the number 0.
+        let number = if to.table == table { noted_number(mut r, to)? } else { 0 }
+        r.routes.tests.push(EndTest { of_start, number })
+        check_memory(mut r)?
+    }
+}
+
+/// Which end of the route an expression is, or is the ID of.
+priv fn end_named(p: Plan, id: u32) -> Option<RoutePart> {
+    match p.nodes[id.to_u64()].op {
+        .Part { level: 0, part } => if part is .Start | .End { .Some(part) } else { .None },
+        .ThroughId(base) => end_named(p, base),
+        _ => .None,
+    }
+}
+
+/// Drops the routes that fail a test. Gives how many times it compared something.
+priv fn weed(mut b: RouteBatch) -> u64 {
+    let compared: u64 = 0
+    for i in 0..b.tests.len() {
+        let rule = b.tests[i]
+        let kept: u64 = 0
+        compared += b.count
+        for j in 0..b.count {
+            let number = if rule.of_start { b.at.starts[j] } else { b.at.ends[j] }
+            if number == rule.number { continue }
+            if kept < j {
+                b.at.starts[kept] = b.at.starts[j]
+                b.at.ends[kept] = b.at.ends[j]
+                b.at.hops[kept] = b.at.hops[j]
+            }
+            kept += 1
+        }
+        b.count = kept
+    }
+    b.at.starts.truncate(b.count)
+    b.at.ends.truncate(b.count)
+    b.at.hops.truncate(b.count)
+    compared
+}
+
 /// Copies the next routes out of the walk. Gives false if there are none.
 priv fn more_routes(p: Plan, mut r: Runner, l: Loop) -> bool needs { Rows, std.sys.Clock } fails { Stop } {
     let .Routes(found) = l.source else { fail wrong_kind(mut r) }
-    if !r.routes.more { return false }
-    clear_routes(mut r.routes)
-    let before = work_of(r.routes)
     let cost: Option<LinkCost> = if found.cost == NOTHING { .None } else { .Some(link_cost(p, p.fields[found.cost.to_u64()])) }
-    let result = try pull(mut r.routes, found, cost, r.cutoff, r.may_miss)
-    match move result {
-        .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
-        .Err(e) => fail walk_failed(mut r, e, found.at),
+    while r.routes.more {
+        clear_routes(mut r.routes)
+        let before = work_of(r.routes)
+        let result = try pull(mut r.routes, found, cost, r.cutoff, r.may_miss)
+        match move result {
+            .Ok(fine) => if !fine { fail stop(mut r, .NumberOverflow, found.at, "The lowest total is too big for an int.") },
+            .Err(e) => fail walk_failed(mut r, e, found.at),
+        }
+        r.routes.walk_bytes = r.routes.walk_most - std.num.min(r.routes.walk_most, r.routes.walk[0].left().memory)
+        check_memory(mut r)?
+        let used = before - std.num.min(before, work_of(r.routes)) + r.routes.skipped
+        spend(mut r, used)?
+        check_time(mut r, used + r.routes.count)?
+        if !r.routes.tests.is_empty() {
+            let compared = weed(mut r.routes)
+            pay_for_bytes(mut r, compared * BYTES_PER_PART)?
+        }
+        if r.routes.count > 0 { return true }
     }
-    r.routes.walk_bytes = r.routes.walk_most - std.num.min(r.routes.walk_most, r.routes.walk[0].left().memory)
-    check_memory(mut r)?
-    let used = before - std.num.min(before, work_of(r.routes)) + r.routes.skipped
-    spend(mut r, used)?
-    check_time(mut r, used + r.routes.count)?
-    r.routes.count > 0
+    false
 }
 
 priv fn work_of(b: RouteBatch) -> u64 { if b.walk.is_empty() { 0 } else { b.walk[0].left().work } }
@@ -156,11 +236,19 @@ priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: C
     b.room = std.num.min(room * 4, MOST_ROWS)
     provide { hemolith.graph.Links.FromRows(found, cost, cutoff, may_miss, count, highest) } {
         while b.count < room {
-            if !b.walk[0].next()? {
+            if b.whole {
+                if !b.walk[0].next()? {
+                    b.more = false
+                    break
+                }
+                if !note_route(mut b) { return false }
+                continue
+            }
+            if !b.walk[0].next_ends(room - b.count, mut b.at)? {
                 b.more = false
                 break
             }
-            if !note_route(mut b) { return false }
+            b.count = b.at.hops.len()
         }
     }
     b.skipped = count.skipped.get()
@@ -170,9 +258,9 @@ priv fn pull(mut b: RouteBatch, found: Routes, cost: Option<LinkCost>, cutoff: C
 priv fn note_route(mut b: RouteBatch) -> bool {
     let .Some(a) = b.walk[0].answer() else { return true }
     if a.cost is .Some(c) { if c.high() != 0 || c.low() > std.i64.MAX.to_u64() { return false } }
-    b.starts.push(a.start)
-    b.ends.push(a.end)
-    b.hops.push(a.hops)
+    b.at.starts.push(a.start)
+    b.at.ends.push(a.end)
+    b.at.hops.push(a.hops)
     for i in 0..a.links.len() { b.links.push(a.links[i]) }
     for i in 0..a.rows.len() { b.rows.push(a.rows[i]) }
     b.link_ends.push(b.links.len())
@@ -287,7 +375,9 @@ priv fn read_links(found: Routes, cost: Option<LinkCost>, cutoff: Cutoff, may_mi
                 add_costs(found.table, place, cutoff, count, row, there, [other for other in others if other != 0], mut batch)?
             }
         } else {
-            for i in 0..links.len() { if others[i] != 0 { batch.add(links[i], others[i]) } }
+            if gone == 0 { batch.add_all(numbers.numbers, numbers.others) } else {
+                for i in 0..links.len() { if others[i] != 0 { batch.add(links[i], others[i]) } }
+            }
         }
         if !more || gone < links.len() { return more }
         from = .Some(links[links.len() - 1])
@@ -345,9 +435,9 @@ priv fn route_part(p: Plan, mut r: Runner, part: RoutePart) -> Cell fails { Stop
     let i = r.routes.current
     let .Routes(found) = p.loops[r.route_loop.to_u64()].source else { fail wrong_kind(mut r) }
     let (table, number): (u32, u64) = match part {
-        .Hops => return .Int(r.routes.hops[i].to_i64()),
-        .Start => (found.start.table, r.routes.starts[i]),
-        .End => (found.end.table, r.routes.ends[i]),
+        .Hops => return .Int(r.routes.at.hops[i].to_i64()),
+        .Start => (found.start.table, r.routes.at.starts[i]),
+        .End => (found.end.table, r.routes.at.ends[i]),
         .First => (found.table, r.routes.links[if i == 0 { 0 } else { r.routes.link_ends[i - 1] }]),
         .Last => (found.table, r.routes.links[r.routes.link_ends[i] - 1]),
     }

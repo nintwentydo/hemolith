@@ -126,6 +126,7 @@ MISTAKES = [
     ('always says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { true }')]),
     ('never says the newest root is proven', 'ordinary', [(OPEN, '-> bool { o.root_proven }', '-> bool { false }')]),
     ("only looks for the newest root in one of the files", 'damage', [(OPEN, 'mark.generation + 1, mark.generation, mut after, mut root_proven)?', 'mark.generation + 1, mark.generation, mut after, mut ignored)?'), (OPEN, '    let after = new_joiner(joiner.last, false)\n', '    let after = new_joiner(joiner.last, false)\n    let ignored = false\n')]),
+    ("says that the last record is the last one in the first file", 'ordinary', [(OPEN, 'root_proven, last: after.last,', 'root_proven, last: joiner.last,')]),
     ('makes the first root before the files', 'power', [
         (OPEN, '    make_safe(Mark { generation: 1, number: 0 })?\n', ''),
         (OPEN, '    for name in ["log0", "log1"] {\n', '    make_safe(Mark { generation: 1, number: 0 })?\n    for name in ["log0", "log1"] {\n')]),

@@ -3,9 +3,8 @@ namespace hemolith.pages
 
 /// How many pages there can be, because a page number is a `u32`.
 priv const MAX_PAGES: u64 = 0x1_0000_0000
-/// The file's header is page 0, and the root slots are pages 1 to 8.
-pub const ROOT_SLOTS: u64 = 8
-priv const FIRST_FREE: u64 = 1 + ROOT_SLOTS
+/// Whatever the file's layout is, no page before this one is a tree's.
+priv const FIRST_FREE: u64 = PLACES
 
 /// One saved map entry covers this many 64-bit words, so that it fits a page of its own.
 priv const CHUNK_WORDS: u64 = WORDS - 8
@@ -126,9 +125,10 @@ pub struct Space {
 }
 
 /// For a new file.
-pub fn Space.new() -> Space {
-    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: FIRST_FREE, from: FIRST_FREE, held: [], newest: 0, changed: Bits.new() }
-    for n in 0u64..FIRST_FREE { let _ = sp.busy.add(n) }
+pub fn Space.new(layout: Layout) -> Space {
+    let first = layout.first()
+    let sp = Space { live: Bits.new(), map: Bits.new(), busy: Bits.new(), pages: first, from: first, held: [], newest: 0, changed: Bits.new() }
+    for n in 0u64..first { let _ = sp.busy.add(n) }
     sp
 }
 

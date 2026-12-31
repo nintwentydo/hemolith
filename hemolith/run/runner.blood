@@ -24,6 +24,8 @@ priv struct Runner {
     priv key_width: u64,
     /// The totals of every group, one group after the other.
     priv adders: Vec<Adder>,
+    /// How many rows each group has, if that's all that's wanted of them. Then there are no `adders`. See `tally.blood`.
+    priv counts: Vec<u64>,
     priv first_total: u32,
     priv total_width: u64,
     /// The group being read.
@@ -37,6 +39,8 @@ priv struct Runner {
     /// The bytes that stand for some cells in a set.
     priv identity: Vec<u8>,
     priv routes: RouteBatch,
+    /// Whether anything in the request asks what's between the two ends of a route.
+    priv reads_steps: bool,
     /// The statement's own loop, if it goes through routes.
     priv route_loop: u32,
     /// Why it was refused. Every function passes back a [[Stop]], and this is what it means.
@@ -65,6 +69,8 @@ priv struct Runner {
     priv wary: bool,
     /// Both, except for tests and when it had to start over.
     priv allowed: Allowed,
+    /// Whether routes may come in batches. That's only for a request that changes nothing, where no link can point at a row that isn't there.
+    priv batches: bool,
     /// Whether a reference can point at a row that's gone, or that isn't there yet. It's false until a step leaves one, or could have. From
     /// then on it stays true, whatever a later step puts right.
     priv may_miss: bool,
@@ -109,6 +115,8 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         keys: new_held(GROUP_KEYS),
         key_width: 0,
         adders: [],
+        counts: [],
+        reads_steps: r.reads_steps,
         first_total: 0,
         total_width: 0,
         group: 0,
@@ -132,6 +140,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         shortcuts: r.shortcuts,
         wary: r.wary,
         allowed: r.allowed,
+        batches: r.shortcuts && !r.changes,
         may_miss: false,
         first_new: std.Map.new(),
         hash_key,
@@ -297,7 +306,7 @@ priv fn weight(h: Held) -> u64 { h.bytes.len() + h.items.len() * std.mem.size_of
 /// Bytes held by everything that can grow with the number of rows.
 priv fn bytes_held(r: Runner) -> u64 {
     weight(r.short) + weight(r.known_values) + weight(r.keys) + weight(r.out) + r.new_row.len()
-        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.other_bytes + r.loop_bytes
+        + r.followed.batch.bytes.len() + routes_weight(r.routes) + r.adders.len() * std.mem.size_of<Adder>() + r.counts.len() * std.mem.size_of<u64>() + r.other_bytes + r.loop_bytes
 }
 
 @inline

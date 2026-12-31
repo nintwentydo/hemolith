@@ -65,11 +65,11 @@ pub fn Space.publish_map(mut sp: Space, s: Sealed) {
 /// Being held here doesn't mean that an older root can still be read. That's only so if its number was held until its slot was
 /// written over. If not, some of its pages may have been used again before the file was opened, and reading those gives an
 /// error.
-pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [SavedRoot]) -> (Space, Vec<bool>) needs { std.sys.Fs } fails { Error } {
-    let sp = Space.new()
+pub fn Space.open<S: PageReader + std.Copy>(s: S, layout: Layout, chosen: SavedRoot, older: [SavedRoot]) -> (Space, Vec<bool>) needs { std.sys.Fs } fails { Error } {
+    let sp = Space.new(layout)
     sp.newest = chosen.number
     sp.pages = chosen.pages
-    let now = read_map(s, chosen)?
+    let now = read_map(s, layout, chosen)?
     let (live, own) = now
     sp.busy.add_all(live)
     sp.busy.add_all(own)
@@ -81,7 +81,7 @@ pub fn Space.open<S: PageReader + std.Copy>(s: S, chosen: SavedRoot, older: [Sav
     for k in 0u64..older.len() {
         let r = older[k]
         if r.number > chosen.number { continue }
-        let .Ok(pair) = (try read_map(s, r)) else { continue }
+        let .Ok(pair) = (try read_map(s, layout, r)) else { continue }
         held[k] = true
         let (used, map) = pair
         used.add_all(map)
@@ -128,13 +128,13 @@ priv fn pages_in(a: Bits, b: Option<view Bits>) -> Vec<u64> {
 }
 
 /// The pages that a root's map lists, and the pages that the map itself is in.
-priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) needs { std.sys.Fs } fails { Error } {
+priv fn read_map<S: PageReader + std.Copy>(s: S, layout: Layout, r: SavedRoot) -> (Bits, Bits) needs { std.sys.Fs } fails { Error } {
     let live = Bits.new()
     let own = Bits.new()
     let bits: Vec<u8> = []
     let c = Cursor.open(s, r.map, [], .None, .Forwards)
     let bad = damaged(r.map.at.page)
-    if r.pages < FIRST_FREE || r.pages > MAX_PAGES { fail bad }
+    if r.pages < layout.first() || r.pages > MAX_PAGES { fail bad }
     while c.next()? {
         if c.key().len() != 8 { fail bad }
         let part = std.bytes.load_u64_be(c.key(), 0)
@@ -152,7 +152,7 @@ priv fn read_map<S: PageReader + std.Copy>(s: S, r: SavedRoot) -> (Bits, Bits) n
         if live.first_past(r.pages) { fail bad }
     }
     if !tree_pages(Source { s, drafts: .None }, r.map, mut own)? { fail bad }
-    for n in 0u64..FIRST_FREE { if live.has(n) || own.has(n) { fail bad } }
+    for n in 0u64..layout.first() { if live.has(n) || own.has(n) { fail bad } }
     for n in pages_in(own, .None) { if live.has(n) || n >= r.pages { fail bad } }
     (live, own)
 }
