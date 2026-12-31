@@ -21,6 +21,10 @@ pub struct Work {
     /// So what's costly to make, such as a session, can be kept for each place and database, and used by the next
     /// request that has them. Whatever one leaves behind is there for the next, which can be another login's.
     pub place: u64,
+    /// It becomes true when this request should stop: its client has left, or the server is stopping. `send` looks at
+    /// that too, so it's for work that can't call `send`. [[Database.run]] says what to do then. It's this request's own
+    /// while `run` goes on, so `run` can set it too.
+    pub stop: Option<view std.sync.Atomic<bool>> = .None,
 }
 
 /// The ID of a write, and a fingerprint of everything that makes it that write and no other: the login, the

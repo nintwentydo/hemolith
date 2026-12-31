@@ -31,13 +31,14 @@
 /// | `work MS` | keeps a processor busy, then one row |
 /// | `wait MS` | waits, then one row |
 /// | `outlast MS` | the same. If something stops it, it only ends once upkeep has been called 10 more times, or after 5 seconds without that |
+/// | `walk MS HOW` | keeps a processor busy and never calls `send`. It only looks at the flag that says to stop. If HOW is `unsure`, nobody knows what a walk that was stopped has changed. |
 /// | `late MS N` | waits without looking at the time limit, then N rows |
 /// | `read MS PADDING` | really uses the memory that was set aside for its text, and waits, then says which path it came to and how much that was |
 /// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
 /// | `clash N` or `clash N BYTES` | finishes its answer, with that much text if it says so, and then can't save it |
-/// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. |
+/// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. If it's `walks`, it's saved after MS, and then it goes on for up to 10 seconds until it's told to stop. |
 /// | `full` | finds that the disk is full |
 /// | `unsure` | says that it's busy, and that nobody knows whether anything was changed |
 /// | `undo MS` | waits until something stops it, and then can't undo what it did |
@@ -45,7 +46,7 @@
 /// | `pad N BYTES` | adds N, and gives that much text |
 /// | `total` | the total, which each database has its own of |
 /// | `empty` | sets the total to 0 |
-/// | `add_after MS N` | waits, then adds N to the total of the database it began in, and gives the total |
+/// | `add_after MS N HOW` | waits, then adds N to the total of the database it began in, and gives the total. If HOW is `quietly`, it looks at nothing while it waits, and calls `send` once, just before it adds. |
 /// | `damage ID` | damages the saved reply for that `write_id` |
 /// | `saves` | how many replies have been saved |
 /// | `old`, `new`, `moved` | the three refusals that every part of Hemolith shares |
@@ -325,6 +326,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
     let request = work.request
     let kind = work.kind
+    let by = work.by
     let run = kept.with() { k => k.runs.fetch_add(1, .AcqRel) } + 1
     // From here on it's this number that counts. Someone could give the name to another database.
     let database = number_now(kept, request.database)?
@@ -336,7 +338,7 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     if first == "echo" { echo(request.parameters, mut answer)? }
     else if first == "parameters" { list_parameters(request.parameters, mut answer)? }
     else if first == "who" {
-        let name = kept.with() { k => k.names.with() { mut known => name_of(known, work.by) } }
+        let name = kept.with() { k => k.names.with() { mut known => name_of(known, by) } }
         one_text(mut answer, "name", name)?
     }
     else if first == "rows" {
@@ -362,6 +364,16 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
             tell(send(mut answer))?
         }
         one_text(mut answer, "done", "${sum % 2}")?
+    }
+    else if first == "walk" {
+        if walk(number(words, 1)?, work.stop) {
+            let stopped = hemolith.wire.Error.new(.Busy, "stopped", "The stand-in was told to stop.")
+            fail if word(words, 2) == "unsure" { stopped.with_maybe_done() } else { stopped }
+        }
+        one_text(mut answer, "done", "yes")?
+        // Without the last `send`, so that nothing but the flag can stop it.
+        answer.finish()?
+        return
     }
     else if first == "crowd" {
         // Memory for the work alone, in MB: half in one long list, half in short texts.
@@ -394,7 +406,8 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
         one_text(mut answer, "path", "${if kind == .Query { "query" } else { "structure" }} ${pieces.len() * 65_536}")?
     }
     else if has_replies(first) {
-        let written = kept.with() { k => k.book.with() { mut book => try write(mut book, work, database, words, mut answer, send) } }
+        let asked = Write { once: work.once, may: work.allowed.may(.Rows { action: .Add, database, table: 1 }), read_only: request.read_only }
+        let written = kept.with() { k => k.book.with() { mut book => try write(mut book, asked, database, words, mut answer, send) } }
         written?
         return
     }
@@ -452,13 +465,28 @@ priv fn answer_query(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, mu
     tell(send(mut answer))?
 }
 
+/// Keeps a processor busy for `ms`, looking at nothing but the flag. Says whether that stopped it.
+priv fn walk(ms: u64, stop: Option<view std.sync.Atomic<bool>>) -> bool needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + ms * MS
+    let sum: u64 = 0
+    while std.sys.Clock.now() < until {
+        for i in 0..10_000u64 { sum = (sum * 31 + i) % 1_000_003 }
+        // `sum` can't be this big. It's here so that the work can't be left out.
+        if sum > 1_000_003 || (match stop { .Some(flag) => is_set(flag), .None => false }) { return true }
+    }
+    false
+}
+
+priv fn is_set(flag: std.sync.Atomic<bool>) -> bool { flag.load(.Relaxed) }
+
 /// The queries about databases, and about saving what `/manage` changes. They're not part of `answer_query`, because Blood
 /// 0.0.27 refuses it with this many branches.
 priv fn with_databases(kept: std.sync.Shared<Kept>, database: u32, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
                        send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
     let first = word(words, 0)
     if first == "add_after" {
-        pause(number(words, 1)?, mut answer, send)?
+        if word(words, 3) == "quietly" { std.sys.Clock.sleep(std.time.millis(number(words, 1)?.to_i64())); tell(send(mut answer))? }
+        else { pause(number(words, 1)?, mut answer, send)? }
         let more = number(words, 2)?
         kept.with() { k => k.book.with() { mut book => add_total(mut book, database, more) } }
         let total = kept.with() { k => k.book.with() { mut book => total_of(book, database) } }
@@ -510,15 +538,23 @@ priv fn changes(first: str) -> bool {
         || first == "damage" || first == "add_after" || first == "table" || first == "drop" || first == "disk" || first == "shut" || first == "hold" || first == "files"
 }
 
+/// What `write` has to know about its request.
+@derive(Copy)
+priv struct Write {
+    priv once: Option<hemolith.server.Once>,
+    /// Whether the login may add to table 1.
+    priv may: bool,
+    priv read_only: bool,
+}
+
 /// The write queries, in the order that a real one works in.
-priv fn write(mut book: Book, work: hemolith.server.Work, database: u32, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
+priv fn write(mut book: Book, asked: Write, database: u32, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
               send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Fs } fails { hemolith.wire.Error } {
     let first = word(words, 0)
     let more = if first == "refuse" { 0 } else { number(words, 1)? }
     let total = total_of(book, database) + more
-    let may = work.allowed.may(.Rows { action: .Add, database, table: 1 })
-    let refusal: Option<hemolith.wire.Error> = if work.request.read_only { .Some(hemolith.wire.not_read_only()) }
-        else if !may { .Some(hemolith.wire.Error.new(.NotAllowed, "missing_permission", "This login can't add to table 1.")) }
+    let refusal: Option<hemolith.wire.Error> = if asked.read_only { .Some(hemolith.wire.not_read_only()) }
+        else if !asked.may { .Some(hemolith.wire.Error.new(.NotAllowed, "missing_permission", "This login can't add to table 1.")) }
         else if first == "refuse" { .Some(hemolith.wire.Error.new(.Conflict, "refused", "This write is always refused.")) }
         else if first == "fill" && total > number(words, 2)? { .Some(hemolith.wire.Error.new(.Conflict, "full", "The total would be too big.")) }
         else { .None }
@@ -527,22 +563,22 @@ priv fn write(mut book: Book, work: hemolith.server.Work, database: u32, words: 
         one_text(mut answer, "total", "nothing yet")?
         tell(send(mut answer))?
         answer.finish_with_error(e)
-        if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
-        let .Some(once) = work.once else { fail e.clone() }
+        if earlier_reply(book, asked.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
+        let .Some(once) = asked.once else { fail e.clone() }
         // The first reply has to be the one that's saved, or later ones would differ from it.
         let saved = e.to_saved()?
         save(mut book, once, saved.clone())?
         answer.send_again(saved.view_of())?
         return
     }
-    if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
+    if earlier_reply(book, asked.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
     one_text(mut answer, "total", if first == "pad" || (first == "clash" && words.len() > 2) { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
     answer.changed(more)
-    let reply = finish(mut answer, work.once)?
+    let reply = finish(mut answer, asked.once)?
     // An error from this isn't saved. The write wasn't refused, it was only stopped.
     tell(send(mut answer))?
     if first == "clash" { fail hemolith.wire.Error.new(.Conflict, "clash", "Saving this always fails.") }
-    add_to(mut book, database, more, work.once, reply)?
+    add_to(mut book, database, more, asked.once, reply)?
 }
 
 /// Ends the answer before anything is saved, and gives it in the form to save if the write has an ID.
@@ -556,15 +592,17 @@ priv fn finish(mut answer: hemolith.wire.AnswerWriter, once: Option<hemolith.ser
 priv fn flush(kept: std.sync.Shared<Kept>, work: hemolith.server.Work, database: u32, words: Vec<str>, mut answer: hemolith.wire.AnswerWriter,
               send: |mut hemolith.wire.AnswerWriter| -> Option<hemolith.wire.Error>) needs { std.sys.Clock, std.sys.Fs } fails { hemolith.wire.Error } {
     let more = number(words, 1)?
-    let before = kept.with() { k => k.book.with() { mut book => try earlier_reply(book, work.once) } }
+    let once = work.once
+    let before = kept.with() { k => k.book.with() { mut book => try earlier_reply(book, once) } }
     if before? is .Some(saved) { answer.send_again(saved.view_of())?; return }
     one_text(mut answer, "done", "yes")?
     answer.changed(more)
-    let reply = finish(mut answer, work.once)?
+    let reply = finish(mut answer, once)?
     tell(send(mut answer))?
     std.sys.Clock.sleep(std.time.millis(number(words, 2)?.to_i64()))
-    let saved = kept.with() { k => k.book.with() { mut book => try add_to(mut book, database, more, work.once, reply) } }
+    let saved = kept.with() { k => k.book.with() { mut book => try add_to(mut book, database, more, once, reply) } }
     saved?
+    if word(words, 3) == "walks" { let _ = walk(10_000, work.stop) }
     if word(words, 3) == "fails" {
         fail hemolith.wire.Error.new(.Broken, "flush_failed", "The disk failed while this was being saved. Nobody knows whether it was.").with_maybe_done()
     }

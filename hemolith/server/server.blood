@@ -13,9 +13,10 @@
 /// | `run.blood` | running a request and sending its answer |
 /// | `management.blood` | managing users, roles and databases, and the service behind that |
 /// | `users.blood` | the users and roles that every request is checked against |
+/// | `stop.blood` | telling a request that's running to stop |
 /// | `upkeep.blood` | what the database needs done beside requests |
 /// | `heap.blood` | how much freed memory may stay with the server |
-/// | `stuck.blood` | saying so in the log when a request or upkeep hangs |
+/// | `stuck.blood` | the thread that looks at every request, and saying so in the log when one or upkeep hangs |
 /// | `socket.blood` | reading and writing with a time limit |
 /// | `reply.blood` | HTTP answers |
 /// | `log.blood` | the log, which nothing ever waits for |
@@ -83,7 +84,17 @@ pub shareable service Database {
     ///
     /// - When part of the answer can only be written after saving, and that fails, give
     ///   `wire.saved_without_answer()`. Any other error would say that nothing was changed.
-    /// - Where there's no way to call `send`, let `work.until` stop the work. It's when the time is up.
+    /// - Where there's no way to call `send`, let `work.until` and `work.stop` stop the work.
+    ///
+    /// **Look at `work.stop` often in any long stretch without `send`,** such as a walk that finds no rows. Load it
+    /// with `.Relaxed`, which costs next to nothing. The server sets it within about 50 ms once the client has gone,
+    /// or once the server can't wait any longer. It says nothing about the time limit. When it's true:
+    ///
+    /// - Undo everything and fail with the code `stopped`. The server puts its own reason in the place of that code, its
+    ///   kind and its message.
+    /// - If nobody knows whether anything was changed, add `with_maybe_done()`. That always stays.
+    /// - If the work is saved already, return as if nothing had happened.
+    /// - Never save that error as the reply to a write. That's the same as for one from `send`.
     ///
     /// **Write nothing to `answer` until the work has really begun.** If the structure changes while a
     /// request is starting, starting over happens in here, and the new try needs an empty answer.
@@ -162,7 +173,7 @@ pub struct StartError { pub message: str }
 
 /// Threads that tell a connection there's no room for it.
 priv const TURNING_AWAY: u64 = 4
-/// Those, the one that calls `upkeep`, the one that looks for what's stuck, and the one that writes the log.
+/// Those, the one that calls `upkeep`, the one that looks at every request, and the one that writes the log.
 priv const OTHER_THREADS: u64 = TURNING_AWAY + 3
 
 /// What every connection shares.
@@ -184,6 +195,8 @@ priv struct Shared {
     priv free: Free,
     /// Whether a request has ended since the last [[trim]].
     priv leftovers: std.sync.Atomic<bool>,
+    /// One for each place.
+    priv stoppers: Vec<Stopper>,
     /// One for each thread that takes connections.
     priv takers: Vec<Taker>,
     /// How often another thread was woken for a connection that nobody had taken.
@@ -196,6 +209,13 @@ priv struct Shared {
     priv progress: Vec<Progress>,
     /// What the thread for upkeep is doing.
     priv upkeep: Progress = Progress {},
+}
+
+priv fn end_shared(move shared: Shared) {
+    let Shared { log, taking, stoppers, .. } = move shared
+    end_log(move log)
+    let _ = std.sync.Mutex.into_inner(move taking)
+    end_stoppers(move stoppers)
 }
 
 // The phases, in order.
@@ -244,7 +264,8 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         settings: settings.clone(), phase: std.sync.Atomic.new(SERVING), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), nothing_left: std.sync.WaitFlag.new(), log: new_log(), taking: new_taking(), free: all_free(settings),
-        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
+        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], stoppers: all_stoppers(settings.running),
+        progress: [Progress {} for _ in 0..settings.connections],
     }
     let waiting: std.sync.Channel<Option<std.os.Fd>> = std.sync.Channel.new(line_length(settings.connections))
     let extra: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(64)
@@ -255,7 +276,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
         let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
         let writer = fork { write_lines(shared.log, shared.started) }
         let upkeep = fork { keep_up(shared) }
-        let watcher = fork { watch_for_stuck(shared) }
+        let watcher = fork { watch_requests(shared) }
         for number in 0..settings.connections { tasks.push_linear(fork { take_connections(waiting, number, shared) }) }
         for _ in 0..TURNING_AWAY { tasks.push_linear(fork { turn_away(extra, shared) }) }
         // Blood starts a thread once a processor is free, and long queries can keep them all busy. After it has
@@ -288,9 +309,7 @@ pub fn serve_ready(settings: Settings, ready: view Prepared)
     }
     std.sync.Channel.close_drain(move waiting) { move next => close_one(move next) }
     std.sync.Channel.close_drain(move extra) { move fd => std.sys.Net.close_quiet(move fd) }
-    let Shared { log, taking, .. } = move shared
-    end_log(move log)
-    let _ = std.sync.Mutex.into_inner(move taking)
+    end_shared(move shared)
     if !all_started {
         fail StartError { message: "This machine didn't start the ${settings.connections + OTHER_THREADS} threads this needs in ${START_MS / 1000} seconds. Try again when it's less busy, or lower the number of connections." }
     }

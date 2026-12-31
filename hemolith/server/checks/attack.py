@@ -573,9 +573,9 @@ def saved_too_late(server, ann):
     expect(len(got["rows"]) == 200_000, "the answer came back wrong")
 
 
-def reader_leaves(server, ann):
-    """The query stops soon after its reader has gone."""
-    for query in (b"rows 50000000", b"wait 60000", b"work 60000"):
+def reader_leaves(server, ann, queries=(b"rows 50000000", b"wait 60000", b"work 60000", b"walk 60000")):
+    """The query stops soon after its reader has gone, even if all it looks at is the flag."""
+    for query in queries:
         s = connect(server.port)
         s.sendall(post(ann, b'{"database":"shop","query":"%s"}' % query))
         time.sleep(0.2)
@@ -583,7 +583,7 @@ def reader_leaves(server, ann):
         s.close()
         started = time.monotonic()
         while server.log().count("code=client_left") == before:
-            expect(time.monotonic() - started < 2, f"{query} went on after its reader left")
+            expect(took_since(started) < 1, f"{query} went on after its reader left")
             time.sleep(0.01)
 
 
@@ -597,7 +597,7 @@ def gone_holds_nothing(server, ann):
         "reset": reset,
         "closed its side": lambda s: s.shutdown(socket.SHUT_WR),
     }
-    for query, reads in ((b"wait 60000", False), (b"rows 60000 60000", True)):
+    for query, reads in ((b"wait 60000", False), (b"walk 60000", False), (b"rows 60000 60000", True)):
         for how, leave in ways.items():
             for early in (0, 1, 70_000):
                 gone = [connect(server.port, small_window=reads) for _ in range(2)]
@@ -635,6 +635,94 @@ def gone_holds_nothing(server, ann):
                         rest, end = read_all(s)
                         expect(b'"complete"' not in rest and end in ("closed", "reset"), f"after closing its side it got {rest[-200:]!r}, {end}")
                     s.close()
+
+
+def left_just_before_the_save(server, ann):
+    """A write looks for itself just before it's saved, and nothing is saved if its client has gone by then. The flag alone can be
+    too old for that, so `plant_mistakes.py` takes the look away on a server that sets the flag far too late."""
+    for leave in (lambda s: s.close(), reset, lambda s: s.shutdown(socket.SHUT_WR)):
+        s = connect(server.port)
+        s.sendall(post(ann, query("add_after 600 1 quietly")))
+        wait_until_held(server, "running")
+        leave(s)
+        until = time.monotonic() + 20
+        while server.held()["running"]:
+            expect(time.monotonic() < until, "the write never ended")
+            time.sleep(0.02)
+        s.close()
+    total = server.client().value("total")
+    expect(total == "0", f"{total} of 3 writes were saved after their client had left")
+    expect(server.client().value("add_after 10 1 quietly") == "1", "a write whose client stayed wasn't saved")
+
+
+def what_a_stopped_walk_says(server, ann):
+    """When only the flag can stop it, the reason is ours. Whether anything was changed is up to the query."""
+    # A client that leaves. Only the log can say.
+    for text, line in (("walk 60000", "status=422 code=client_left "), ("walk 60000 unsure", "status=500 code=client_left "), ("flush 1 0 walks", "status=200 code=saved_but_client_left ")):
+        s = connect(server.port)
+        s.sendall(post(ann, query(text)))
+        wait_until_held(server, "running")
+        time.sleep(0.1)
+        s.close()
+        wait_for_log(server, line)
+    expect(server.client().value("total") == "1", "a write that was saved before it was stopped is gone")
+    # The server stops: once because the time for that is up, and once because of a second signal.
+    wanted = {"walk 60000": (503, "stopping", False, False), "walk 60000 unsure": (500, "stopping", False, True), "flush 1 0 walks": "yes"}
+    for stop_time_ms, signals in ((1500, 1), (60_000, 2)):
+        with Server(server.program, stop_time_ms=stop_time_ms) as other:
+            got = {}
+
+            def ask(text):
+                try:
+                    got[text] = other.client(timeout=30).value(text)
+                except Refused as e:
+                    got[text] = (e.status, e.code, e.settled, e.maybe_done)
+
+            threads = [threading.Thread(target=ask, args=(text,)) for text in wanted]
+            for t in threads:
+                t.start()
+            wait_until_held(other, "running", 3)
+            time.sleep(0.2)
+            if signals == 2:
+                other.process.send_signal(signal.SIGTERM)
+                time.sleep(0.2)
+            code, took = other.stop(signal.SIGINT)
+            for t in threads:
+                t.join(10)
+            expect(got == wanted and code == 0 and took < 8, f"after {signals} signals: {got}, exit {code} after {took:.1f} s")
+
+
+def nobody_else_is_stopped(server, ann):
+    """Thousands of short requests, on connections and in places that others have just left. None of them is stopped."""
+    until, asked, left = time.monotonic() + 6, [], []
+
+    def stays(seed):
+        rng = random.Random(seed)
+        while time.monotonic() < until:
+            c = server.client()
+            for _ in range(rng.randint(1, 30)):
+                text = rng.choice(("who", "who", "who", "walk 1", "walk 5"))
+                try:
+                    got = c.value(text)
+                except Refused as e:
+                    got = str(e)
+                expect(got in ("ann", "yes"), f"'{text}' from a client that stayed got {got}")
+                asked.append(text)
+            c.close()
+
+    def leaves(seed):
+        rng = random.Random(seed)
+        while time.monotonic() < until:
+            s = connect(server.port)
+            s.sendall(post(ann, query(f"walk {rng.choice((30, 50, 70, 60_000))}")))
+            time.sleep(rng.random() * 0.07)
+            s.close()
+            left.append(1)
+
+    side_by_side([lambda i=i: stays(i) for i in range(8)] + [lambda i=i: leaves(100 + i) for i in range(4)], 12)
+    stopped = server.log().count("code=client_left")
+    expect(len(asked) > 1000 and stopped > 30, f"too little happened: {len(asked)} requests, and {stopped} of {len(left)} that left were stopped")
+    print(f"      {len(asked)} requests ran beside {len(left)} clients that left, and {stopped} of those were stopped")
 
 
 def in_chunks(body, size):
@@ -862,6 +950,17 @@ def waiting_ends(server, ann):
         w.threads[0].join(10)
         # This one is the second to run.
         expect(w.got[0] == "yes" and w.server.client().value("runs") == 2 and not w.server.held()["running"], f"after that: {w.got}")
+    # Its client leaves while it waits, so it never runs.
+    with Waiting(server, ("wait 1500", {}), ("late 0 1", {})) as w:
+        s = connect(w.server.port)
+        s.sendall(post(basic("ann", w.server.passwords["ann"]).encode(), query("add 1")))
+        wait_until_held(w.server, "connections", 3)
+        time.sleep(0.2)
+        s.close()
+        for t in w.threads:
+            t.join(10)
+        wait_for_log(w.server, "code=client_left")
+        expect(w.server.client().value("total") == "0", "a client that left while it waited for its turn was still served")
     # The server's limit on waiting is still the shorter one here.
     with Waiting(server, ("wait 2500", {}), ("late 0 1", {}), turn_wait_ms=300) as w:
         w.threads[1].join(10)
@@ -1394,9 +1493,27 @@ def says_it_has_no_files(server, ann):
         expect(server.log().count("Taking connections") == before + 2, "it said it more than once")
 
 
+def no_files_for_looking(server, ann):
+    """With no open files left, nobody can look whether a client has left. Then it counts as still there."""
+    usual = Path(f"/proc/{server.process.pid}/limits").read_text().split("Max open files")[1].split()[:2]
+    # First there's no file to look with at all. Then there's one, and it needs two.
+    for spare in (0, 1):
+        with Server(server.program, idle_time_ms=60_000) as other:
+            # Everything this connection needs is open after a first request, and nobody has looked at one that runs yet.
+            c = other.client()
+            c.http.request("GET", "/health")
+            expect(c.http.getresponse().read() == b'{"status":"up"}', "no health")
+            used = {int(n) for n in os.listdir(f"/proc/{other.process.pid}/fd")}
+            limit = [n for n in range(1000) if n not in used][spare]
+            subprocess.run(["prlimit", f"--nofile={limit}:{usual[1]}", "--pid", str(other.process.pid)], check=True)
+            expect(c.value("walk 700") == "yes", "a client that stayed was taken for one that left")
+            subprocess.run(["prlimit", f"--nofile={':'.join(usual)}", "--pid", str(other.process.pid)], check=True)
+            reader_leaves(other, basic("ann", other.passwords["ann"]).encode(), (b"walk 60000",))
+
+
 def files_are_closed(server, ann):
-    """Its log goes into a pipe here. Whatever it opens for a request, a connection or a piece of the log is
-    closed again, so it can run for years."""
+    """Its log goes into a pipe here. Whatever it opens for a request, a connection, a look at a request or a piece of
+    the log is closed again, so it can run for years."""
     c = server.client()
 
     def one_line():
@@ -1420,7 +1537,13 @@ def files_are_closed(server, ann):
 
     for _ in range(3):
         one_line()
+    # Long enough for a few looks whether its client has left.
+    c.value("walk 300")
     before = settled()
+    for _ in range(4):
+        c.value("walk 400")
+    after = settled()
+    expect(after == before, f"{before} files were open, and {after} after about 30 looks at whether a client had left")
     for _ in range(40):
         one_line()
     after = settled()
@@ -1741,7 +1864,8 @@ def every_thread_starts_first(server, ann):
     """Blood starts a thread once a processor is free. If busy queries came before the threads for other
     connections had started, those connections would wait until the queries end."""
     found = server.threads()
-    expect(found >= 205, f"it said it was listening with {found} threads, and 200 connections need 205")
+    # Four that turn connections away, upkeep, the log, the watcher, and the one that accepts. Blood has one of its own.
+    expect(found >= 209, f"it said it was listening with {found} threads, and 200 connections need 209")
 
 
 def busy_processors(server, ann):
@@ -2308,7 +2432,10 @@ SLOW_ATTACKS = [
     ("a slow reader", slow_reader, {}, 0),
     ("saved after its time was up", saved_too_late, {}, 0),
     ("a reader that leaves", reader_leaves, {}, 0),
+    ("a client that left just before the save", left_just_before_the_save, {}, 0),
     ("a client that has gone holds nothing", gone_holds_nothing, {"running": 2, "turn_wait_ms": 300, "idle_time_ms": 60_000}, 0),
+    ("what a stopped walk says", what_a_stopped_walk_says, {"idle_time_ms": 60_000}, 0),
+    ("nobody else is stopped", nobody_else_is_stopped, {"running": 16, "turn_wait_ms": 20_000, "idle_time_ms": 60_000}, 0),
     ("the biggest body in chunks", biggest_body_in_chunks, {}, 0),
     ("says when it closes", says_when_it_closes, {"first_piece_bytes": 1024, "piece_bytes": 1024, "idle_time_ms": 60_000}, 0),
     ("waiting for a turn ends in time", waiting_ends, {}, 0),
@@ -2336,6 +2463,7 @@ SLOW_ATTACKS = [
     ("accepting can't start", accepting_cannot_start, {}, 0),
     ("the table of open files stays as long", table_stays_as_long, {}, 0),
     ("no open files left", says_it_has_no_files, {}, 0),
+    ("no files for looking", no_files_for_looking, {}, 0),
     ("every file is closed again", files_are_closed, {"piped": True, "idle_time_ms": 60_000}, 0),
     ("threads that are late for a connection", late_threads, {"connections": 4, "idle_time_ms": 60_000}, 0),
     ("every thread starts first", every_thread_starts_first, {"before": ["taskset", "-c", "2,3"]}, 0),

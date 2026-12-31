@@ -248,16 +248,21 @@ priv fn seconds(from: u64, to: u64) -> u64 { to.saturating_sub(from) / (1_000 * 
 /// How often each thread is looked at.
 priv const LOOK_AT_ALL_NS: u64 = 1_000 * MS
 
-/// Looks at every request and at upkeep, until there's nothing left that could hang.
-priv fn watch_for_stuck(shared: Shared) needs { std.sys.Clock } {
+/// Looks at every request and at upkeep, until there's nothing left that could hang. It also tells requests to stop, which
+/// is in `stop.blood`. That's 20 times a second, and the rest is once a second.
+priv fn watch_requests(shared: Shared) needs { std.sys.Clock, std.sys.Poll } {
     shared.started.fetch_add(1, .AcqRel)
     let requests = [Said {} for _ in 0..shared.progress.len()]
     let upkeep = Said {}
     let look = Look { now: std.sys.Clock.now() }
-    // A `Semaphore` would wake 20 times a second meanwhile.
-    while !shared.nothing_left.wait_timeout(LOOK_AT_ALL_NS) {
-        look = next_look(look, std.sys.Clock.now())
+    let watcher = Watcher {}
+    while !shared.nothing_left.wait_timeout(WATCH_PAUSE_NS) {
+        stop_requests(shared, mut watcher)
+        let now = std.sys.Clock.now()
+        if now < look.now + LOOK_AT_ALL_NS { continue }
+        look = next_look(look, now)
         for i in 0..requests.len() { say_if_stuck(shared.progress[i], mut requests[i], look, shared.log) }
         say_if_stuck(shared.upkeep, mut upkeep, look, shared.log)
     }
+    end_watcher(mut watcher)
 }

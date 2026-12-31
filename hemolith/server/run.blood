@@ -3,6 +3,7 @@ namespace hemolith.server
 
 /// An answer on its way out.
 priv struct Sending {
+    priv place: u64,
     priv deadline: u64,
     priv row_limit: Option<u64>,
     /// Whether all of the answer waits until `run` returns, because an earlier reply may take its place.
@@ -42,14 +43,20 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         outcome.bytes = put_error(mut c, r.status, r.error, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
-    ready.work.place = room.place ?? 0
-    let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep }
+    let place = room.place ?? 0
+    ready.work.place = place
+    ready.work.stop = .Some(shared.stoppers[place].flag)
+    begin_place(shared.stoppers[place], fd.borrow().raw_fd())
+    let s = Sending { place, deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, mut room, shared)
+    // Before anyone else can get the place, and before the connection can close.
+    let why = end_place(shared.stoppers[place])
+    if why == .Some(.ClientLeft) { s.cut = true }
     let failed: Option<hemolith.wire.Error> = match move ran {
         // What `run` says always counts for more than a reason to stop that `step` gave it. Only `run` knows
         // whether anything was saved.
-        .Err(e) => .Some(e),
+        .Err(e) => .Some(if why is .Some(reason) && e.code == "stopped" { in_our_words(reason, e) } else { e }),
         // The work is saved. From here on nothing can turn this into an error: not the time, not a stop, and not
         // a limit. `run` finishes its answer before it saves, so the last case is only for a `run` that didn't.
         .Ok(_) => if !answer.has_ended() && (try answer.finish()) is .Err(_) { .Some(hemolith.wire.saved_without_answer()) } else { .None },
@@ -127,6 +134,8 @@ priv fn step(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.An
 
 priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemolith.wire.AnswerWriter, mut room: Room, shared: Shared) -> Option<hemolith.wire.Error>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if why_told(shared.stoppers[s.place]) is .Some(why) { return .Some(our_reason(why)) }
+    // The flag can be 50 ms old, and that's too old for a write that's about to be saved. So this looks for itself too.
     if phase(shared) >= STOPPING { return .Some(server_stopping()) }
     let now = std.sys.Clock.now()
     if now >= s.deadline { return .Some(out_of_time()) }
@@ -163,6 +172,18 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
 
 priv fn out_of_time() -> hemolith.wire.Error {
     hemolith.wire.Error.new(.Limit, "out_of_time", "This request ran out of time and changed nothing. Set time_limit_ms to give it longer.")
+}
+
+priv fn our_reason(why: Why) -> hemolith.wire.Error { match why { .ClientLeft => client_left(), .Stopping => server_stopping() } }
+
+/// What `run` said when the flag stopped it, with our reason for that. Whether anything was changed stays as `run` said.
+priv fn in_our_words(why: Why, e: hemolith.wire.Error) -> hemolith.wire.Error {
+    let ours = our_reason(why)
+    let said = e.clone()
+    said.kind = ours.kind
+    said.code = ours.code
+    said.message = if e.maybe_done() { "The server is stopping. Nobody knows whether this request changed anything." } else { ours.message }
+    said
 }
 
 /// Nobody reads this one, but the log has its code.

@@ -112,7 +112,11 @@ priv fn has_left(fd: std.os.Fd, mut c: Conn) -> bool needs { std.sys.Poll } {
 /// those. Nothing is read, so what the client sent before it left can't hide that it has, up to what the socket holds.
 /// After that Linux only passes on a reset, and a close comes to light once the rest has been read.
 priv fn is_gone(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>) -> bool needs { std.sys.Poll } {
-    if (try std.sys.Poll.wait(mut poll, mut events, .Some(0))) is .Err(_) { return true }
+    (try std.sys.Poll.wait(mut poll, mut events, .Some(0))) is .Err(_) || says_gone(events)
+}
+
+/// Whether what Linux said about one connection means that the other side has gone, by the rule in [[is_gone]].
+priv fn says_gone(events: Vec<std.sys.PollEvent>) -> bool {
     for e in events { if e.hangup || e.error { return true } }
     false
 }

@@ -1,0 +1,116 @@
+// Telling a request that's running to stop, because its client has left or the server is stopping.
+//
+// `run` can't call `send` in the middle of a long walk, so it looks at a flag. The thread that looks for what's stuck sets the
+// flags too. **It never waits for a request, for the database or for a client.** If a request is just beginning or ending,
+// it's left for the next look.
+//
+// **A flag must only ever stop the request it was meant for.** The next one in the same place has the same flag, and
+// its connection can have the same number. So the thread looks at a client and sets the flag in one go, under a lock.
+// A request takes that lock to begin and to end, and it ends before its connection can close.
+namespace hemolith.server
+
+/// One for each place.
+priv struct Stopper {
+    /// What [[Work.stop]] shows to the request in this place.
+    priv flag: std.sync.Atomic<bool>,
+    priv now: std.sync.Mutex<Running>,
+}
+
+/// What a place has in it.
+@derive(Copy, Eq, Show)
+priv enum Running {
+    Nothing,
+    /// A request, and Linux's number for the connection it came on.
+    Request { socket: i32 },
+    /// A request that was told to stop.
+    Told { why: Why },
+}
+
+/// Why a request was told to stop.
+@derive(Copy, Eq, Show)
+priv enum Why { ClientLeft, Stopping }
+
+priv fn all_stoppers(places: u64) -> Vec<Stopper> {
+    let stoppers = Vec.new_linear<Stopper>()
+    for _ in 0..places { stoppers.push_linear(Stopper { flag: std.sync.Atomic.new(false), now: std.sync.Mutex.new(Running.Nothing) }) }
+    stoppers
+}
+
+priv fn end_stoppers(move stoppers: Vec<Stopper>) {
+    for s in move stoppers {
+        let Stopper { now, .. } = move s
+        let _ = std.sync.Mutex.into_inner(move now)
+    }
+}
+
+/// A request begins, and nobody has told it to stop yet.
+priv fn begin_place(s: Stopper, socket: i32) {
+    s.now.with() { mut now =>
+        s.flag.store(false, .Relaxed)
+        now = Running.Request { socket }
+    }
+}
+
+/// The request has ended, so nothing can stop it any more. Gives why it was told to, if it was.
+priv fn end_place(s: Stopper) -> Option<Why> {
+    let was = s.now.with() { mut now => std.mem.replace(mut now, Running.Nothing) }
+    if was is .Told { why } { .Some(why) } else { .None }
+}
+
+/// Why this request has been told to stop, if it has. It's quick when it hasn't.
+priv fn why_told(s: Stopper) -> Option<Why> {
+    if !s.flag.load(.Relaxed) { return .None }
+    let now = s.now.with() { mut now => now }
+    if now is .Told { why } { .Some(why) } else { .None }
+}
+
+/// Tells the request in this place to stop, if there's a reason to and it hasn't been told.
+priv fn look_at_place(s: Stopper, stopping: bool, has_left: |i32| -> bool) {
+    let _ = s.now.try_with() { mut now =>
+        if now is .Request { socket } {
+            let why: Option<Why> = if stopping { .Some(.Stopping) } else if has_left(socket) { .Some(.ClientLeft) } else { .None }
+            if why is .Some(reason) {
+                s.flag.store(true, .Relaxed)
+                now = Running.Told { why: reason }
+            }
+        }
+    }
+}
+
+/// How often it looks at each request that's running.
+priv const WATCH_PAUSE_NS: u64 = 50 * MS
+
+/// What it asks Linux with.
+priv struct Watcher {
+    /// `.None` until it has one. If this machine is out of open files, it tries again at the next look.
+    priv poll: Option<std.sys.Poller> = .None,
+    priv events: Vec<std.sys.PollEvent> = [],
+}
+
+/// Looks at every request that's running, and tells those that have to stop.
+priv fn stop_requests(shared: Shared, mut w: Watcher) needs { std.sys.Poll } {
+    let stopping = phase(shared) >= STOPPING
+    for i in 0..shared.stoppers.len() { look_at_place(shared.stoppers[i], stopping) { socket => hung_up(mut w, socket) } }
+}
+
+priv fn end_watcher(mut w: Watcher) needs { std.sys.Poll } {
+    let .Some(poll) = std.mem.take(mut w.poll) else { return }
+    std.sys.Poll.close(mut poll) ?? ()
+}
+
+/// Whether the client on this connection has gone, by the rule in [[says_gone]]. If it can't be watched, nobody knows.
+priv fn hung_up(mut w: Watcher, socket: i32) -> bool needs { std.sys.Poll } {
+    // Taken out and put back, because `let .Some(poll) = w.poll` can make a copy. It did in the log, and each copy opened a file that
+    // nobody closed.
+    let poll = match std.mem.take(mut w.poll) { .Some(had) => had, .None => std.sys.Poll.open() catch { std.sys.IoError { .. } => return false } }
+    let gone = asks_about(mut poll, mut w.events, socket)
+    w.poll = .Some(poll)
+    gone
+}
+
+priv fn asks_about(mut poll: std.sys.Poller, mut events: Vec<std.sys.PollEvent>, socket: i32) -> bool needs { std.sys.Poll } {
+    if (try std.sys.Poll.register(mut poll, socket, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))) is .Err(_) { return false }
+    let looked = try std.sys.Poll.wait(mut poll, mut events, .Some(0))
+    std.sys.Poll.deregister(mut poll, socket) ?? ()
+    looked is .Ok(_) && says_gone(events)
+}

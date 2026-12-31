@@ -1,0 +1,154 @@
+/// A flag that tells one request to stop, and never the next one.
+namespace hemolith.server
+
+priv fn is_set(s: Stopper) -> bool { s.flag.load(.Relaxed) }
+
+test "a request is told to stop once, for the first reason, and the next one in its place isn't" {
+    let stoppers = all_stoppers(1)
+    let nobody: Option<Why> = .None
+    // With nothing there, nobody is asked about.
+    look_at_place(stoppers[0], true) { _ => true }
+    begin_place(stoppers[0], 7)
+    assert why_told(stoppers[0]) == nobody
+    look_at_place(stoppers[0], false) { socket => socket != 7 }
+    assert why_told(stoppers[0]) == nobody && !is_set(stoppers[0])
+    look_at_place(stoppers[0], false) { socket => socket == 7 }
+    look_at_place(stoppers[0], true) { _ => false }
+    assert why_told(stoppers[0]) == .Some(Why.ClientLeft) && is_set(stoppers[0])
+    assert end_place(stoppers[0]) == .Some(Why.ClientLeft)
+    begin_place(stoppers[0], 7)
+    assert why_told(stoppers[0]) == nobody && !is_set(stoppers[0])
+    look_at_place(stoppers[0], true) { _ => false }
+    assert why_told(stoppers[0]) == .Some(Why.Stopping)
+    assert end_place(stoppers[0]) == .Some(Why.Stopping) && end_place(stoppers[0]) == nobody
+    end_stoppers(move stoppers)
+}
+
+test "our reason takes the place of the code and the message, and never of the mark" {
+    let said = hemolith.wire.Error.new(.Busy, "stopped", "Stopped.")
+    let unsure = said.clone().with_maybe_done()
+    for (why, code, status) in [(Why.ClientLeft, "client_left", 422u16), (Why.Stopping, "stopping", 503)] {
+        let e = in_our_words(why, said)
+        assert e.code == code && !e.maybe_done() && !e.settled() && status_of(e.refusal()) == status
+        let e = in_our_words(why, unsure)
+        assert e.code == code && e.maybe_done() && !e.settled() && status_of(e.refusal()) == 500
+        assert e.message.contains("Nobody knows") && !may_send_again(e.refusal())
+    }
+}
+
+// --- Every order of events ------------------------------------------------------------------------------
+//
+// Two requests run in one place, one after the other. Their connections have the same number, which Linux gives out
+// again once the first is closed. The first client can leave at any moment, and the second stays. The watcher looks
+// whenever it likes. This is a model of `begin`, `end` and `look_at_place`, with what they do under the lock taken apart.
+
+@derive(Copy, Eq, Show, Ord, Hash)
+priv enum StopSlip {
+    None,
+    /// The watcher sets the flag after it has let go of the lock.
+    LetsGoEarly,
+    /// A request begins without clearing the flag.
+    LeavesFlag,
+    /// The connection closes before the request has ended.
+    ClosesEarly,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+struct Events {
+    /// 0 when nobody has the lock, 1 for a request, 2 for the watcher.
+    lock: u8,
+    flag: bool,
+    /// Whether the place says that a request is running, with the number.
+    listed: bool,
+    /// 0 or 1. It's 2 when both have ended.
+    request: u8,
+    step: u8,
+    /// Whether the connection with the number is open. It's always the one of `request`.
+    open: bool,
+    /// Whether the first client has left.
+    left: bool,
+    watcher: u8,
+    saw_gone: bool,
+    /// Whether the second request saw the flag.
+    wrong: bool,
+}
+
+@derive(Copy, Eq, Ord, Hash)
+priv enum Event { Request, Leaves, Watcher, Rest }
+
+@derive(Copy)
+struct OnePlace { slip: StopSlip }
+
+/// A request's steps: 0 its connection opens, 1 takes the lock, 2 clears the flag and is listed, 3 lets go, 4 runs and
+/// looks at the flag, 5 takes the lock, 6 is off the list, 7 lets go, 8 its connection closes.
+fn OnePlace.request(m: OnePlace, s: Events) -> Option<Events> {
+    let n = s
+    n.step += 1
+    match s.step {
+        0 => n.open = true,
+        1 | 5 => { if s.lock != 0 { return .None }; n.lock = 1 },
+        2 => { if m.slip != .LeavesFlag { n.flag = false }; n.listed = true },
+        3 | 7 => n.lock = 0,
+        4 => { n.wrong = s.wrong || (s.request == 1 && s.flag); if m.slip == .ClosesEarly { n.open = false } },
+        6 => n.listed = false,
+        _ => { n.open = false; n.step = 0; n.request += 1 },
+    }
+    .Some(n)
+}
+
+/// The watcher's steps: 0 takes the lock, 1 asks about the connection, 2 sets the flag, 3 lets go. It starts again after
+/// that. If it lets go early, 2 and 3 change places.
+fn OnePlace.watch(m: OnePlace, s: Events) -> Option<Events> {
+    let n = s
+    n.watcher = (s.watcher + 1) % 4
+    let sets: u8 = if m.slip == .LetsGoEarly { 3 } else { 2 }
+    match s.watcher {
+        0 => { if s.lock != 0 { return .None }; n.lock = 2 },
+        1 => n.saw_gone = s.listed && s.open && s.request == 0 && s.left,
+        step => if step == sets { if s.saw_gone { n.flag = true } } else { n.lock = 0 },
+    }
+    .Some(n)
+}
+
+impl verify.Model<Events, Event> for OnePlace {
+    fn init(_m: Self, mut out: Vec<Events>) {
+        out.push(Events { lock: 0, flag: false, listed: false, request: 0, step: 0, open: false, left: false, watcher: 0, saw_gone: false, wrong: false })
+    }
+    fn actions(m: Self, s: Events, mut out: Vec<Event>) {
+        for a in [Event.Request, .Leaves, .Watcher, .Rest] { if m.step(s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: Events, a: Event) -> Option<Events> {
+        let n = s
+        match a {
+            .Request => return if s.request < 2 { m.request(s) } else { .None },
+            .Watcher => return m.watch(s),
+            .Leaves => { if s.left || s.request > 0 { return .None }; n.left = true },
+            // Anywhere else, being unable to move is a hang.
+            .Rest => { if s.request < 2 { return .None } },
+        }
+        .Some(n)
+    }
+    fn check(_m: Self, s: Events, mut broken: Vec<verify.FailureId>) {
+        if s.wrong { broken.push(verify.FailureId.invariant("run", verify.FailureKind.Custom("stopped for someone else"))) }
+        // The watcher only asks about a number that is still the one of the request on the list.
+        if s.watcher == 1 && s.listed && !s.open { broken.push(verify.FailureId.invariant("ask", verify.FailureKind.Custom("asked about another connection"))) }
+    }
+}
+
+priv fn every_order(slip: StopSlip) -> verify.Proof<Event> {
+    let spec = verify.spec<OnePlace, Events, Event>(OnePlace { slip })
+    spec.try_explore(.{ name: "stop", max_states: .Some(200_000), deadlock: true }).verdict
+}
+
+test "in any order of events, a request is only stopped for its own client" {
+    let proof = every_order(.None)
+    assert proof is .Proved { stats: .Graph { states, .. } } && states > 50
+}
+
+test "letting go early, leaving the flag or closing early is noticed" {
+    verify.assert_all_break([
+        verify.breaks("lets go early", every_order(.LetsGoEarly), op: Option.Some("run"), kind: Option.Some(verify.FailureKind.Custom("stopped for someone else"))),
+        verify.breaks("leaves the flag", every_order(.LeavesFlag), op: Option.Some("run"), kind: Option.Some(verify.FailureKind.Custom("stopped for someone else"))),
+        verify.breaks("closes early", every_order(.ClosesEarly), op: Option.Some("ask"), kind: Option.Some(verify.FailureKind.Custom("asked about another connection"))),
+    ])
+}

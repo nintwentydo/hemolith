@@ -40,14 +40,9 @@ priv fn shared_for(settings: Settings, phase: u32) -> Shared {
         settings: settings.clone(), phase: std.sync.Atomic.new(phase), open: std.sync.Atomic.new(0u64),
         requests: std.sync.Atomic.new(0u64), started: std.sync.Atomic.new(0u64),
         over: std.sync.Semaphore.new(0), nothing_left: std.sync.WaitFlag.new(), log: new_log(), taking: new_taking(), free: all_free(settings),
-        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], progress: [Progress {} for _ in 0..settings.connections],
+        leftovers: std.sync.Atomic.new(false), takers: [new_taker() for _ in 0..settings.connections], stoppers: all_stoppers(settings.running),
+        progress: [Progress {} for _ in 0..settings.connections],
     }
-}
-
-priv fn end_shared(move shared: Shared) {
-    let Shared { log, taking, .. } = move shared
-    end_log(move log)
-    let _ = std.sync.Mutex.into_inner(move taking)
 }
 
 /// How much of the room for answers is taken, as the log says it.
