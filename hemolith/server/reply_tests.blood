@@ -1,0 +1,54 @@
+// An answer's headers, most of them put in as one piece, have to be what they were when `http` made each of them.
+namespace hemolith.server
+
+/// The headers as they were made before, and the model for [[push_head]].
+priv fn head_by_http(mut tx: std.bytes.Bytes, h: Head, id: str, at: std.time.Timestamp) {
+    let date = http.date_header(at)
+    let r = http.begin_response(mut tx, h.status, date)
+    let _ = http.push_header(mut tx, r, "Content-Type", "application/json")
+    match h.length {
+        .Some(n) => { let _ = http.push_header(mut tx, r, "Content-Length", "$n") },
+        .None => { let _ = http.push_header(mut tx, r, "Transfer-Encoding", "chunked") },
+    }
+    // Answers can hold private data, so nothing on the way should keep one or guess another type for it.
+    let _ = http.push_header(mut tx, r, "Cache-Control", "no-store")
+    let _ = http.push_header(mut tx, r, "X-Content-Type-Options", "nosniff")
+    if !id.is_empty() { let _ = http.push_header(mut tx, r, REQUEST_HEADER, id) }
+    if h.status == 401 { let _ = http.push_header(mut tx, r, "WWW-Authenticate", "Basic realm=\"hemolith\", charset=\"UTF-8\"") }
+    if h.again { let _ = http.push_header(mut tx, r, "Retry-After", "1") }
+    if !h.allow.is_empty() { let _ = http.push_header(mut tx, r, "Allow", h.allow) }
+    if !h.keep { let _ = http.push_header(mut tx, r, "Connection", "close") }
+    http.finish_headers(mut tx, move r)
+}
+
+@timeout(ms: 60000)
+test "an answer's headers are what they were when each was made by itself" (seed: u64) {
+    let state = seed * 104_729 + 7
+    let ids = ["", "a", "A-1", "0123456789012345678901234567890123456789012345678901234567890123", "two words", "bad\r\nX: y", "bad\u{0}", "é"]
+    let lengths = [0u64, 1, 9, 10, 262_143, 1_234_567_890, std.u64.MAX]
+    let refused: u64 = 0
+    for status in 200u16..600 {
+        // These two have no body, so `http` leaves out their length. The server never sends either.
+        if status == 204 || status == 205 { continue }
+        for _ in 0..8 {
+            let h = Head {
+                status, length: if next(mut state, 3) == 0 { .None } else { .Some(lengths[next(mut state, 7)]) }, keep: next(mut state, 2) == 0,
+                allow: ["", "POST", "GET, HEAD", "bad\n"][next(mut state, 4)].clone(), again: next(mut state, 2) == 0,
+            }
+            let id = ids[next(mut state, 8)]
+            let at = random_moment(mut state)
+            // It goes after whatever is there already.
+            let new = std.bytes.Bytes.new()
+            new.push_str("HTTP/1.1 100 Continue\r\n\r\n")
+            let old = new.clone()
+            push_head(mut new, h, id, at)
+            head_by_http(mut old, h, id, at)
+            std.test.assert_eq("status $status", std.text.from_utf8_lossy(new.view_of()), std.text.from_utf8_lossy(old.view_of()))
+            if id.starts_with("bad") {
+                refused += 1
+                assert !std.text.from_utf8_lossy(new.view_of()).contains("Hemolith-Request")
+            }
+        }
+    }
+    assert refused > 300
+}

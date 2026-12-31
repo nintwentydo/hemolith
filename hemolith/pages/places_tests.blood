@@ -1,0 +1,552 @@
+/// `part_onto`, which reads values into a buffer of the caller's, mostly a whole page at a time.
+namespace hemolith.pages
+
+/// What's in the buffer before a part is added. It has to stay.
+priv const LEAD: [u8; 3] = [7, 8, 9]
+
+/// How many parts a test reads from one start, so that small ones don't take for ever.
+priv const MOST_READS: u64 = 25
+
+/// Numbers that are close together, around where one more byte starts to change, spread over everything, or as high as they go.
+priv fn some_number(mut t: std.rand.Rng, shape: u64) -> u64 {
+    match shape { 0 => 1 + t.below(500), 1 => 65_336 + t.below(400), 2 => t.next(), _ => std.u64.MAX - t.below(500) }
+}
+
+/// Rows that are all alike, of a few bytes or none, of any short length, a few to a page, or either side of too long for a leaf.
+priv fn some_row(mut t: std.rand.Rng, shape: u64) -> Vec<u8> {
+    let len = match shape {
+        0 => 8,
+        1 => 30,
+        2 => t.below(5),
+        3 => t.below(300),
+        4 => 1500 + t.below(500),
+        _ => [t.below(200), 2024, 2025, 5000, 20_000][t.below(5)],
+    }
+    std.rand.stream_bytes(t.next(), len)
+}
+
+/// Reads a tree of numbers from `first` on, a part at a time, and compares every part with a sorted list. What a part says about itself
+/// has to be true too: whether there's more after it, and how much it added.
+priv fn rows_are<S: PageReader + std.Copy>(s: S, root: Root, w: Option<view Write<S>>, all: Vec<Pair>, first: u64, most: u64, full: u64, mut into: Vec<u8>, mut got: Places) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let next = first
+    let at = place_in(all, name_key(first)).at
+    let val: Vec<u8> = []
+    // Asking for none gives one, so that it always gets further.
+    let limit = std.num.max(most, 1)
+    for _ in 0..MOST_READS {
+        into.clear()
+        into.push_bytes(LEAD)
+        let more = match w {
+            .Some(x) => x.part_onto(5, name_key(next), most, full, mut into, mut got)?,
+            .None => part_onto(s, root, name_key(next), most, full, mut into, mut got)?,
+        }
+        let left = all.len() - at
+        assert got.len() <= std.num.min(limit, left) && more == (got.len() < left)
+        // It only stops early if the buffer is full, counting all of each long value, and never with nothing to show for it.
+        if more { assert got.len() == limit || (got.len() > 0 && into.len() + long_bytes(got) >= full) }
+        assert into.view_of()[..LEAD.len()] == LEAD && into.len() <= std.num.max(full, LEAD.len()).saturating_add(PAGE)
+        for i in 0..got.len() {
+            assert got.number(i) == .Some(std.bytes.load_u64_be(all[at + i].key, 0))
+            let is_apart = is_long(8, all[at + i].val.len())
+            match got.value(i) {
+                .Short { at: start, len } => { assert !is_apart && into.view_of()[start..start + len] == all[at + i].val.view_of() },
+                .Long { value } => {
+                    match w {
+                        .Some(x) => x.load(value, mut val)?,
+                        .None => load(s, value, mut val)?,
+                    }
+                    assert is_apart && val == all[at + i].val
+                },
+            }
+        }
+        at += got.len()
+        if !more { return }
+        next = (got.number(got.len() - 1) ?? 0) + 1
+    }
+}
+
+/// How long the long values are, all together.
+priv fn long_bytes(got: Places) -> u64 {
+    let sum: u64 = 0
+    for i in 0..got.len() { if got.value(i) is .Long { value } { sum += value.len } }
+    sum
+}
+
+/// `rows_are`, from a few places and with a few limits.
+priv fn some_rows_are<S: PageReader + std.Copy>(mut t: std.rand.Rng, tries: u64, shape: u64, s: S, root: Root, w: Option<view Write<S>>, all: Vec<Pair>) needs { std.sys.Fs, std.test.Asserts } fails { Error } {
+    let into: Vec<u8> = []
+    let got = Places.new()
+    for _ in 0..tries {
+        let first = if t.below(4) == 0 { 0 } else if t.below(2) == 0 || all.is_empty() { some_number(mut t, shape) } else { std.bytes.load_u64_be(all[t.below(all.len())].key, 0) }
+        let most = [0u64, 1, 2, 1 + t.below(40), 256, std.u64.MAX][t.below(6)]
+        let full = [0u64, 4, 100, PAGE, 1 + t.below(30_000), 65_536, std.u64.MAX][t.below(7)]
+        rows_are(s, root, w, all, first, most, full, mut into, mut got)?
+    }
+}
+
+test "places: rows read a page at a time match a sorted list, in a finished state and in a write" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Every kind of number with every kind of row takes four seeds.
+        for vshape in 0u64..6 { rows_match(seed, vshape, file)? }
+    }
+}
+
+priv fn rows_match(seed: u64, vshape: u64, file: std.os.Fd) needs { std.sys.Fs, std.test.Asserts } fails { Error, std.NotFound } {
+    let t = std.rand.seeded(seed * 10 + vshape + 7000)
+    let toy = Toy.new()
+    let kshape = seed % 4
+    let all: Vec<Pair> = []
+    for round in 0u64..5 {
+        let s = OnShelf { shelf: toy.shelf, file }
+        let w = Write.begin(s, toy.names, toy.number + 1)
+        // Mostly new rows at first. Later most of them go, and leave pages with gaps in the middle, or nearly empty.
+        for _ in 0u64..200 {
+            if round > 1 && t.below(5) > 0 && all.len() > 0 {
+                let i = t.below(all.len())
+                assert w.delete(5, all[i].key)?
+                let _ = all.try_remove(i)
+                continue
+            }
+            let key = name_key(some_number(mut t, kshape))
+            let val = some_row(mut t, vshape)
+            let spot = place_in(all, key)
+            w.put(5, key, val)?
+            if spot.exact { all[spot.at].val = val } else { all.insert(spot.at, Pair { key, val, long: false })? }
+        }
+        // The write's own pages first, which aren't in the file yet, and then the same rows once it's finished.
+        some_rows_are(mut t, 8, kshape, s, EMPTY, .Some(w), all)?
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let s = OnShelf { shelf: toy.shelf, file }
+        some_rows_are(mut t, 8, kshape, s, find_tree(s, toy.names, 5)?, .None, all)?
+    }
+}
+
+/// Tree 5, with these rows on each leaf. The numbers go up by one from 1.
+priv fn leaves_of(sizes: [Vec<u64>]) -> (Toy, Vec<Pair>) {
+    let toy = Toy.new()
+    let all: Vec<Pair> = []
+    let top = Run.new()
+    for n in 0..sizes.len {
+        let run = Run.new()
+        for len in sizes[n] {
+            let key = name_key(all.len() + 1)
+            let val = std.rand.stream_bytes(all.len(), len)
+            run.push(key, val, false)
+            all.push(Pair { key, val, long: false })
+        }
+        top.push_child(run.key(0), toy.place(20 + n.to_u32(), page_of(run, 0, 5)))
+    }
+    let root = Root { at: toy.place(19, page_of(top, 1, 5)), level: 1, entries: all.len() }
+    toy.names = Root { at: toy.place(18, names_page(5, [(5, root)])), level: 0, entries: 1 }
+    toy.number = 5
+    toy.space.newest = 5
+    (toy, all)
+}
+
+test "places: a full page is copied whole, and only the rows that are asked for if they're a small part of it" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let into: Vec<u8> = []
+        let got = Places.new()
+        // Ten leaves of 70 rows, which fill them.
+        let (toy, all) = leaves_of([Vec.filled<u64>(70, 100 + n % 2) for n in 0u64..10])
+        let s = OnShelf { shelf: toy.shelf, file }
+        no_problems(check_space(s, toy.space, toy.names, []))
+        let root = find_tree(s, toy.names, 5)?
+        assert !part_onto(s, root, [], 1000, std.u64.MAX, mut into, mut got)? && got.len() == 700 && into.len() == 10 * PAGE
+        // It stops with the first page that fills the buffer.
+        into.clear()
+        assert part_onto(s, root, [], 1000, 65_536, mut into, mut got)? && got.len() == 560 && into.len() == 65_536
+        into.clear()
+        assert part_onto(s, root, [], 1000, 65_537, mut into, mut got)? && got.len() == 630 && into.len() == 65_536 + PAGE
+        // What's in the buffer already counts too.
+        into.truncate(1)
+        assert part_onto(s, root, [], 1000, PAGE + 1, mut into, mut got)? && got.len() == 70 && into.len() == PAGE + 1
+        // One row, from anywhere on the page.
+        for i in [0u64, 1, 33, 69, 70, 699] {
+            into.clear()
+            assert part_onto(s, root, all[i].key, 1, 65_536, mut into, mut got)? == (i < 699) && got.len() == 1
+            assert into == all[i].val && got.value(0) is .Short { at, len } && at == 0 && len == into.len()
+        }
+        // Leaves with one row each. Whole pages would take 2 MB here.
+        let (toy, all) = leaves_of([Vec.filled<u64>(1, 90 + n % 20) for n in 0u64..300])
+        let s = OnShelf { shelf: toy.shelf, file }
+        no_problems(check_space(s, toy.space, toy.names, []))
+        into.clear()
+        assert part_onto(s, find_tree(s, toy.names, 5)?, [], 256, 65_536, mut into, mut got)? && got.len() == 256
+        let size: u64 = 0
+        for i in 0u64..256 { size += all[i].val.len() }
+        assert into.len() == size
+    }
+}
+
+test "places: a part stops at the first page that fills the buffer, and all of a long value counts" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // No long rows, one in ten, one in a hundred that's huge, and nothing but long rows that are only just too long for a leaf.
+        for shape in 0u64..4 {
+            let toy = Toy.new()
+            let rows: u64 = if shape == 3 { 900 } else { 1500 }
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            for i in 1..=rows {
+                let len = 20 + std.hash.mix64(seed * 10_000 + i) % 200
+                if shape == 1 && i % 10 == seed { len = 2100 + i }
+                if shape == 2 && i % 100 == seed { len = 150_000 }
+                if shape == 3 { len = 2025 + i % 7 }
+                w.put(5, name_key(i), std.rand.stream_bytes(i, len))?
+            }
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let root = find_tree(s, toy.names, 5)?
+            let into: Vec<u8> = []
+            let got = Places.new()
+            // With room for one byte it reads a page at a time. So this is how many rows each page has, and how much they count for.
+            let pages: Vec<(u64, u64)> = []
+            let next: u64 = 1
+            loop {
+                into.clear()
+                let more = part_onto(s, root, name_key(next), std.u64.MAX, 1, mut into, mut got)?
+                pages.push((got.len(), into.len() + long_bytes(got)))
+                next += got.len()
+                if !more { break }
+            }
+            assert next == rows + 1 && pages.len() > 3
+            for full in [2u64, 5000, PAGE, PAGE + 1, 30_000, 65_536, 200_000, 1_000_000, std.u64.MAX] {
+                for start in 0..pages.len() {
+                    let first: u64 = 1
+                    for i in 0..start { first += pages[i].0 }
+                    let (count, bytes, page) = (0u64, 0u64, start)
+                    while page < pages.len() && bytes < full {
+                        count += pages[page].0
+                        bytes += pages[page].1
+                        page += 1
+                    }
+                    into.clear()
+                    assert part_onto(s, root, name_key(first), std.u64.MAX, full, mut into, mut got)? == (page < pages.len())
+                    assert got.len() == count && into.len() + long_bytes(got) == bytes
+                }
+            }
+        }
+    }
+}
+
+test "places: rows of leaves that are full, nearly empty and anything between match a sorted list" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 7100)
+        for _ in 0u64..20 {
+            let sizes: Vec<Vec<u64>> = []
+            for _ in 0..1 + t.below(12) {
+                // Of one length or of many, and as many as asked for or as fit.
+                let (len, spread) = ([0u64, 8, 60, 400][t.below(4)], [1u64, 1, 3, 100][t.below(4)])
+                let most = [1u64, 2, 10, 1000][t.below(4)]
+                let rows: Vec<u64> = []
+                let used: u64 = 40
+                while rows.len() < most {
+                    let next = len + t.below(spread)
+                    if used + next + 18 > PAGE { break }
+                    used += next + 18
+                    rows.push(next)
+                }
+                sizes.push(rows)
+            }
+            let (toy, all) = leaves_of(sizes)
+            let s = OnShelf { shelf: toy.shelf, file }
+            no_problems(check_space(s, toy.space, toy.names, []))
+            some_rows_are(mut t, 20, 0, s, find_tree(s, toy.names, 5)?, .None, all)?
+        }
+    }
+}
+
+test "places: nothing from a page that was shown wrong first is left in the buffer or among the places" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 7200)
+        let turn = [std.sync.Atomic.new<u64>(seed)]
+        for vshape in [0u64, 3, 5] {
+            // Two trees that have rows with the same numbers, so that a row from the wrong page looks like a right one.
+            let toy = Toy.new()
+            let all: Vec<Pair> = []
+            let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+            for i in 1u64..=400 {
+                let val = some_row(mut t, vshape)
+                w.put(5, name_key(i), val)?
+                w.put(6, name_key(i), some_row(mut t, vshape))?
+                all.push(Pair { key: name_key(i), val, long: false })
+            }
+            let sealed = w.seal(mut toy.space)?
+            toy.accept(move sealed)
+            let calm = OnShelf { shelf: toy.shelf, file }
+            let s = Flicker { shelf: toy.shelf, file, turn }
+            let root = find_tree(calm, toy.names, 5)?
+            some_rows_are(mut t, 12, 0, s, root, .None, all)?
+            some_rows_are(mut t, 12, 0, s, EMPTY, .Some(Write.begin(s, toy.names, 2)), all)?
+            // Not a byte more or less than when each page is shown once.
+            let (into, want) = (LEAD.to_vec(), LEAD.to_vec())
+            let (got, places) = (Places.new(), Places.new())
+            for most in [1u64, 7, 60, 1000] {
+                for full in [1u64, 30_000, std.u64.MAX] {
+                    into.truncate(LEAD.len())
+                    want.truncate(LEAD.len())
+                    let from = name_key(t.below(400))
+                    assert part_onto(s, root, from, most, full, mut into, mut got)? == part_onto(calm, root, from, most, full, mut want, mut places)?
+                    assert into == want && got.len() == places.len()
+                    for i in 0..got.len() { assert got.number(i) == places.number(i) && got.value(i) == places.value(i) }
+                }
+            }
+        }
+    }
+}
+
+test "places: a page that another thread changes while it's copied does no harm" {
+    provide { std.sys.MemFs, std.tasks.PoolTasks } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(7300)
+        let toy = Toy.new()
+        let all: Vec<Pair> = []
+        let w = Write.begin(OnShelf { shelf: toy.shelf, file }, EMPTY, 1)
+        for i in 1u64..=1500 {
+            let val = some_row(mut t, 3)
+            w.put(5, name_key(i), val)?
+            all.push(Pair { key: name_key(i), val, long: false })
+        }
+        let sealed = w.seal(mut toy.space)?
+        toy.accept(move sealed)
+        let root = find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 5)?
+        let noise = PageWords { words: [std.sync.Atomic.new<u64>(0) for _ in 0u64..WORDS] }
+        let stop = std.sync.Atomic.new<u64>(0)
+        let laps = std.sync.Atomic.new<u64>(0)
+        scope {
+            let writer = fork { churn(toy.shelf, noise, stop, laps) }
+            while laps.load(.Acquire) < 3 {}
+            let done = try some_rows_are(mut t, 300, 0, Torn { shelf: toy.shelf, noise: noise.as_view(), file }, root, .None, all)
+            stop.store(1, .Release)
+            let _ = writer.join()
+            assert done.is_ok()
+        }
+        assert laps.load(.Relaxed) > 100
+    }
+}
+
+test "places: a read that fails leaves the buffer as it was, even if it was shown the page first" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let (toy, _) = leaves_of([Vec.filled<u64>(if n == 2 { 1 } else { 60 }, 100) for n in 0u64..4])
+        let root = find_tree(OnShelf { shelf: toy.shelf, file }, toy.names, 5)?
+        let got = Places.new()
+        for lost in 19u64..24 {
+            let s = Lost { shelf: toy.shelf, file, lost }
+            let into = LEAD.to_vec()
+            // Up to the end of the leaf before the one that's lost, all is well.
+            let fine = [0u64, 0, 60, 120, 121][lost - 19]
+            if fine > 0 { assert part_onto(s, root, [], fine, std.u64.MAX, mut into, mut got)? && got.len() == fine }
+            for w in [false, true] {
+                into.truncate(LEAD.len())
+                let r = try { if w { Write.begin(s, toy.names, 6).part_onto(5, [], 1000, std.u64.MAX, mut into, mut got)? } else { part_onto(s, root, [], 1000, std.u64.MAX, mut into, mut got)? } }
+                assert r == .Err(Error.Damaged { page: lost.to_u32(), what: .Missing }) && into.view_of() == LEAD && got.len() == 0
+            }
+        }
+    }
+}
+
+test "places: a buffer and its places use the same memory again" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(7400)
+        let toy = stocked(mut t, file, 3000)?
+        let s = OnShelf { shelf: toy.shelf, file }
+        for tree in 1u64..3 {
+            let root = find_tree(s, toy.names, tree)?
+            let into: Vec<u8> = []
+            let got = Places.new()
+            let had = (0u64, 0u64, 0u64, 0u64)
+            for go in 0u64..6 {
+                into.clear()
+                assert part_onto(s, root, [], 1000, std.u64.MAX, mut into, mut got)? && got.len() == 1000
+                let now = (into.cap(), got.marks.cap(), got.longs.cap(), got.way.path.cap() + got.way.first.cap() + got.way.last.cap())
+                if go == 0 { had = now }
+                assert now == had
+            }
+        }
+    }
+}
+
+/// Whether `part_onto` gives just what `part` does from `from` on, which may be an error. Says whether it was one.
+priv fn same_as_part<S: PageReader + std.Copy>(s: S, root: Root, from: [u8], most: u64, mut into: Vec<u8>, mut got: Places, mut want: Entries) -> bool needs { std.sys.Fs, std.test.Asserts } {
+    into.clear()
+    into.push_bytes(LEAD)
+    let a = try part(s, root, from, .None, .Forwards, most, mut want)
+    let b = try part_onto(s, root, from, most, std.u64.MAX, mut into, mut got)
+    if a is .Err(_) {
+        assert a == b && got.len() == 0 && into.view_of() == LEAD
+        return true
+    }
+    assert b.is_ok() && got.len() == want.len()
+    // `part` can say that there may be more when there isn't.
+    if b == .Ok(true) { assert a == .Ok(true) }
+    for i in 0..got.len() {
+        let key = want.key(i)
+        assert got.number(i) == (if key.len == 8 { .Some(std.bytes.load_u64_be(key, 0)) } else { .None })
+        match want.value(i) {
+            .Short { bytes } => { assert got.value(i) is .Short { at, len } && into.view_of()[at..at + len] == bytes },
+            .Long { value } => { assert got.value(i) == .Long { value } },
+        }
+    }
+    false
+}
+
+test "places: damaged pages give the same error as they do for a part, and never a trap" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 7500)
+        let looks = [std.sync.Atomic.new<u64>(0)]
+        let toy = stocked(mut t, file, 1500)?
+        let (into, got, want) = (Vec.new<u8>(), Places.new(), Entries.new())
+        let (right, wrong) = (0u64, 0u64)
+        let whole = OnShelf { shelf: toy.shelf, file }
+        let roots = [find_tree(whole, toy.names, 1)?, find_tree(whole, toy.names, 2)?]
+        // Only the pages that a read of all the rows looks at. Damage anywhere else would test nothing.
+        let read_from: Vec<u64> = []
+        for i in 0..toy.shelf.len() {
+            for root in roots {
+                if (try part(Lost { shelf: toy.shelf, file, lost: i }, root, [], .None, .Forwards, std.u64.MAX, mut want)).is_err() { read_from.push(i) }
+            }
+        }
+        for _ in 0u64..300 {
+            // One page of a tree, or two, with something wrong.
+            let hurt: Vec<(u64, Vec<u8>)> = []
+            for _ in 0u64..1 + t.below(2) {
+                let i = read_from[t.below(read_from.len())]
+                if toy.shelf[i] is .Some(p) {
+                    let b: Vec<u8> = []
+                    assert p.words.as_view().copy_out(0, PAGE, mut b)
+                    hurt.push((i, b))
+                    scramble(mut t, p.words)
+                }
+            }
+            let s = Careless { shelf: toy.shelf, file, looks, fail_at: std.u64.MAX }
+            for tree in 0u64..2 {
+                for most in [1u64, 1 + t.below(200), std.u64.MAX] {
+                    let i = t.below(1500)
+                    let from = if most == std.u64.MAX { [] } else if tree == 0 { even_key(i) } else { odd_key(i) }
+                    if same_as_part(s, roots[tree], from, most, mut into, mut got, mut want) { wrong += 1 } else { right += 1 }
+                }
+            }
+            while hurt.try_pop() is .Some((i, b)) {
+                if toy.shelf[i] is .Some(p) { for w in 0u64..WORDS { p.words.words[w].store(std.bytes.load_u64_le(b, w * 8), .Relaxed) } }
+            }
+        }
+        assert right > 200 && wrong > 100
+    }
+}
+
+test "places: pages that our own code would never write are read the same as by a part" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 7600)
+        let (into, got, want) = (Vec.new<u8>(), Places.new(), Entries.new())
+        let right: u64 = 0
+        for go in 0u64..200 {
+            let tree = odd_tree(mut t, go % 4)
+            let s = OnShelf { shelf: tree.toy.shelf, file }
+            let root = find_tree(s, tree.toy.names, 1)?
+            for most in [1u64, 1 + t.below(50), std.u64.MAX] {
+                if !same_as_part(s, root, near_key(mut t, tree.all), most, mut into, mut got, mut want) { right += 1 }
+            }
+        }
+        assert right > 200
+    }
+}
+
+/// Every key of a tree, read with `part_onto` in parts of `most`. The keys are one byte each, and so are the values, which are the same.
+priv fn keys_in_parts<S: PageReader + std.Copy>(s: S, root: Root, low: u8, most: u64, full: u64) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let (into, got) = (Vec.new<u8>(), Places.new())
+    let found: Vec<u8> = []
+    let from: Vec<u8> = [low]
+    // No tree here has more than 256 keys. So if they ever go backwards, this still ends, with too many of them.
+    while found.len() <= 256 {
+        into.clear()
+        let more = part_onto(s, root, from, most, full, mut into, mut got)?
+        for i in 0..got.len() { if got.value(i) is .Short { at, len } { found.push_bytes(into.view_of()[at..at + len]) } }
+        if !more || found.is_empty() { break }
+        from = [found[found.len() - 1], 0]
+    }
+    found
+}
+
+test "places: a damaged tree that's read a page at a time gives every row in order, or an error" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 7700)
+        let (right, wrong) = (0u64, 0u64)
+        for round in 0u64..300 {
+            // The same trees as in `part_tests.blood`: pages that each make sense, and only together may not.
+            let at: u64 = 0
+            let leaves = [climb(mut t, mut at, 5) for _ in 0u64..5]
+            let left: Vec<u8> = [leaves[0][0], leaves[1][0], leaves[2][0]]
+            let right_side: Vec<u8> = [leaves[3][0], leaves[4][0]]
+            let halves: Vec<u8> = [left[0], right_side[0]]
+            let changes = round % 3
+            for _ in 0..changes {
+                match t.below(8) { 5 => nudge(mut t, mut left), 6 => nudge(mut t, mut right_side), 7 => nudge(mut t, mut halves), i => nudge(mut t, mut leaves[i]) }
+            }
+            let all: Vec<u8> = []
+            for l in leaves { all.push_bytes(l) }
+            let toy = Toy.new()
+            let refs = [toy.place(20 + i.to_u32(), leaf(5, leaves[i])) for i in 0u64..5]
+            let a = toy.place(30, branch(1, 5, [(left[0], refs[0]), (left[1], refs[1]), (left[2], refs[2])]))
+            let b = toy.place(31, branch(1, 5, [(right_side[0], refs[3]), (right_side[1], refs[4])]))
+            let root = Root { at: toy.place(32, branch(2, 5, [(halves[0], a), (halves[1], b)])), level: 2, entries: all.len() }
+            toy.name_it(33, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            for most in 1u64..=7 {
+                for full in [1u64, 3, PAGE + 1, std.u64.MAX] {
+                    match (try keys_in_parts(s, root, 0, most, full)) {
+                        .Err(e) => { assert changes > 0 && e is .Damaged { .. }; wrong += 1 },
+                        .Ok(found) => {
+                            assert found == all
+                            for i in 1u64..all.len() { assert all[i - 1] < all[i] }
+                            right += 1
+                        },
+                    }
+                }
+            }
+        }
+        assert right > 2000 && wrong > 500
+    }
+}
+
+test "places: an empty tree has nothing to place, and a write that has failed gives nothing" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let toy = Toy.new()
+        let s = OnShelf { shelf: toy.shelf, file }
+        let into = LEAD.to_vec()
+        let got = Places.new()
+        for most in [0u64, 1, 5] { assert !part_onto(s, EMPTY, [], most, 0, mut into, mut got)? && got.len() == 0 && into.view_of() == LEAD }
+        let w = Write.begin(s, EMPTY, 1)
+        assert !w.part_onto(1, [], 5, 100, mut into, mut got)? && got.len() == 0 && into.view_of() == LEAD
+        w.put(1, name_key(4), [1u8, 2])?
+        assert !w.part_onto(1, [], 5, 100, mut into, mut got)? && got.len() == 1 && got.number(0) == .Some(4) && into.len() == 5
+        // It's past the last row, or the caller has no room to begin with. It still gives one if there is one.
+        assert !w.part_onto(1, name_key(5), 5, 100, mut into, mut got)? && got.len() == 0 && into.len() == 5
+        assert !w.part_onto(1, [], 0, 0, mut into, mut got)? && got.len() == 1 && into.len() == 7
+        w.stopped = true
+        assert (try w.part_onto(1, [], 5, 100, mut into, mut got)) == .Err(Error.WriteStopped) && got.len() == 0 && into.len() == 7
+    }
+}

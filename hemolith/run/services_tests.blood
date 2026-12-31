@@ -102,6 +102,78 @@ test "a row batch drops an unfinished row and keeps its place for absent ones" {
     assert !b.has_room()
 }
 
+/// One row by itself, then three that lie on a page: from its end towards its start, with other bytes before, between and after them.
+priv fn fill_from_page(mut b: RowBatch, id: std.Uuid) {
+    b.reset(100, 1_000)
+    b.add(1, std.Uuid.nil(), b"first")
+    b.start_row()
+    b.bytes.push_bytes(b"..cccc.bbb..aa...")
+    b.add_lying(2, id, 5 + 12, 2)
+    b.add_lying(3, id, 5 + 7, 3)
+    b.add_lying(4, id, 5 + 2, 4)
+}
+
+priv fn is_from_page(b: RowBatch, id: std.Uuid) -> bool {
+    b.row(0) == b"first" && b.row(1) == b"aa" && b.row(2) == b"bbb" && b.row(3) == b"cccc" && b.number(3) == 4 && b.id(3) == id
+}
+
+test "places: rows can stay where they lie in the batch's bytes, in any order, and nothing cuts them off" {
+    let id = std.Uuid { hi: 5, lo: 6 }
+    let b = RowBatch.new()
+    for go in 0u64..5 {
+        fill_from_page(mut b, id)
+        assert is_from_page(b, id) && b.len() == 4
+        // Whatever comes next starts after all of them, not after the last one, and doesn't get the page's leftover bytes.
+        if go == 0 { b.add(5, id, b"next") }
+        if go == 1 {
+            b.start_row()
+            assert b.bytes.view_of() == b"first..cccc.bbb..aa"
+            b.bytes.push_bytes(b"next")
+            b.end_row(5, id)
+        }
+        if go == 2 {
+            b.add_absent()
+            // The leftover bytes go here too, or they'd count towards the batch's limit.
+            assert !b.is_here(4) && b.row(4).is_empty() && b.bytes.view_of() == b"first..cccc.bbb..aa"
+            b.add(5, id, b"next")
+        }
+        if go == 3 {
+            // A long row goes after the page, though it comes between two of the page's in the order.
+            let at = b.bytes.len()
+            b.bytes.push_bytes(b"next")
+            b.add_lying(5, id, at, 4)
+            b.add_lying(6, id, 5 + 7, 3)
+            assert b.row(5) == b"bbb"
+            b.add(7, id, b"last")
+            assert b.row(6) == b"last"
+        }
+        if go == 4 {
+            // Dropping rows keeps every byte of the ones that stay.
+            cut(mut b, 3)
+            assert b.len() == 3 && b.row(1) == b"aa" && b.row(2) == b"bbb"
+            b.add(4, id, b"cccc")
+            cut(mut b, 4)
+            b.add(5, id, b"next")
+        }
+        assert is_from_page(b, id) && b.row(if go == 2 { 5 } else { 4 }) == b"next"
+        cut(mut b, 1)
+        assert b.len() == 1 && b.bytes.view_of() == b"first"
+        cut(mut b, 0)
+        assert b.len() == 0 && b.bytes.is_empty()
+    }
+}
+
+test "places: a batch is full by all its bytes, and says how many that is" {
+    let b = RowBatch.new()
+    b.reset(10, 20)
+    assert b.full_at() == 20
+    b.bytes.push_bytes(Vec.filled<u8>(19, 1))
+    b.add_lying(1, std.Uuid.nil(), 3, 2)
+    assert b.has_room() && b.room() == 9
+    b.bytes.push(1)
+    assert !b.has_room() && b.room() == 0
+}
+
 test "a batch's room is how many more it takes" {
     for most in 0u64..=6 {
         let numbers = NumberBatch.new()

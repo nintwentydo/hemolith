@@ -15,35 +15,48 @@ priv struct Sending {
     priv cut: bool = false,
     /// Why the request has to stop, once it does.
     priv over: Option<hemolith.wire.Error> = .None,
-    priv next_look: u64 = 0,
+    /// When a request that only reads next looks whether its client is still there.
+    priv next_look: u64,
     priv bytes: u64 = 0,
 }
 
-/// How often `step` looks at whether the client is still there.
+/// How often `step` looks at whether the client is still there, for a request that only reads. The first look is this long after the
+/// server began on the request, because most are over by then, and each look is a call to Linux. Waiting for a turn counts. Waiting
+/// behind an earlier request on the same connection doesn't.
+///
+/// **One that may change something looks at every `step`.** The last of those comes just before it's saved, and nobody should have to
+/// wonder about a write whose client had already gone by then.
 priv const CLIENT_LOOK_NS: u64 = 50_000_000
 
-/// Runs a request and sends the answer. Says whether the connection can take another request.
-priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
+/// Runs a request and sends the answer. Says whether the connection can take another request. `started` is when the server began on it.
+priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, started: u64, mut room: Room, mut outcome: Outcome, shared: Shared) -> bool
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let may_keep = ready.keep
     let me = c.thread
     let refused: Option<Refusal> = match take_room(mut room, ready.work.allowed.database_number(), ready.work.kind, ready.work.request.query, ready.work.until, shared) {
         .Some(e) => .Some(Refusal { status: status_of(e.refusal()), error: e }),
-        // What the login may do stays as it was, but its password could have been replaced during the wait.
+        // What the login may do stays as it was, but its password could have been replaced during the wait. If the client has gone too, the
+        // log says that, as `/manage` does.
         .None => {
             let works = !room.waited || inside(shared.progress[me], IN_USERS) { still_works(ready.work.by) }
-            if works { .None } else { .Some(bad_login()) }
+            if works { .None }
+            else if has_left(fd, mut c) { .Some(Refusal { status: 0, error: client_left() }) }
+            else { .Some(bad_login()) }
         },
     }
     if refused is .Some(r) {
         give_back(mut room, shared)
         outcome.status = r.status
         outcome.code = r.error.code.clone()
+        if r.status == 0 { return false }
         outcome.bytes = put_error(mut c, r.status, r.error, "", may_keep)
         return finish_reply(fd, mut c, may_keep, shared)
     }
     ready.work.place = match room.place { .Some((place, _)) => place, .None => 0 }
-    let s = Sending { deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep }
+    let s = Sending {
+        deadline: ready.work.until, row_limit: ready.work.request.row_limit, held: ready.work.once.is_some(), keep: may_keep,
+        next_look: started + CLIENT_LOOK_NS,
+    }
     let answer = hemolith.wire.AnswerWriter.new()
     let ran = run_it(fd, mut c, move ready, mut s, mut answer, mut room, shared)
     let failed: Option<hemolith.wire.Error> = match move ran {
@@ -76,7 +89,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
         if !s.begun { outcome.status = status_of(r); again = may_send_again(r) }
     }
     if s.cut {
-        if worked { outcome.code = "saved_but_client_left" }
+        if worked { outcome.code = code_for_left(answer) }
         outcome.bytes = s.bytes
         return false
     }
@@ -89,7 +102,7 @@ priv fn run_request(fd: std.os.Fd, mut c: Conn, move ready: Ready, mut room: Roo
     let tail = if !s.begun { "" } else if worked { "\r\n0\r\n\r\n" } else { "\r\n" }
     let until = std.num.max(s.deadline, std.sys.Clock.now() + LAST_PIECE_NS)
     if send_around(fd, mut c, answer.ready(), tail, until, shared) != .All {
-        if worked { outcome.code = "saved_but_client_left" }
+        if worked { outcome.code = code_for_left(answer) }
         return false
     }
     if !keep {
@@ -133,7 +146,7 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
     if s.row_limit is .Some(most) && a.rows() > most {
         return .Some(hemolith.wire.Error.new(.Limit, "too_many_rows", "The answer has more than the $most rows that row_limit allows."))
     }
-    if now >= s.next_look {
+    if !a.only_reads() || now >= s.next_look {
         s.next_look = now + CLIENT_LOOK_NS
         if has_left(fd, mut c) { s.cut = true; return .Some(client_left()) }
     }
@@ -163,6 +176,12 @@ priv fn reason_to_stop(fd: std.os.Fd, mut c: Conn, mut s: Sending, mut a: hemoli
 
 priv fn out_of_time() -> hemolith.wire.Error {
     hemolith.wire.Error.new(.Limit, "out_of_time", "This request ran out of time and changed nothing. Set time_limit_ms to give it longer.")
+}
+
+/// What the log says about a request that did all its work, and whose client had gone before it had the whole answer.
+priv fn code_for_left(answer: hemolith.wire.AnswerWriter) -> str {
+    // One that only reads has nothing to save.
+    if answer.only_reads() { "client_left" } else { "saved_but_client_left" }
 }
 
 /// Nobody reads this one, but the log has its code.

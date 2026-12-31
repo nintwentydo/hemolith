@@ -4,6 +4,8 @@
     python3 hemolith/program/checks/again.py [--program HEMOLITH]
 
   out of time   A write runs out of time while it works. Sent again with more time, it happens, once.
+  before it ran The same for a write that ran out of time before it began, and whose first copy was saved. It gets its first answer or
+                hears that nobody knows. It never hears that nothing was changed, because then someone could make it twice.
   client left   The client goes while it works, so it isn't saved. Sent again, it happens, once.
   in the queue  A write runs out of time while it waits for another one, so it never began. Sent again, it happens, once.
   stopped       The server is told to stop while it works, and starts again. Sent again, it has happened once, whether or not the
@@ -75,6 +77,25 @@ def out_of_time(server):
         again(c, before, id)
     need(cut >= 3, f"only {cut} ran out of time, so this shows nothing")
     return f"{cut} ran out of time"
+
+
+def before_it_ran(server):
+    c, cut = server.client(timeout=120), 0
+    for n in range(1, 7):
+        # Reading this takes longer than the time that the copy gets.
+        query, id = "; ".join([f"insert into Many set n = {n}"] * 3000), uuid7()
+        first = c.send(body(query, id, time_limit_ms=100_000))
+        need(first[0] == 200, f"the first copy got {first[0]} {first[1][:300]}")
+        got = c.send(body(query, id, time_limit_ms=1))
+        if got != first:
+            error = json.loads(got[1])["error"]
+            need(error["code"] == "out_of_time" and not error["maybe_done"] and not error["settled"], f"a copy of a saved write got {got[0]} {error}")
+            need("If you sent this write before, that one may have worked" in error["message"], f"it says nothing about the first copy: {error}")
+            cut += 1
+        need(c.send(body(query, id, time_limit_ms=100_000)) == first, "with more time, it got another answer than the first copy")
+        need(c.value(f"select count(*) as n from Many where n = {n}") == 3000, "it didn't happen exactly once")
+    need(cut >= 3, f"only {cut} of 6 ran out of time, so this shows nothing")
+    return f"{cut} of 6 ran out of time"
 
 
 def start_and_leave(server, id, seconds):
@@ -232,9 +253,9 @@ def main():
     with Real(Path(given.program or build())) as server:
         server.start()
         c = server.client(timeout=120)
-        c.ask("create table Slow (k int, n int); create table Other (m int); create table Once (n int unique); create table Queue (n int)")
+        c.ask("create table Slow (k int, n int); create table Other (m int); create table Once (n int unique); create table Queue (n int); create table Many (n int)")
         c.ask(";".join(f"insert into Slow set k = {k}, n = 0; insert into Other set m = {k}" for k in range(ROWS)))
-        for name, check in (("out of time", out_of_time), ("client left", client_left), ("in the queue", in_the_queue), ("stopped", stopped), ("cut short", cut_short),
+        for name, check in (("out of time", out_of_time), ("before it ran", before_it_ran), ("client left", client_left), ("in the queue", in_the_queue), ("stopped", stopped), ("cut short", cut_short),
                             ("refused", refused), ("never ran", never_ran), ("too old", too_old)):
             try:
                 print(f"{name}: {check(server)}", flush=True)

@@ -207,14 +207,14 @@ Someone has to look at the server, and [its log](server.md#the-log) says more.
 
 | Code | What happened | What to do |
 | --- | --- | --- |
-| `database_unavailable` | The database is still being opened, or can't be opened. | Try again in a moment. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
+| `database_unavailable` | The database is still being opened, its disk has just failed, or it can't be opened. This try changed nothing. | Send exactly the same request again in a moment, with the same `write_id` if it had one. If it goes on, see [if something goes wrong](server.md#if-something-goes-wrong-with-a-database). |
 | `maybe_saved`, `database_stopped` | The disk failed while a change was being saved. **Nobody knows whether it happened.** | Send it again with the same `write_id`, or look. Then check the disk. |
 | `disk_full` | The disk is full. | Make room on the disk. A small delete may still work. If `maybe_done` is `true`, find out what became of your change. |
 | `disk_error` | The disk refused something. | Check the disk. |
 | `not_saved` | A change to the users, the roles or the list of databases couldn't be saved. After that, even a list can get this until the server knows what's on its disk. If `maybe_done` is `true`, nobody knows whether the change was saved. If you were making a database, it can also be a kind of disk where Hemolith wasn't tested, and then the words say so. | Check the disk, or see [which disks](server.md#which-disks). Then [look at the lists](users.md#if-you-dont-hear-back) before you send it again. |
 | `damaged_reply` | A saved answer to an earlier change is damaged. **Nobody knows whether your change happened.** | [Look first](changes.md#when-you-cant-ask). |
 | `temporary_file_damaged` | A change to the structure sorted something on the disk, and the disk gave back something else. Nothing was changed. | Check the disk, and send it again. |
-| `damaged`, `damaged_page` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
+| `damaged`, `damaged_page`, `damaged_entry` | Something that was saved makes no sense any more. | Don't write to it. Keep a copy of the folder. |
 | `saved_without_answer` | **The change happened,** but the server couldn't write its answer. | Don't send it again. |
 | `broken_answer`, `broken_storage`, `no_users`, `impossible` | That's a mistake in Hemolith. | Please report it. |
 | `random_failed`, `no_randomness` | The computer gave no random numbers. | Restart the server. |

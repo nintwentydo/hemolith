@@ -509,7 +509,8 @@ test "saving: a log file that can't grow on a full disk is cut back, and that sa
         let big = try save_a_row(m, 2, 60_000)
         Shaker.fill(false)
         assert big is .Err(.Failed(e)) && e.code == "disk_full"
-        assert Shaker.steps() == [Step.FlushGrown]
+        // The tidy-up left a note that nobody has flushed. It has to be safe before the file grows, or "full" could be about that.
+        assert Shaker.steps() == [Step.FlushLog, .FlushGrown]
         provide { Tables.Stored(m) } { hemolith.run.Changes.undo() }
         assert save_a_row(m, 3, 100)? == [Step.FlushLog, .FlushAgain { why: .Some(.TidiedUp) }]
     }

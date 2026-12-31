@@ -1,0 +1,91 @@
+// A line of the log, made straight in a buffer, has to be what it was when it was joined from many small texts.
+namespace hemolith.server
+
+/// The line as it was made before, and the model for [[push_log_line]].
+priv fn joined_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
+    let time: Vec<u8> = []
+    let second = at.ns / 1_000_000_000
+    hemolith.value.push_timestamp(mut time, second * 1_000_000) ?? ()
+    // Without its Z, because the milliseconds go in between.
+    time.truncate(std.num.max(time.len(), 1u64) - 1)
+    let ms = (at.ns / 1_000_000) % 1000
+    let us = took_ns / 1000
+    let status = if o.status == 0 { "-" } else { "${o.status}" }
+    let user = match o.user { .Some(name) => " user=\"${escaped(name)}\"", .None => "" }
+    let action = if o.action.is_empty() { "" } else { " action=${o.action}" }
+    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$action$user"
+}
+
+priv fn three_digits(n: u64) -> str { "${n / 100}${n / 10 % 10}${n % 10}" }
+
+priv fn line_of(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
+    let out = std.bytes.Bytes.new()
+    push_log_line(mut out, at, number, took_ns, o)
+    out.to_str() ?? "not UTF-8"
+}
+
+/// Names, and the pieces that random ones are made of: quotes, control characters, what changes the reading direction, and plain text.
+priv const NAME_PIECES: [str; 24] = [
+    "ann", "a", " ", "\"", "\\", "\u{0}", "\u{1f}", "\u{20}", "\u{7e}", "\u{7f}", "\u{80}", "\u{9f}", "\u{a0}", "\u{61c}", "\u{200b}", "\u{200f}",
+    "\u{202e}", "\u{2028}", "\u{2060}", "\u{2070}", "\u{feff}", "é", "🚢", "\n",
+]
+
+priv fn random_name(mut state: u64) -> str {
+    let name = ""
+    // Half of them are plain. Now and then one is as long as the headers can be.
+    let kinds: u64 = if next(mut state, 2) == 0 { 2 } else { NAME_PIECES.len() }
+    let most: u64 = if next(mut state, 40) == 0 { 6000 } else { 12 }
+    for _ in 0..next(mut state, most) { name.push(NAME_PIECES[next(mut state, kinds)]) }
+    name
+}
+
+/// Moments at and around the edges of a millisecond, a second, a day, a year, a leap day and 1970, and the first and last there are.
+priv fn random_moment(mut state: u64) -> std.time.Timestamp {
+    let edges: [i64; 12] = [
+        0, 1_000_000_000, 86_400_000_000_000, -86_400_000_000_000, 1_798_761_600_000_000_000, 1_767_225_600_000_000_000, 951_782_400_000_000_000,
+        951_868_800_000_000_000, -2_208_988_800_000_000_000, 4_102_444_800_000_000_000, std.i64.MIN + 2_000_000_000, std.i64.MAX - 2_000_000_000,
+    ]
+    let near: [i64; 9] = [0, 1, -1, 999_999, 1_000_000, -1_000_000, 999_999_999, -999_999_999, 1_000_000_000]
+    if next(mut state, 3) == 0 { return std.time.Timestamp { ns: next(mut state, 2_000_000_000).to_i64() * 1_000_000_007 - 500_000_000_000_000_000 } }
+    std.time.Timestamp { ns: edges[next(mut state, 12)] + near[next(mut state, 9)] }
+}
+
+@timeout(ms: 60000)
+test "a line of the log is what it was when it was joined from small texts" (seed: u64) {
+    let state = seed * 7919 + 1
+    let hidden: u64 = 0
+    let codes = ["ok", "client_left", "saved_but_client_left", "", "a_code_from_somewhere_else_that_is_rather_long"]
+    let numbers = [0u64, 1, 9, 10, 99, 100, 999, 1_000, 1_001, 999_999, 1_000_000, 1_234_567, 60_000_000_000, std.u64.MAX]
+    for _ in 0..2000 {
+        let at = random_moment(mut state)
+        let o = Outcome {
+            status: [0u16, 200, 400, 503, 65_535][next(mut state, 5)], code: codes[next(mut state, 5)].clone(), rows: numbers[next(mut state, 14)], bytes: numbers[next(mut state, 14)],
+            user: if next(mut state, 5) == 0 { .None } else { .Some(random_name(mut state)) }, action: ["", "create_user"][next(mut state, 2)].clone(),
+        }
+        let number = numbers[next(mut state, 14)]
+        let took = numbers[next(mut state, 14)]
+        let line = line_of(at, number, took, o)
+        std.test.assert_eq("at ${at.ns}", line, joined_line(at, number, took, o))
+        if line.contains("\\u{") { hidden += 1 }
+    }
+    assert hidden > 300 && hidden < 1500
+}
+
+test "a connection doesn't keep the memory of a long line, and one line is never left in the next" {
+    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
+        let c = Conn { poll: std.sys.Poll.open()?, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
+        let log = new_log()
+        write_log(log, mut c.line, 1, 0, Outcome { user: .Some(std.text.repeat("long", 5000)) })
+        write_log(log, mut c.line, 2, 0, Outcome {})
+        let kept = c.line.cap()
+        shrink(mut c)
+        let said = log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()).clone() }
+        end_log(move log)
+        let Conn { poll, line, .. } = c
+        std.sys.Poll.close(mut poll)?
+        assert kept > MOST_LINE_KEPT && line.cap() <= MOST_LINE_KEPT
+        let lines = said.split("\n")
+        assert lines.len() == 3 && lines[0].contains("request=1 ") && lines[0].ends_with("long\"")
+        assert lines[1].contains("request=2 ") && lines[1].ends_with("bytes=0") && !lines[1].contains("request=1 ")
+    }
+}

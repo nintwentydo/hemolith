@@ -101,10 +101,13 @@ test "reads: one call can go through hundreds of entries, and a delete finds eve
 /// How many entries the last read copied out of a tree the last time it did.
 priv fn last_copied(m: Moment) -> u64 { m.s.desk.with { mut d => if d.len_linear() > 0 { d[0].trees.part.len() } else { 0 } } }
 
+/// How many rows the last scan was told about.
+priv fn last_noted(m: Moment) -> u64 { m.s.desk.with { mut d => if d.len_linear() > 0 { d[0].trees.places.len() } else { 0 } } }
+
 /// One more than fits in a part.
 priv const PAST_A_PART: u64 = MOST_COPIED + 1
 
-test "reads: no more is copied out of a tree than the rows or numbers that a batch still takes, and one to see if there's more" {
+test "reads: no more is copied out of a tree than the rows or numbers that a batch still takes, and at most one to see if there's more" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [int_field("n"), ref_field("p", ["P"], .Restrict)], [], .None), new_index("C", ["n"])])?
         defer db.close()
@@ -128,6 +131,8 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
         let .Some(t) = schema.table_named("C") else { assert false; return }
         let rows = hemolith.run.RowBatch.new()
         let numbers = hemolith.run.NumberBatch.new()
+        let lengths: Vec<u64> = []
+        for i in 1..=PAST_A_PART { lengths.push(saved_at(s, rows_tree(c), number_key(i))?.len()) }
         for most in [1u64, 4, 16, 63, 64, 65, 256, 700, PAST_A_PART - 2, PAST_A_PART - 1, PAST_A_PART, PAST_A_PART + 1] {
             // As many links as a part can have, and only a few of the others to begin with.
             let looks = std.num.min(most + 1, PAST_A_PART)
@@ -139,7 +144,12 @@ test "reads: no more is copied out of a tree than the rows or numbers that a bat
             assert numbers.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == links
             rows.reset(most, 10_000_000)
             provide { Tables.Stored(m) } { assert hemolith.run.Rows.scan(c, .None, mut rows)? == (most < PAST_A_PART) }
-            assert rows.len() == std.num.min(most, PAST_A_PART) && last_copied(m) == after_two
+            assert rows.len() == std.num.min(most, PAST_A_PART) && last_noted(m) == rows.len()
+            // A few rows are copied by themselves. A page only goes in whole if that's at most three times as long as the rows that
+            // are wanted from it, going by the page's average entry.
+            let saved: u64 = 0
+            for len in lengths.view_of()[..rows.len()] { saved += len }
+            assert rows.bytes.len() >= saved && (if most <= 16 { rows.bytes.len() == saved } else { rows.bytes.len() < 4 * saved })
             for backwards in [false, true] {
                 let place = hemolith.run.Place {}
                 numbers.reset(most)

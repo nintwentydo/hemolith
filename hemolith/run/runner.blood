@@ -81,6 +81,8 @@ priv struct Runner {
     priv first_new: std.Map<u32, u64>,
     /// Keeps anyone from choosing values that make a set slow.
     priv hash_key: std.crypto.SipKey,
+    /// See `picks.blood`.
+    priv picking: Picking,
     priv searching: Searching,
 }
 
@@ -150,6 +152,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         may_miss: false,
         first_new: std.Map.new(),
         hash_key,
+        picking: Picking { on: r.shortcuts },
         searching,
     }
     // Searches hold memory already, and nothing else looks if there turn out to be no rows.
@@ -414,6 +417,12 @@ priv fn read_field(p: Plan, mut r: Runner, buffer: u32, item: u32, field: u32) -
 @inline
 priv fn cell_in(bytes: [u8], f: PlanField, slot: u64, at: Stretch, mut looked_at: u64) -> hemolith.value.Read<Cell> {
     let .Some(row) = hemolith.value.Row.open(bytes) else { return .Damaged }
+    cell_of(row, f, slot, at, mut looked_at)
+}
+
+/// [[cell_in]] for a row that's open already.
+@inline
+priv fn cell_of(row: hemolith.value.Row, f: PlanField, slot: u64, at: Stretch, mut looked_at: u64) -> hemolith.value.Read<Cell> {
     match f.kind {
         .Int => row.int(slot).map { x => Cell.Int(x) },
         .Text => {

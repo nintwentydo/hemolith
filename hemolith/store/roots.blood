@@ -26,8 +26,9 @@ enum Slot {
 
 struct Roots {
     slots: Vec<Slot>,
-    /// Until the database is open, another slot can take the place of one that fails. After that it has to stop.
-    is_opening: bool,
+    /// Whether another slot can take the place of one that fails. That's only until the database is open, and on a disk where it was tested.
+    /// Otherwise it has to stop.
+    can_go_on: bool,
 }
 
 /// The slot to save the next root in, if there's one left.
@@ -84,14 +85,14 @@ fn Core.save_in_slots(s: Core, root: hemolith.pages.SavedRoot, copies: u64) need
     while left > 0 {
         // It may have stopped since the last flush, and then nothing more is written.
         if s.is_stopped() { fail Error.Stopped }
-        let (next, is_opening) = s.with_desk { mut d => (d.roots.next(), d.roots.is_opening) }
+        let (next, can_go_on) = s.with_desk { mut d => (d.roots.next(), d.roots.can_go_on) }
         let .Some(slot) = next else { s.stop(); fail why }
         let done = try s.save_in_slot(slot, root)
         s.with_desk { mut d => d.roots.slots[slot] = if done.is_ok() { .Has { root: hemolith.pages.SavedRoot { extra: root.extra.clone(), ..root } } } else { .Failed } }
         match done {
             .Ok(_) => left -= 1,
             .Err(e) => {
-                if !is_opening { s.stop(); fail e }
+                if !can_go_on { s.stop(); fail e }
                 // Some file systems need new room even to write over something. Then it opens once somebody has made some.
                 why = if e is .Page { error } { write_error(error) } else { e }
             },
