@@ -13,8 +13,9 @@ priv layer Hinting(hint: std.sync.Atomic<bool>, looks: std.sync.Atomic<u64>, fir
     ..
 }
 
-/// The disk. Whenever something is written to it, a request gets a hint, so each one comes while its change is being saved.
-priv layer HintingDisk(hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>): std.sys.Fs needs { std.sys.Fs } {
+/// The disk. Whenever something is written to it, a request gets a hint, so each one comes while its change is being saved. If it `breaks`,
+/// nobody can tell what's on it after a write.
+priv layer HintingDisk(hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>, breaks: bool): std.sys.Fs needs { std.sys.Fs } {
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
         hint.store(true, .Release)
         writes.fetch_add(1, .Relaxed)
@@ -22,6 +23,7 @@ priv layer HintingDisk(hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>
     }
     fn sync(fd: std.os.Fd, how: std.os.SyncMode) fails { std.sys.IoError } {
         hint.store(true, .Release)
+        if breaks { fail std.sys.IoError { kind: .Other { code: 5 }, path: "" } }
         std.sys.Fs.sync(fd, how)?
     }
     ..
@@ -53,9 +55,9 @@ priv fn end_with(o: Opened, w: hemolith.server.Work, h: Hints, options: Options,
     End { code, maybe, told, looks: looks.load(.Relaxed), slept: clock.load(.Relaxed) / MS, answer: std.text.from_utf8_lossy(answer.ready()).clone() }
 }
 
-priv fn end_with_hinting_disk(o: Opened, w: hemolith.server.Work, h: Hints, hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>) -> End
+priv fn end_with_hinting_disk(o: Opened, w: hemolith.server.Work, h: Hints, hint: std.sync.Atomic<bool>, writes: std.sync.Atomic<u64>, breaks: bool = false) -> End
     needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
-    provide { HintingDisk(hint, writes) } { end_with(o, w, h, Options {}, hint, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) }
+    provide { HintingDisk(hint, writes, breaks) } { end_with(o, w, h, Options {}, hint, std.sync.Atomic.new(0u64), std.sync.Atomic.new(0u64)) }
 }
 
 /// What a request says that nobody disturbs.
@@ -137,7 +139,7 @@ test "hints: a request whose client has gone is made or not, and says which" {
                 let calm = end_of(o, work(who, t.kind, t.query, id_for(t, ids), std.u64.MAX), Hints {})
                 let after = seen(o, who, t)
                 assert undo(o, who, t)
-                let (stopped, unsure): (u64, u64) = (0, 0)
+                let stopped: u64 = 0
                 // Someone who looks for clients gives it a hint at every look from there on, or nobody does and it only has `send`.
                 for i in 0..2 * calm.looks {
                     let (at, last) = (i % calm.looks + 1, if i < calm.looks { std.u64.MAX } else { 0 })
@@ -146,9 +148,8 @@ test "hints: a request whose client has gone is made or not, and says which" {
                     assert end.told == (end.code == "client_left")
                     assert end.code == "ok" || end.code == "client_left"
                     assert seen(o, who, t) == (if end.code == "ok" { after } else { before })
-                    // Only a write with an ID can have an earlier copy that nobody has looked for yet.
-                    assert !end.maybe || t.has_id
-                    if end.maybe { unsure += 1 }
+                    // Whoever hears that it was stopped can be sure that this try changed nothing.
+                    assert !end.maybe
                     if end.code == "client_left" { stopped += 1 }
                     else if !t.look.is_empty() {
                         // It was on its way to be saved, so the hint came too late.
@@ -161,9 +162,16 @@ test "hints: a request whose client has gone is made or not, and says which" {
                     }
                     if end.code == "ok" || t.has_id { assert undo(o, who, t) }
                 }
-                assert stopped > 0 && (unsure > 0) == t.has_id
+                assert stopped > 0
             }
         }?
+    }
+}
+
+// `run` never says that today. If it did, starting again could make a write twice.
+test "hints: a write that was stopped but may have been saved doesn't start again" {
+    for (kind, maybe_done, again) in [(hemolith.run.Error.Kind.Stopped, false, true), (.Stopped, true, false), (.TimeLimit, false, false)] {
+        assert left_off(hemolith.run.Error { kind: kind.clone(), at: .None, message: "What run said.", blockers: [], hidden_blockers: false, maybe_done }) == again
     }
 }
 
@@ -189,6 +197,28 @@ test "hints: a change that's being saved goes on, whether or not its client has 
                 }
             }
         }?
+    }
+}
+
+// The hint is there by then, and so can be a reason to stop. Neither says anything about what's on the disk.
+test "hints: a change whose save fails says that nobody knows, whether or not its client has gone" {
+    for t in all_tried() {
+        if t.look.is_empty() { continue }
+        for is_true in [false, true] {
+            // A database whose save failed takes no more changes, so each of these needs a new one.
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                with_things() { o, who =>
+                    let calm = end_of(o, work(who, t.kind, t.query, id_for(t, 1), std.u64.MAX), Hints {})
+                    assert undo(o, who, t)
+                    let (hint, writes) = (std.sync.Atomic.new(false), std.sync.Atomic.new(0u64))
+                    let first = if is_true { calm.looks + 1 } else { 0u64 }
+                    let end = end_with_hinting_disk(o, work(who, t.kind, t.query, id_for(t, 2), std.u64.MAX), Hints { first, last: first, is_true }, hint, writes, true)
+                    if !end.maybe { dbg("${t.query}, client gone: $is_true: ${end.code}") }
+                    assert writes.load(.Relaxed) > 0 && hint.load(.Relaxed) == !end.told
+                    assert end.maybe && end.code != "client_left" && end.slept == 0
+                }?
+            }
+        }
     }
 }
 

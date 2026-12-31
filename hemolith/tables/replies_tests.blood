@@ -143,6 +143,32 @@ test "replies: a floor that's damaged is never compared with" {
     }
 }
 
+test "replies: a damaged reply is only blamed on the write that it belongs to" {
+    // The first is what was kept for the write, and too short. The second is under a key that can't be anybody's ID, and clearing old replies away
+    // comes across it.
+    let write = write_key(100, 1, 1)
+    for (key, bad) in [(id_key(write.id).to_vec(), refused("damaged_reply", 0)), ([0u8], refused("damaged_entry", REPLIES))] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Random.Fixed, At(100 * HOUR) } {
+            let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            meddle(s, REPLIES, key, .Some([1]))?
+            let m = s.start()?
+            defer m.close()
+            let reply = hemolith.run.SavedReply { write, reply: [] }
+            let found = if key.len() == 1 { Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Ok(.New) } else { Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(bad.clone()) }
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                assert (try hemolith.run.Changes.earlier(write)) == found
+                assert (try hemolith.run.Changes.finish(.Some(reply.clone()), hemolith.run.Cutoff {})) == Result<(), hemolith.run.ChangeError>.Err(bad.clone())
+                hemolith.run.Changes.undo()
+                assert (try hemolith.run.Changes.keep_refusal(reply)) == Result<hemolith.run.Earlier, hemolith.run.ChangeError>.Err(bad.clone())
+            }
+        }
+    }
+}
+
 /// Every look at the time of day moves it on by an hour.
 priv layer Hurrying(from: u64): std.sys.Clock {
     let hours: std.sync.Shared<std.sync.Mutex<u64>> = std.sync.Shared.new_mutex<u64>(0)

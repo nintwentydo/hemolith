@@ -52,6 +52,8 @@ priv struct Runner {
     priv took_second_plan: bool,
     /// Whether any of it was for a shortcut that's given up before the others. See [[take_extra]].
     priv took_extra: bool,
+    /// See [[go_on_if_few]].
+    priv look: Look,
     /// Bytes that haven't added up to a unit of work yet.
     priv unpaid: u64,
     /// The most bytes it may hold.
@@ -69,9 +71,9 @@ priv struct Runner {
     priv wary: bool,
     /// Both, except for tests and when it had to start over.
     priv allowed: Allowed,
-    /// Whether routes may come in batches. That's only for a request that changes nothing: a link can't point at a row that isn't there, and there
-    /// are no second plans to give up as well.
-    priv batches: bool,
+    /// Whether it can take extra shortcuts, see [[may_take_extra]]. That's only for a request that changes nothing: a link can't point at a row that
+    /// isn't there, and there are no second plans to give up as well.
+    priv extras: bool,
     /// Whether a reference can point at a row that's gone, or that isn't there yet. It's false until a step leaves one, or could have. From
     /// then on it stays true, whatever a later step puts right.
     priv may_miss: bool,
@@ -134,6 +136,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         took_a_chance: false,
         took_second_plan: false,
         took_extra: false,
+        look: Look { more: 0, got: 0 },
         unpaid: 0,
         memory: std.num.min(limits.memory, MOST_MEMORY),
         other_bytes: 0,
@@ -143,7 +146,7 @@ priv fn new_runner(r: Ready, limits: Limits, stop: Option<view std.sync.Atomic<b
         shortcuts: r.shortcuts,
         wary: r.wary,
         allowed: r.allowed,
-        batches: r.shortcuts && !r.changes,
+        extras: r.shortcuts && !r.changes,
         may_miss: false,
         first_new: std.Map.new(),
         hash_key,
