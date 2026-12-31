@@ -98,7 +98,7 @@ priv fn lost(mut c: Checker, q: Asked, name: hemolith.query.Name) -> Stop {
 priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name, at: hemolith.query.Span) -> Named needs { std.sys.Clock } fails { Stop } {
     if base.is_route { return route_member(mut c, q, base, name, at)? }
     let .Row(tables) = base.kind else {
-        fail refuse(mut c, .UnknownField, at, "'${said(q, base.at)}' is ${a_type(q, base)}, so it has no '${name.text}'.")
+        fail refuse(mut c, .UnknownField, at, "${quoted(q, base.at)} is ${a_type(q, base)}, so it has no '${name.text}'.")
     }
     let is_id = name.text == "id"
     if is_id && q.may_restructure {
@@ -108,16 +108,17 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         count_tables(mut c, tables.len(), at)?
         for i in 0..tables.len() { might_name(mut c, tables[i]) }
         // It holds the table and the ID itself, so this reads as little as the ID of any other reference.
-        let node = add_over(mut c, .ThroughId(base.node), at, base.node, c.changed)
+        let gone = could_miss(mut c, base.node)
+        let node = add_over(mut c, .ThroughId(base.node), at, base.node, gone)
         return .Value(Found { node, kind: .TableAndId(tables.clone()), is_route: false, soft: .No, at })
     }
     if tables.len() != 1 && !is_id {
-        fail refuse(mut c, .Unsupported, at, "'${said(q, base.at)}' can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet. Only ${said(q, base.at)}.id works.")
+        fail refuse(mut c, .Unsupported, at, "${quoted(q, base.at)} can be a row of ${table_list(q, tables)}, so a dot can't say which fields it means yet. Only ${said(q, base.at)}.id works.")
     }
     if c.in_rule && !(c.plan.nodes[base.node.to_u64()].op is .Row(_)) {
-        fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.")
+        fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow ${quoted(q, at)}.")
     }
-    let gone = c.changed
+    let gone = could_miss(mut c, base.node)
     if is_id {
         // A reference holds the ID itself, so this reads nothing from the table it points at. After a change,
         // the row might be gone, and then it does look, but only for a login that can read that table.
@@ -146,7 +147,7 @@ priv fn member(mut c: Checker, q: Asked, base: Found, name: hemolith.query.Name,
         return .Value(Found { node, kind: type_of(f.kind), is_route: false, soft: .No, at })
     }
     if seen_way(q, t.number, name.text) is .Some(way) {
-        if c.in_rule { fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow '${said(q, at)}'.") }
+        if c.in_rule { fail refuse(mut c, .BadRule, at, "A check reads its own row and nothing else, so it can't follow ${quoted(q, at)}.") }
         return .Rows(way_back(mut c, q, base.node, way, at)?)
     }
     let hint = suggest(name.text, table_names(q, t))
@@ -304,10 +305,10 @@ priv fn example_field(q: Asked, t: Type) -> str {
 /// Refuses what only `distinct` or `group by` couldn't use.
 priv fn different(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     plain(mut c, q, f, doing)?
-    if !can_differ(f.kind) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and $doing can't use one.") }
+    if !can_differ(f.kind) { fail refuse(mut c, .TypeMismatch, f.at, "${quoted(q, f.at)} is ${a_type(q, f)}, and $doing can't use one.") }
 }
 
 priv fn sortable(mut c: Checker, q: Asked, f: Found, doing: str) fails { Stop } {
     different(mut c, q, f, doing)?
-    if f.kind is .TableAndId(_) { fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}. Nothing says which table comes first, so $doing can't use one.") }
+    if f.kind is .TableAndId(_) { fail refuse(mut c, .TypeMismatch, f.at, "${quoted(q, f.at)} is ${a_type(q, f)}. Nothing says which table comes first, so $doing can't use one.") }
 }

@@ -1,91 +1,78 @@
-// A line of the log, made straight in a buffer, has to be what it was when it was joined from many small texts.
+/// The end of the log, when some writes fail.
 namespace hemolith.server
 
-/// The line as it was made before, and the model for [[push_log_line]].
-priv fn joined_line(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
-    let time: Vec<u8> = []
-    let second = at.ns / 1_000_000_000
-    hemolith.value.push_timestamp(mut time, second * 1_000_000) ?? ()
-    // Without its Z, because the milliseconds go in between.
-    time.truncate(std.num.max(time.len(), 1u64) - 1)
-    let ms = (at.ns / 1_000_000) % 1000
-    let us = took_ns / 1000
-    let status = if o.status == 0 { "-" } else { "${o.status}" }
-    let user = match o.user { .Some(name) => " user=\"${escaped(name)}\"", .None => "" }
-    let action = if o.action.is_empty() { "" } else { " action=${o.action}" }
-    "${std.text.from_utf8_lossy(time.view_of())}.${three_digits(ms.to_u64())}Z request=$number status=$status code=${o.code} ms=${us / 1000}.${three_digits(us % 1000)} rows=${o.rows} bytes=${o.bytes}$action$user"
+/// What a disk took, and which of the next writes fail.
+priv struct LogDisk { priv said: str = "", priv fails: Vec<bool> = [], priv writes: u64 = 0 }
+
+priv layer Failing(disk: std.sync.Shared<std.sync.Mutex<LogDisk>>): std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn read_in_max(mut _into: std.bytes.Bytes, _max_bytes: u64) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(b: [u8]) fails { std.sys.IoError } {
+        let is_bad = disk.with { m => m.with { mut d =>
+            let is_bad = d.fails.get(d.writes) ?? false
+            d.writes += 1
+            if !is_bad { d.said = "${d.said}${std.text.from_utf8_lossy(b)}" }
+            is_bad
+        } }
+        if is_bad { fail std.sys.io_of(std.os.EIO, "<stderr>") }
+    }
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
 }
 
-priv fn three_digits(n: u64) -> str { "${n / 100}${n / 10 % 10}${n % 10}" }
+/// How many lines a line says are missing, if it's about that.
+priv fn missing_in(line: str) -> u64 { if line.ends_with(" lines were left out of the log, because it couldn't be written fast enough") { std.text.parse_u64(line.split(" ")[0]) ?? 0 } else { 0 } }
 
-priv fn line_of(at: std.time.Timestamp, number: u64, took_ns: u64, o: Outcome) -> str {
-    let out = std.bytes.Bytes.new()
-    push_log_line(mut out, at, number, took_ns, o)
-    out.to_str() ?? "not UTF-8"
-}
-
-/// Names, and the pieces that random ones are made of: quotes, control characters, what changes the reading direction, and plain text.
-priv const NAME_PIECES: [str; 24] = [
-    "ann", "a", " ", "\"", "\\", "\u{0}", "\u{1f}", "\u{20}", "\u{7e}", "\u{7f}", "\u{80}", "\u{9f}", "\u{a0}", "\u{61c}", "\u{200b}", "\u{200f}",
-    "\u{202e}", "\u{2028}", "\u{2060}", "\u{2070}", "\u{feff}", "é", "🚢", "\n",
-]
-
-priv fn random_name(mut state: u64) -> str {
-    let name = ""
-    // Half of them are plain. Now and then one is as long as the headers can be.
-    let kinds: u64 = if next(mut state, 2) == 0 { 2 } else { NAME_PIECES.len() }
-    let most: u64 = if next(mut state, 40) == 0 { 6000 } else { 12 }
-    for _ in 0..next(mut state, most) { name.push(NAME_PIECES[next(mut state, kinds)]) }
-    name
-}
-
-/// Moments at and around the edges of a millisecond, a second, a day, a year, a leap day and 1970, and the first and last there are.
-priv fn random_moment(mut state: u64) -> std.time.Timestamp {
-    let edges: [i64; 12] = [
-        0, 1_000_000_000, 86_400_000_000_000, -86_400_000_000_000, 1_798_761_600_000_000_000, 1_767_225_600_000_000_000, 951_782_400_000_000_000,
-        951_868_800_000_000_000, -2_208_988_800_000_000_000, 4_102_444_800_000_000_000, std.i64.MIN + 2_000_000_000, std.i64.MAX - 2_000_000_000,
-    ]
-    let near: [i64; 9] = [0, 1, -1, 999_999, 1_000_000, -1_000_000, 999_999_999, -999_999_999, 1_000_000_000]
-    if next(mut state, 3) == 0 { return std.time.Timestamp { ns: next(mut state, 2_000_000_000).to_i64() * 1_000_000_007 - 500_000_000_000_000_000 } }
-    std.time.Timestamp { ns: edges[next(mut state, 12)] + near[next(mut state, 9)] }
-}
-
-@timeout(ms: 60000)
-test "a line of the log is what it was when it was joined from small texts" (seed: u64) {
-    let state = seed * 7919 + 1
-    let hidden: u64 = 0
-    let codes = ["ok", "client_left", "saved_but_client_left", "", "a_code_from_somewhere_else_that_is_rather_long"]
-    let numbers = [0u64, 1, 9, 10, 99, 100, 999, 1_000, 1_001, 999_999, 1_000_000, 1_234_567, 60_000_000_000, std.u64.MAX]
-    for _ in 0..2000 {
-        let at = random_moment(mut state)
-        let o = Outcome {
-            status: [0u16, 200, 400, 503, 65_535][next(mut state, 5)], code: codes[next(mut state, 5)].clone(), rows: numbers[next(mut state, 14)], bytes: numbers[next(mut state, 14)],
-            user: if next(mut state, 5) == 0 { .None } else { .Some(random_name(mut state)) }, action: ["", "create_user"][next(mut state, 2)].clone(),
+test "whichever writes fail, each line is written once or counted, and nothing comes after the last one" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let (whole, gaps, late) = (0u64, 0u64, 0u64)
+    for _ in 0..200 {
+        let often = rng.below(4)
+        let disk = std.sync.Shared.new(std.sync.Mutex.new(LogDisk { fails: [rng.below(4) < often for _ in 0..40] }))
+        let end = LogEnd.new()
+        let (given, logs) = (0u64, 1 + rng.below(5))
+        for k in 0..logs {
+            let log = log_after(end)
+            for _ in 0..rng.below(4) { given += 1; say(log, "line $given") }
+            // The server's own log ends without a last line, unless something hangs.
+            let has_last = k > 0 || rng.below(2) == 0
+            let last = ""
+            if has_last {
+                // What happened in the last moment can take more than one line.
+                let lines = 1 + rng.below(3)
+                last = std.text.join(["line ${given + 1 + i}" for i in 0..lines], "\n")
+                given += lines
+                say_end(log, last)
+                for _ in 0..rng.below(3) { late += 1; say(log, "too late"); say_end(log, "too late") }
+            }
+            log.ended.store(true, .Release)
+            log.wake.release(1)
+            provide { Failing(disk), std.sys.Poll.Test, std.sys.Clock.Fixed } { write_to(Out { poll: .None }, log) }
+            end.follow(log.end)
+            end_log(move log)
+            let said = disk.with { m => m.with { mut d => d.said.clone() } }
+            let (written, missing, newest) = (0u64, 0u64, 0u64)
+            for line in said.lines() {
+                if line.is_empty() { continue }
+                let n = missing_in(line)
+                if n > 0 { missing += n; continue }
+                assert line.starts_with("line ")
+                let number = std.text.parse_u64(line[5..]) ?? 0
+                assert number > newest
+                newest = number
+                written += 1
+            }
+            let left = end.left_out.load(.Acquire)
+            std.test.assert_eq("lines", written + missing + left, given)
+            if missing > 0 { gaps += 1 }
+            if has_last && left == 0 {
+                whole += 1
+                assert said.ends_with("$last\n")
+            } else if has_last { assert !said.ends_with("$last\n") }
         }
-        let number = numbers[next(mut state, 14)]
-        let took = numbers[next(mut state, 14)]
-        let line = line_of(at, number, took, o)
-        std.test.assert_eq("at ${at.ns}", line, joined_line(at, number, took, o))
-        if line.contains("\\u{") { hidden += 1 }
+        std.sync.Shared.release_with(move disk) { move m => let _ = std.sync.Mutex.into_inner(move m) }
     }
-    assert hidden > 300 && hidden < 1500
-}
-
-test "a connection doesn't keep the memory of a long line, and one line is never left in the next" {
-    provide { std.sys.Poll.Live, std.sys.Clock.Live } {
-        let c = Conn { poll: std.sys.Poll.open()?, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new() }
-        let log = new_log()
-        write_log(log, mut c.line, 1, 0, Outcome { user: .Some(std.text.repeat("long", 5000)) })
-        write_log(log, mut c.line, 2, 0, Outcome {})
-        let kept = c.line.cap()
-        shrink(mut c)
-        let said = log.waiting.with() { mut w => std.text.from_utf8_lossy(w.text.view_of()).clone() }
-        end_log(move log)
-        let Conn { poll, line, .. } = c
-        std.sys.Poll.close(mut poll)?
-        assert kept > MOST_LINE_KEPT && line.cap() <= MOST_LINE_KEPT
-        let lines = said.split("\n")
-        assert lines.len() == 3 && lines[0].contains("request=1 ") && lines[0].ends_with("long\"")
-        assert lines[1].contains("request=2 ") && lines[1].ends_with("bytes=0") && !lines[1].contains("request=1 ")
-    }
+    // Otherwise this shows nothing.
+    assert whole > 50 && gaps > 50 && late > 50
 }

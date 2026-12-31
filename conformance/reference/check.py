@@ -16,6 +16,13 @@ from .values import (ANY_DECIMAL, BOOLEAN, FLOAT, ID, INT, MOST_DIGITS, MOST_PLA
                      read_text_as, shorten, to_float)
 
 
+MOST_LISTS = 32     # how many lists can be inside each other
+
+
+def lists_deep(type):
+    return 1 + max(map(lists_deep, type.items), default=0) if type.name == "list" else 0
+
+
 # What a request means
 
 @dataclass(frozen=True)
@@ -225,13 +232,19 @@ class Checker:
     def __init__(self, schema, params, text=""):
         self.schema, self.params, self.text = schema, params, text
         self.declarer = Declarer(schema, self)
+        from .structure import Changer      # It uses the nodes above, so it can't be read any sooner.
+        self.changer = Changer(self)
 
     def request(self, statements):
         plans = [self.statement(s) for s in statements]
+        self.changer.end_list()
         self.declarer.finish()
         return plans
 
     def statement(self, s):
+        own = self.changer.statement(s)
+        if own:
+            return own
         if isinstance(s, t.Select):
             return self.select(s)
         if isinstance(s, t.Create):
@@ -704,6 +717,8 @@ class Checker:
             if tree.how:
                 self.selected_only(order, args)
             type = Type("list", items=tuple(a.type for a in args))
+            if lists_deep(type) > MOST_LISTS:
+                raise Refused("too_deep", f"This puts lists more than {MOST_LISTS} deep, one inside another.", at)
         elif not args:
             type = INT
         else:

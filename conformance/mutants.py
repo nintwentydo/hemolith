@@ -1,7 +1,7 @@
 """Plants one mistake at a time in a copy of the reference, and shows which questions notice.
 
 python3 conformance/mutants.py                    fails if a mistake gets past every question
-python3 conformance/mutants.py --with-generator   gives those mistakes to generate.py as well
+python3 conformance/mutants.py --with-generator   gives those mistakes to generate.py or changes.py as well
 """
 import argparse
 import os
@@ -18,6 +18,7 @@ if __package__ in (None, ""):
 
 from conformance.reader import Reader  # noqa: E402
 from conformance.run import HERE, ask_all  # noqa: E402
+from conformance.structure_mutants import MISTAKES as STRUCTURE  # noqa: E402
 from conformance.targets import LATE, Program  # noqa: E402
 
 # (what the mistake is, the file, the exact text, what replaces it)
@@ -37,6 +38,10 @@ MISTAKES = [
     ("limit can't name a field", "text.py", "select from where having", "select from where limit having"),
     ("nesting goes to 129 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 129"),
     ("nesting stops at 127 levels", "text.py", "MOST_LEVELS = 128", "MOST_LEVELS = 127"),
+    ("lists go 33 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 33 "),
+    ("lists stop at 31 deep", "check.py", "MOST_LISTS = 32 ", "MOST_LISTS = 31 "),
+    ("only the first thing in a list can make it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "max(map(lists_deep, type.items[:1]), default=0)"),
+    ("every thing in a list makes it deeper", "check.py", "max(map(lists_deep, type.items), default=0)", "sum(map(lists_deep, type.items))"),
     ("a long sum is one level", "text.py", "found = max(found, depth(value)) + 1\n            return found", "found = max(found, depth(value))\n            return found + 1"),
     ("each and is a level", "text.py", "            inside = tree.parts\n", "            return len(tree.parts) + max(map(depth, tree.parts))\n"),
     ("a dot can follow anything", "text.py", "            if not (isinstance(value, (Name, Dot)) or isinstance(value, Call) and value.name == \"one\"):", "            if False:"),
@@ -76,11 +81,11 @@ MISTAKES = [
     ("an option can be there twice", "text.py", "if token.word in seen:", 'if token.word in seen and token.word == "check":'),
     ("any field can have a delete rule", "text.py", 'if type != "references" and (delete or', "if type != \"references\" and ("),
     ("any field can have a way back", "text.py", '(delete or token.word == "inverse")', "delete"),
-    ("an end of a two-way link can have a way back", "schema.py", "if ends.both_ways and f.inverse and", "if False and"),
-    ("only the first end can't have a way back", "schema.py", "f.name in (ends.a, ends.b)", "f.name == ends.a"),
-    ("only the second end can't have a way back", "schema.py", "f.name in (ends.a, ends.b)", "f.name == ends.b"),
-    ("no end can have a way back, even one way", "schema.py", "if ends.both_ways and f.inverse and", "if f.inverse and"),
-    ("no field beside a two-way link can have a way back", "schema.py", "f.inverse and f.name in (ends.a, ends.b)", "f.inverse"),
+    ("an end of a two-way link can have a way back", "schema.py", 'if ends.both_ways and f.back:', 'if False:'),
+    ("only the first end can't have a way back", "schema.py", 'if ends.both_ways and f.back:', 'if ends.both_ways and f.back and name == ends.a:'),
+    ("only the second end can't have a way back", "schema.py", 'if ends.both_ways and f.back:', 'if ends.both_ways and f.back and name == ends.b:'),
+    ("no end can have a way back, even one way", "schema.py", 'if ends.both_ways and f.back:', 'if f.back:'),
+    ("no field beside a two-way link can have a way back", "schema.py", 'if ends.both_ways and f.back:', 'if ends.both_ways and any(x.back for x in table.fields.values()):'),
     ("a float too small to hold becomes 0", "values.py", "if value and not nearest:", "if False:"),
     ("any float that comes to 0 is too small", "values.py", "if value and not nearest:", "if not nearest:"),
     ("a small average becomes 0", "evaluate.py", "        return to_float(whole, at)", "        return whole.numerator / whole.denominator + 0.0 if abs(whole) < 1 else to_float(whole, at)"),
@@ -93,13 +98,13 @@ MISTAKES = [
     ("create index forgets the rows", "database.py", "self.rows.setdefault(name, {})", "self.rows[name] = {}"),
     ("two indexes can share a name", "schema.py", "if new.name and any(", "if False and any("),
     ("two tables can each have an index with one name", "schema.py", "for t in self.schema.tables.values() for i in t.indexes]", "for t in [table] for i in t.indexes]"),
-    ("the same index can be made twice", "schema.py", "if any(fields == new.fields", "if any(False"),
-    ("indexes on the same fields in another order clash", "schema.py", "if any(fields == new.fields", "if any(set(fields) == set(new.fields)"),
+    ("the same index can be made twice", "schema.py", 'if index in found:', 'if False:'),
+    ("indexes on the same fields in another order clash", "schema.py", 'if index in found:', 'if any(set(index[0]) == set(other[0]) for other in found):'),
     ("an index can go inside create table", "text.py", 'self.fail("An index goes on its own, as in create index on Order (customer).")', "self.take()\n                self.names()"),
     ("a unique rule can be there twice", "schema.py", "if any(set(names) == set(other)", "if any(False"),
     ("a unique rule in another order is another rule", "schema.py", "if any(set(names) == set(other)", "if any(tuple(names) == other"),
-    ("a check can be there twice", "schema.py", "if any(rule[0] == other for", "if any(False for"),
-    ("a check with other spacing is another check", "schema.py", "if any(rule[0] == other for other, _ in", "if any(rule[1] == other for _, other in"),
+    ("a check can be there twice", "structure.py", 'if any(same_check(check, other) for other in table.checks[:n]):', 'if False:'),
+    ("a check with other spacing is another check", "structure.py", 'if any(same_check(check, other) for other in table.checks[:n]):', 'if any(check[1] == other[1] for other in table.checks[:n]):'),
     ("a rule can use id", "schema.py", '            if name == "id":\n                raise Refused("bad_rule", f"{what}', '            if name == "id":\n                continue\n                raise Refused("bad_rule", f"{what}'),
     ("a choice has 255 letters, not bytes", "schema.py", "len(name.encode())", "len(name)"),
     ("a choice has 254 bytes", "schema.py", "MOST_CHOICE = 255", "MOST_CHOICE = 254"),
@@ -149,8 +154,8 @@ MISTAKES = [
     ("an end can be optional", "schema.py", 'f.type.name != "row" or f.optional or len', 'f.type.name != "row" or len'),
     ("a two-way link can join two tables", "schema.py", "if ends.both_ways and a != b:", "if False:"),
     ("unique beside a field does nothing", "schema.py", "            if f.unique:\n", "            if False:\n"),
-    ("a way back can hide a field", "schema.py", 'name == "id" or name in table.fields or name in table.ways', "name in table.ways"),
-    ("JSON can be unique", "schema.py", 'if type.name not in SORTABLE | {"row"}:', "if False:"),
+    ("a way back can hide a field", "schema.py", 'name == "id" or name in table.fields or name in table.ways', 'name in table.ways'),
+    ("JSON can be unique", "schema.py", 'if table.fields[name].type.name not in SORTABLE | {"row"}:', 'if False:'),
     # Names and types
     ("an outer alias beats an own field", "check.py", "if scope.row and tree.name in self.names(scope.row, scope.fields, tree.at):\n            return",
      "if scope.row and tree.name in self.names(scope.row, scope.fields, tree.at) and not (scope.outer and scope.outer.alias == tree.name):\n            return"),
@@ -417,7 +422,7 @@ MISTAKES = [
      "        if node.how or len(node.args) > 1:\n            frames = self.different(frames)\n        if node.order:"),
     ("an ID can have any variant", "values.py", "[89ab]", "[0-9a-f]"),
     ("a unique rule can name a field twice", "schema.py", "if len(set(names)) < len(names):", "if False:"),
-    ("a table can name its ends twice", "schema.py", "if len(new.ends) > 1:", "if False:"),
+    ("a table can name its ends twice", "schema.py", '        if table.ends:\n            raise', '        if False:\n            raise'),
     ("a list can be tested for null", "check.py", 'if value.type.name in ("list", "route"):', 'if value.type.name == "route":'),
     ("spaces around a number in text are ignored", "check.py", "        whole = read_int(node.value)\n        if whole is not None:\n            return replace(node, type=INT",
      "        node = replace(node, value=node.value.strip())\n        whole = read_int(node.value)\n        if whole is not None:\n            return replace(node, type=INT"),
@@ -431,12 +436,12 @@ MISTAKES = [
     ("an index is gone after its request", "database.py", "        self.state = state\n        return answer, changed",
      "        for table in state.schema.tables.values():\n            table.indexes.clear()\n        self.state = state\n        return answer, changed"),
     ("index names ignore case", "schema.py", "if new.name and any(name == new.name for", 'if new.name and any((name or "").lower() == new.name.lower() for'),
-    ("an index's fields ignore case", "schema.py", "if any(fields == new.fields for", 'if any(",".join(fields).lower() == ",".join(new.fields).lower() for'),
-    ("an index can't use a reference", "schema.py", 'if type.name not in SORTABLE | {"row"}:', 'if type.name not in SORTABLE | ({"row"} if what == "A unique rule" else set()):'),
+    ("an index's fields ignore case", "schema.py", 'if index in found:', 'if any(",".join(index[0]).lower() == ",".join(other[0]).lower() for other in found):'),
+    ("an index can't use a reference", "schema.py", 'not in SORTABLE | {"row"}:', 'not in SORTABLE | ({"row"} if what == "A unique rule" else set()):'),
     ("only the last check after a comma counts", "schema.py", "for c in f.checks] + list(new.checks):", "for c in f.checks] + list(new.checks)[-1:]:"),
     ("only the first check after a comma counts", "schema.py", "for c in f.checks] + list(new.checks):", "for c in f.checks] + list(new.checks)[:1]:"),
-    ("a check is only compared with the one before it", "schema.py", "for other, _ in table.checks):", "for other, _ in table.checks[-1:]):"),
-    ("a unique rule is only compared with the one before it", "schema.py", "for other in table.uniques):", "for other in table.uniques[-1:]):"),
+    ("a check is only compared with the one before it", "structure.py", 'for other in table.checks[:n]):', 'for other in table.checks[max(0, n - 1):n]):'),
+    ("a unique rule is only compared with the one before it", "schema.py", 'for other in found):\n                raise Refused("bad_rule", f"{table.name} has unique', 'for other in found[-1:]):\n                raise Refused("bad_rule", f"{table.name} has unique'),
     ("brackets at the start of a sum count", "text.py", "    if isinstance(first, Arithmetic) and (first.rest[0][0]", "    if False and (first.rest[0][0]"),
     ("brackets are taken off across * and +", "text.py", 'if isinstance(first, Arithmetic) and (first.rest[0][0] in "+-") == (rest[0][0] in "+-"):', "if isinstance(first, Arithmetic):"),
     ("brackets inside a run of and count", "text.py", "(p.parts if isinstance(p, Logic) and p.word == word else (p,))", "(p,)"),
@@ -456,7 +461,7 @@ MISTAKES = [
     ("a heading can stand in inside a total", "check.py", 'inner = replace(scope, headings=None, totals="A total can\'t', 'inner = replace(scope, totals="A total can\'t'),
     ("JSON can't hold 0 with a huge power", "values.py", 'same = not re.search("[1-9]", re.split("[eE]", digits)[0])', "same = False"),
     ("JSON turns a tiny number into 0", "values.py", 'same = not re.search("[1-9]", re.split("[eE]", digits)[0])', "same = value == 0"),
-    ("brackets never make another check", "schema.py", "if any(rule[0] == other for other, _ in", 'if any(rule[1].translate({40: "", 41: "", 32: ""}) == other.translate({40: "", 41: "", 32: ""}) for _, other in'),
+    ("brackets never make another check", "structure.py", 'if any(same_check(check, other) for other in table.checks[:n]):', 'if any(check[1].translate({40: "", 41: "", 32: ""}) == other[1].translate({40: "", 41: "", 32: ""}) for other in table.checks[:n]):'),
     ("an option in capitals can be there twice", "text.py", "if token.word in seen:", "if token.text in seen:"),
     ("set null has to come after optional", "text.py", 'seen["on"], seen["on_at"] = self.delete_rule(), token.at',
      'seen["on"], seen["on_at"] = self.delete_rule(), token.at\n                if seen["on"] == "set null" and "optional" not in seen:\n                    self.fail("Mark it optional first.")'),
@@ -583,6 +588,7 @@ MISTAKES = [
      '        if value is None or isinstance(value, dict) and set(value) == {"table", "id"} and value["id"] is None:\n            return Value(NULL, at'),
     ("a parameter keeps its capitals", "check.py", 'Ref(table, read_text_as(said["id"], ID, at))', 'Ref(table, said["id"] if read_text_as(said["id"], ID, at) else "")'),
     ("an ID can be read before one of its tables is made", "check.py", "                for table in type.tables:\n                    self.table(table, tree.at)\n", ""),
+    *STRUCTURE,
 ]
 
 # Reads and lists that do two of their steps in the wrong order. Each mistake swaps the usual code for STAGES, which does the
@@ -737,13 +743,16 @@ def try_mistake(mistake, questions, options):
             return f"the reference can't do anything with it in: {broken}", []
         caught = [q.title if q else "after the last question" for q in noticing(questions, command, options.timeout)]
         if not caught and options.with_generator:
-            found = subprocess.run([sys.executable, HERE / "generate.py", "--reference", folder, "--against", options.against, "--keep",
-                                    "--count", str(options.count), "--quiet"], capture_output=True, text=True)
+            # SQLite can't change a table's structure, so there the broken copy is compared with the real one.
+            tool, against = ("changes.py" if mistake in STRUCTURE else "generate.py"), ["--reference", folder, "--against", options.against, "--keep"]
+            if mistake in STRUCTURE and options.against == "sqlite":
+                against = ["--against", command]
+            found = subprocess.run([sys.executable, HERE / tool, *against, "--count", str(options.count), "--quiet"], capture_output=True, text=True)
             # Python also ends with 1 when it crashes, so only a difference that's spelled out counts.
             if found.returncode == 1 and found.stdout.startswith("Found: "):
-                caught = [f"generate.py: {found.stdout[7:].splitlines()[0][:150]}"]
+                caught = [f"{tool}: {found.stdout[7:].splitlines()[0][:150]}"]
             elif found.returncode:
-                return f"generate.py broke with exit code {found.returncode}: {found.stderr[-500:]}", []
+                return f"{tool} broke with exit code {found.returncode}: {found.stderr[-500:]}", []
     return None, caught
 
 
@@ -751,7 +760,7 @@ def main(args=None):
     parser = argparse.ArgumentParser(description="Plant mistakes in the reference and see which questions notice.")
     parser.add_argument("--only", metavar="TEXT", help="only mistakes with this in their name")
     parser.add_argument("--folder", default=HERE, help="where questions/ and data/ are")
-    parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss")
+    parser.add_argument("--with-generator", action="store_true", help="also try generate.py on what the questions miss, or changes.py if it's about changing a structure")
     parser.add_argument("--against", default="sqlite", choices=["sqlite", "postgres"], help="what generate.py compares with")
     parser.add_argument("--count", type=int, default=500, help="how many cases generate.py makes for each mistake")
     parser.add_argument("--timeout", type=float, default=10, help="seconds to wait for each reply")

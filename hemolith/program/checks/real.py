@@ -1,5 +1,6 @@
 """The real server, for the checks in this folder. The client comes from the server's own checks."""
 
+import http.client
 import os
 import random
 import re
@@ -19,13 +20,32 @@ sys.path.insert(0, str(WORKSPACE / "hemolith/server/checks"))
 import plug as plug_c  # noqa: E402
 from client import Client, Incomplete, Refused  # noqa: E402  (this is where they live)
 
-__all__ = ["Client", "Incomplete", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
+__all__ = ["BadEnd", "Client", "Incomplete", "NOT_CLOSED", "Refused", "Real", "TROUBLE", "build", "uuid7", "WORKSPACE"]
 
 # How the server's log says that something's wrong with a database, before what it is.
 TROUBLE = re.compile(r"^Upkeep failed( \(and \d+ more since the last line\))?: ")
+# How the last line begins if a database couldn't be closed properly.
+NOT_CLOSED = "Not closed properly after trouble with the disk: "
 # Lines the server writes when nothing is wrong. Anything else is worth a look. On a machine this busy with checks, the log can fall
 # behind, and then it says how much is missing.
 USUAL = re.compile(r"^(\d+ lines were left out of the log, because it couldn't be written fast enough|Listening on .*|Stopping|Stopped|Held: .*|\d{4}-\d\d-\d\dT\S+ request=.*|)$")
+# What a disk loses here comes from a pretend one, so these folders can be in memory. Hemolith only makes a database there if it's told to,
+# and then it warns.
+ANY_DISK = "allow_unproven_disk=1"
+UNTESTED = re.compile(r"^Warning: The folder .*, where Hemolith hasn't been tested\.")
+TESTED = {"ext2/ext3", "xfs"}   # as `stat` calls them. The first is ext4 too.
+
+
+def kind_of(folder):
+    """What file system a folder is on, as `stat` calls it."""
+    return subprocess.run(["stat", "--file-system", "--format=%T", folder], capture_output=True, text=True).stdout.strip()
+
+
+def need_tested_disk():
+    """For a check that runs a page's own commands. Those don't say `allow_unproven_disk`, so they only make a database where people would."""
+    folder = os.environ.get("CHECK_FOLDER") or tempfile.gettempdir()
+    if kind_of(folder) not in TESTED:
+        raise SystemExit(f"{folder} is on {kind_of(folder)}, and there the page's own commands refuse to make a database. Set CHECK_FOLDER to a folder on ext4 or XFS.")
 
 
 def uuid7(ms=None):
@@ -69,8 +89,15 @@ def build(source=WORKSPACE, into=None, entry="hemolith.program.main"):
     return into
 
 
+class BadEnd(Exception):
+    """A server's log doesn't end the way it always should."""
+
+
 class Real:
     """A server with a folder of its own, that can be stopped, killed and started again. Use it in a `with`."""
+
+    # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
+    pipe, is_stuck = None, False
 
     def __init__(self, program, databases=("shop",), plug=False, slow=None, there=None, pretend_mb=None, disk_mb=None, **settings):
         """`there` is a folder that a server has been set up in already, as (the folder it's in, everyone's passwords).
@@ -82,10 +109,9 @@ class Real:
         self.data, self.process, self.starts = self.folder / "data", None, 0
         # With this, a kill can also take away what wasn't flushed, and `fail_flush` works. See plug.c.
         self.plug, self.sectors_lost = plug_c.build(self.folder) if plug or slow else None, 0
+        self.saves, self.badly_closed = {}, 0  # `badly_closed` is how often a stop said that it couldn't close a database properly
         self.slow = slow  # such as (2000, "databases/"), and then each flush in there takes 2 seconds longer
         self.env, self.is_mine, self.pretend_mb, self.disk_mb = {}, not there, pretend_mb, disk_mb
-        # Set `pipe` before a start, and what the server says comes through a pipe. Nobody reads it any more once `is_stuck` is set.
-        self.pipe, self.is_stuck = None, False
         if there:
             self.passwords = dict(there[1])
             return
@@ -95,6 +121,8 @@ class Real:
             self.command("create-database", self.data, name)
 
     def command(self, *words, works=True):
+        if words[0] in ("setup", "create-database") and len(words) == 3:
+            words += (ANY_DISK,)
         ran = subprocess.run([self.program, *map(str, words)], capture_output=True, text=True, timeout=60)
         if works and ran.returncode:
             raise SystemExit(f"hemolith {' '.join(map(str, words))} failed: {ran.stderr}")
@@ -103,6 +131,7 @@ class Real:
     def begin(self):
         """Starts the process, and doesn't wait for it."""
         self.starts += 1
+        self.saves = {}
         self.log_path = self.folder / f"log{self.starts}"
         env = dict(self.env)
         if self.slow:
@@ -123,7 +152,7 @@ class Real:
                 before = ["unshare", "--map-root-user", "--mount", "sh", "-c", f'mkdir -p "$0.disk" && mount -t tmpfs -o size={self.disk_mb}m none "$0.disk" && cp -a "$0/." "$0.disk" && mount --bind "$0.disk" "$0" && exec "$@"', str(self.data)]
             # If this script is killed, its server goes too. Only the server gets these variables, because `setpriv` can't run with the plug.
             self.process = subprocess.Popen([*before, "setpriv", "--pdeathsig", "KILL", "env", *(f"{k}={v}" for k, v in env.items()), self.program, "serve", self.data, "port=0",
-                                             *(f"{k}={v}" for k, v in self.settings.items())], stdout=out, stderr=out)
+                                             *(f"{k}={v}" for k, v in {"allow_unproven_disk": 1, **self.settings}.items() if v is not None)], stdout=out, stderr=out)
             if out is not log:
                 os.close(out)
 
@@ -132,14 +161,34 @@ class Real:
             while not self.is_stuck and (got := os.read(pipe, 4096)):
                 log.write(got)
 
-    def start(self, timeout=60):
+    def start(self, timeout=60, waits=True):
+        """The server waits five seconds for its databases, and then it listens without the ones that aren't open yet. That's only for a disk
+        that doesn't answer, but a very busy machine can be as slow. So this waits for them too, unless `waits` is False."""
+        began = time.monotonic()
         self.begin()
-        until = time.monotonic() + timeout
-        while time.monotonic() < until and self.process.poll() is None:
+        while time.monotonic() < began + timeout and self.process.poll() is None:
             if self.find_port():
+                while waits and time.monotonic() - began > 4.5 and self.is_opening() and time.monotonic() < began + timeout:
+                    time.sleep(0.05)
                 return self
             time.sleep(0.005)
         raise SystemExit(f"The server didn't start:\n{self.log()}")
+
+    def is_opening(self):
+        """Whether some database isn't open yet, as far as ann can tell."""
+        c = self.client()
+        try:
+            for name in c.manage("list_databases")["databases"]:
+                try:
+                    c.ask("select 1 as one", database=name)
+                except Refused as e:
+                    if "is being opened" in e.error["message"]:
+                        return True
+        except (Refused, ConnectionError, Incomplete, http.client.HTTPException):
+            pass  # The check itself finds out what's wrong.
+        finally:
+            c.close()
+        return False
 
     def find_port(self):
         found = re.search(r"^Listening on .*:(\d+)$", self.log(), re.M)
@@ -148,7 +197,60 @@ class Real:
 
     def stop(self, how=signal.SIGTERM, timeout=60):
         self.process.send_signal(how)
-        return self.process.wait(timeout)
+        code = self.process.wait(timeout)
+        # People and scripts tell from the last line how it ended. With a pipe, this could still be reading.
+        if how == signal.SIGTERM and code == 0 and self.pipe is None and self.log().split("\n")[-2:] != ["Stopped", ""]:
+            raise BadEnd(f"it ended with 0, and the last line of its log isn't 'Stopped': {self.log()[-700:]}")
+        return code
+
+    def journal_size(self):
+        """How far the plug's journal has got. Take it before a save, for `saved`."""
+        return (self.folder / "journal").stat().st_size if self.plug else 0
+
+    def saved(self, folder, began):
+        """A save was answered that began when the journal was this long. So the database in this folder was open then, or opened later."""
+        self.saves.setdefault(folder, []).append(began)
+
+    def wait_for_save(self, folder, seconds=8):
+        """Waits until this database has saved something since its disk failed. False if it never failed, or doesn't get that far in time."""
+        until = time.monotonic() + seconds
+        while time.monotonic() < until:
+            failed = plug_c.failed_flushes(self.folder / "journal")
+            where = [at for path, (at, _) in failed.items() if os.path.relpath(path, self.data) == folder]
+            if not where or max(self.saves.get(folder, ()), default=0) > where[0]:
+                return bool(where)
+            time.sleep(0.1)
+        return False
+
+    def stop_after_trouble(self, lasting):
+        """Stops it the normal way when flushes may have failed. Gives what's wrong with how it ended, or None.
+
+        It has to end with 0, or with 1 and a last line that names each database that couldn't be closed properly. The plug knows which ones
+        those can be. `lasting` are the folders of the databases that are there all the time."""
+        code, log = self.stop(), self.log()
+        if not log.endswith("\n"):
+            return f"it ended with {code}, and its log ends in the middle of a line: {log[-700:]}"
+        lines = log.split("\n")[:-1]
+        said = [line for line in lines if not line.startswith("plug: failed a flush")]
+        last, before, named = said[-1] if said else "", said[:-1], set()
+        ended = f"it ended with {code}: {self.log()[-700:]}"
+        if code == 1 and last.startswith(NOT_CLOSED):
+            named = set(last[len(NOT_CLOSED):].partition(". ")[0].split(", "))
+        elif code != 0 or last != "Stopped":
+            return ended
+        if any(line == "Stopped" or line.startswith(NOT_CLOSED) for line in before):
+            return f"it said something after the last line, and {ended}"
+        failed = {os.path.relpath(folder, self.data): how for folder, how in plug_c.failed_flushes(self.folder / "journal").items()} if self.plug else {}
+        for folder in sorted(named):
+            if folder not in failed:
+                return f"its last line names {folder}, where no flush failed, and {ended}"
+            if max(self.saves.get(folder, ()), default=0) > failed[folder][0]:
+                return f"its last line names {folder}, which has saved something since its disk failed, and {ended}"
+        for folder, (_, has_worked) in sorted(failed.items()):
+            if folder in lasting and folder not in named and not has_worked:
+                return f"{folder} hadn't been opened again after its disk failed, nobody heard of it, and {ended}"
+        self.badly_closed += bool(named)
+        return None
 
     def pull_plug(self, rng):
         """Ends it as a power cut would: at once, and with any part of what it hadn't flushed gone."""
@@ -174,7 +276,9 @@ class Real:
 
     def odd_lines(self):
         """What the server said that it doesn't say on a good day."""
-        return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line)]
+        # With `disk_mb`, only the server sees what it's really on.
+        warns = self.disk_mb is not None or kind_of(self.data) not in TESTED
+        return [line for line in self.log().split("\n")[:-1] if not USUAL.match(line) and not (warns and UNTESTED.match(line))]
 
     def alive(self):
         return self.process.poll() is None

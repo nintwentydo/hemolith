@@ -16,6 +16,8 @@ pub enum Action { Read, Add, Change, Delete, Structure }
 pub struct Ready {
     priv plan: Plan,
     priv steps: Vec<Step>,
+    /// How to run some of the steps if no reference points at a missing row by then. They're in order. See [[planned]].
+    priv quicker: Vec<Quicker>,
     priv needs: Vec<Need>,
     /// Tables that a refusal could be about once it runs.
     priv named: Vec<u32>,
@@ -34,6 +36,21 @@ pub struct Ready {
     priv levels: u64,
     /// Whether anything in it needs a set, for `distinct` or groups.
     priv has_sets: bool,
+}
+
+/// Another way to run step number `at`.
+priv struct Quicker { priv at: u64, priv step: Step }
+
+/// How to run step `i`.
+priv fn step_at(ready: Ready, i: u64, may_miss: bool) -> view Step from { ready } {
+    if !may_miss { if quicker_for(ready, i) is .Some(j) { return ready.quicker[j].step } }
+    ready.steps[i]
+}
+
+/// Where the other way to run step `i` is in `quicker`, if it has one.
+priv fn quicker_for(ready: Ready, i: u64) -> Option<u64> {
+    let j = ready.quicker[..].partition_point { x => x.at < i }
+    if j < ready.quicker.len() && ready.quicker[j].at == i { .Some(j) } else { .None }
 }
 
 /// Checks a request before anything runs, and makes sure that the login behind it may do all of it.
@@ -91,7 +108,7 @@ priv fn check_as(request: hemolith.query.Request, text: [u8], known: view Struct
     let c = new_checker(shortcuts, cutoff)
     let hidden = hidden_tables(known.schema, may_restructure, may, mut c.readable)
     let result = try statements(mut c, Asked { request, text, everything: known.schema, hidden, may_restructure, params, now })
-    effort += MOST_EFFORT - c.effort_left
+    effort += MOST_EFFORT - c.effort_left + (SECOND_EFFORT - c.second_left)
     let ready = make_ready(move c, move result, known, shortcuts)?
     let seen: Vec<Need> = [n for n in ready.needs if !has_number(hidden, n.table)]
     if first_refused(seen, may) is .Some(need) { fail not_allowed(need, ready.schema()) }
@@ -110,9 +127,10 @@ priv fn allowed(move ready: Ready, may: Need -> bool) -> Ready {
     move r
 }
 
-priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemolith.schema.Schema>), Stop>, known: view Structure, shortcuts: bool) -> Ready from { known } fails { Error } {
+priv fn make_ready(move c: Checker, move result: Result<Statements, Stop>, known: view Structure, shortcuts: bool) -> Ready from { known } fails { Error } {
     match move result {
-        .Ok((steps, next)) => {
+        .Ok(all) => {
+            let Statements { steps, quicker, next } = move all
             let changes = false
             for i in 0..steps.len() { if !(steps[i] is .Read(_)) { changes = true } }
             let Checker { plan, needs, named, .. } = move c
@@ -120,7 +138,7 @@ priv fn make_ready(move c: Checker, move result: Result<(Vec<Step>, Option<hemol
             let levels: u64 = 1
             for i in 0..plan.loops.len() { levels = std.num.max(levels, plan.loops[i].level.to_u64() + 1) }
             let has_sets = uses_sets(plan, steps)
-            Ready { plan, steps, needs, named, unseen: [], hidden: [], known, next, changes, shortcuts, wary: false, allowed: .Both, levels, has_sets }
+            Ready { plan, steps, quicker, needs, named, unseen: [], hidden: [], known, next, changes, shortcuts, wary: false, allowed: .Both, levels, has_sets }
         },
         .Err(_) => {
             let Checker { problem, .. } = move c
@@ -136,17 +154,24 @@ priv fn uses_sets(p: Plan, steps: Vec<Step>) -> bool {
     false
 }
 
-priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.schema.Schema>) needs { std.sys.Clock } fails { Stop } {
+/// Every step, and the structure that the request ends with if it changes that.
+priv struct Statements {
+    priv steps: Vec<Step>,
+    priv quicker: Vec<Quicker>,
+    priv next: Option<hemolith.schema.Schema>,
+}
+
+priv fn statements(mut c: Checker, given: Asked) -> Statements needs { std.sys.Clock } fails { Stop } {
     let request = given.request
     let steps: Vec<Step> = []
+    let quicker: Vec<Quicker> = []
     let next: Option<hemolith.schema.Schema> = .None
     // The numbers of tables that something points at, and a later statement makes. They go up, as in `hidden`.
     let expected: Vec<u32> = []
     let at: u64 = 0
     while at < request.statements.len() {
         look(mut c, LOOK_PER_EXPRESSION)?
-        c.levels.clear()
-        c.totals = .Fine
+        start_statement(mut c)
         let newer: Option<hemolith.schema.Schema> = .None
         {
             let latest: view hemolith.schema.Schema = if next is .Some(made) { made } else { given.everything }
@@ -162,7 +187,9 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
                 steps.push(.Structure(move step))
                 at = end
             } else {
-                steps.push(statement(mut c, q, request.statements[at])?)
+                let (step, other) = planned(mut c, q, request.statements[at], next.is_none())?
+                if move other is .Some(x) { quicker.push(Quicker { at: steps.len(), step: move x }) }
+                steps.push(move step)
                 at += 1
             }
         }
@@ -174,7 +201,44 @@ priv fn statements(mut c: Checker, given: Asked) -> (Vec<Step>, Option<hemolith.
     // A later statement makes each of them, so there can't be one left. If there were, nothing could be asked of the
     // structure once it's saved. See [[look_up]].
     if !expected.is_empty() { fail refuse(mut c, .Unsupported, NOWHERE, "This request points at a table that it never makes.") }
-    (steps, next)
+    Statements { steps, quicker, next }
+}
+
+/// Forgets where the last statement was. A second plan can be given up anywhere, and then nothing has tidied up after it.
+priv fn start_statement(mut c: Checker) {
+    c.levels.clear()
+    c.totals = .Fine
+    c.headings.clear()
+    c.sees_headings = false
+    c.leads = 0
+    c.lost_shortcut = false
+}
+
+/// Plans a statement. If an earlier one changes something, a reference could point at a missing row by the time this runs. Reading through one is
+/// refused, so this can't leave out a row that would have been. That means looking at every row of a table, when all but a few could be skipped.
+///
+/// But hardly any request does leave one. So if that costs this statement a shortcut, it gets a second plan, for when every row is there. Which
+/// of the two it is, only the rows can say: see [[Runner.may_miss]].
+priv fn planned(mut c: Checker, q: Asked, s: hemolith.query.Statement, same_structure: bool) -> (Step, Option<Step>) needs { std.sys.Clock } fails { Stop } {
+    let step = statement(mut c, q, s)?
+    // After a change to the structure, no step counts on every row being there.
+    if !c.lost_shortcut || !c.shortcuts || !same_structure || c.second_left == 0 { return (move step, .None) }
+    start_statement(mut c)
+    c.may_miss = false
+    let left = std.mem.replace(mut c.effort_left, c.second_left)
+    let other = try statement(mut c, q, s)
+    c.second_left = std.mem.replace(mut c.effort_left, left)
+    c.may_miss = true
+    match move other {
+        .Ok(x) => (move step, .Some(move x)),
+        .Err(e) => {
+            if c.problem is .Some(why) { if why.kind is .TimeLimit | .Stopped { fail e } }
+            // It takes too much to plan, so the rest of the request does without.
+            c.problem = .None
+            c.second_left = 0
+            (move step, .None)
+        },
+    }
 }
 
 priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step needs { std.sys.Clock } fails { Stop } {
@@ -182,17 +246,17 @@ priv fn statement(mut c: Checker, q: Asked, s: hemolith.query.Statement) -> Step
         .Select(found) => .Read(select(mut c, q, found)?),
         .Insert { table, sets } => {
             let step = insert(mut c, q, table, sets)?
-            c.changed = true
+            c.may_miss = true
             .Insert(move step)
         },
         .Update { one, table, sets, filter } => {
             let step = update(mut c, q, one, table, sets, filter)?
-            c.changed = true
+            c.may_miss = true
             .Update(move step)
         },
         .Delete { one, table, filter } => {
             let step = delete(mut c, q, one, table, filter)?
-            c.changed = true
+            c.may_miss = true
             .Delete(move step)
         },
         _ => fail refuse(mut c, .Unsupported, NOWHERE, "That can't be run here."),

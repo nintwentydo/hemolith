@@ -12,13 +12,13 @@ priv layer OneBadRead(count: std.sync.Atomic<u64>, fails_at: u64): std.sys.Fs ne
 
 priv fn small_options() -> hemolith.tables.Options {
     hemolith.tables.Options { store: hemolith.store.Options {
-        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144,
+        cache_bytes: 4_194_304, sessions: 8, write_bytes: 2_097_152, step: 65_536, kept_back: 32_768, log_limit: 262_144, slot_gap: 1,
         log: hemolith.log.Options { first_size: 65_536, step: 32_768, kept_back: 8192, pending_limit: 65_536 },
     } }
 }
 
 /// Opens and closes a database. Gives the error if it can't be opened.
-priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
+priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } {
     match move (try hemolith.tables.open("/db", options)) {
         .Ok(db) => { db.close(); .None },
         .Err(e) => .Some(e),
@@ -26,11 +26,11 @@ priv fn open_once(options: hemolith.tables.Options) -> Option<hemolith.tables.Er
 }
 
 priv fn open_with_bad_read(options: hemolith.tables.Options, count: std.sync.Atomic<u64>, fails_at: u64) -> Option<hemolith.tables.Error> needs { std.sys.Fs, std.sys.Random } {
-    provide { OneBadRead(count, fails_at) } { open_once(options) }
+    provide { OneBadRead(count, fails_at), hemolith.direct.Disk.Plain } { open_once(options) }
 }
 
 test "opening: a read that fails once is always worth another try" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let options = small_options()
         hemolith.tables.create("/db", options)?
         let given_up: Vec<str> = []
@@ -60,9 +60,36 @@ priv fn damage(path: str, from: u64) needs { std.sys.Fs } fails { std.sys.IoErro
     let _ = std.sys.Fs.write_at(file, from, [0xa5u8; 65_536])?
 }
 
+/// `Random.Fixed` gives the same bytes each time it's asked, and then every database would have the same ID.
+priv layer NewEachTime(asked: std.sync.Atomic<u64>): std.sys.Random {
+    fn bytes(n: u64) -> Vec<u8> fails { std.os.Errno } { std.rand.stream_bytes(asked.fetch_add(1, .Relaxed), n) }
+}
+
+test "opening: a data file that was copied here from another database is refused, and the others carry on" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
+        let options = Options { database: small_options() }
+        set_up("/s", options)?
+        {
+            let e = open("/s", options)?
+            defer e.close()
+            for name in ["shop", "other"] { e.create_database(name)? }
+        }
+        let own = std.sys.Fs.read("/s/databases/1/data")?
+        std.sys.Fs.write("/s/databases/1/data", std.sys.Fs.read("/s/databases/2/data")?)?
+        for is_back in [false, false, true] {
+            if is_back { std.sys.Fs.write("/s/databases/1/data", own)? }
+            let e = open("/s", options)?
+            defer e.close()
+            for (name, why) in e.databases() {
+                if name == "shop" && !is_back { assert (why ?? "").contains("from another database") } else { assert why == .None }
+            }
+        }
+    }
+}
+
 /// Real damage never gets better, so nobody may think that waiting helps.
 test "opening: damage isn't worth another try" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let options = small_options()
         let refused: Vec<str> = []
         for name in ["data", "log0"] {

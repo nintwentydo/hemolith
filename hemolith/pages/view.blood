@@ -60,6 +60,22 @@ pub fn PageView.u8(p: PageView, at: u64) -> Option<u8> {
     .Some((n >> ((at & 7) << 3)).to_u8())
 }
 
+/// Copies words 0 to 511 of the page into the same words of `into`, or words 512 to 1023 if `second`. `into` is a whole
+/// page too, and shares no words with this one.
+///
+/// Each word is copied whole, but the copy isn't safe from other threads. If one of them may be writing the page, the
+/// copy can be part old and part new. So check afterwards that the page didn't change, before you trust the copy. If one
+/// of them can read `into`, it can see part of the copy. So don't let anyone find `into` until both halves are there.
+@inline(always)
+pub fn PageView.copy_half(p: PageView, second: bool, into: [std.sync.Atomic<u64>]) {
+    let half = WORDS / 2
+    let start = if second { half } else { 0 }
+    // Cut to size first, so that the loop doesn't check every word's place.
+    let from = p.words[start..start + half]
+    let to = into[start..start + half]
+    for i in 0u64..half { to[i].store(from[i].load(.Relaxed), .Relaxed) }
+}
+
 /// `len` bytes, 1 to 8 of them, as a number. The caller has checked that they're all in the page.
 @inline(always)
 priv fn PageView.few(p: PageView, at: u64, len: u64) -> Option<u64> {
@@ -102,17 +118,28 @@ pub fn PageView.cmp(p: PageView, at: u64, len: u64, key: [u8]) -> Option<Orderin
 @inline
 pub fn PageView.copy_out(p: PageView, at: u64, len: u64, mut out: Vec<u8>) -> bool {
     if !p.holds(at, len) { return false }
+    if len == 0 { return true }
     let had = out.len()
-    let i: u64 = 0
-    while i + 8 <= len {
-        let .Some(n) = p.u64(at + i) else { out.truncate(had); return false }
-        out.push_u64_le(n)
-        i += 8
+    // Most rows that are read come through here, so the bounds are checked and the room is made once, not for every step.
+    let from = at >> 3
+    let shift = (at & 7) << 3
+    let words = p.words[from..(at + len + 7) >> 3]
+    let whole = len >> 3
+    out.reserve(len)
+    let word = words[0].load(.Relaxed)
+    if shift == 0 {
+        for i in 0..whole { out.push_u64_le(words[i].load(.Relaxed)) }
+    } else {
+        for i in 1..=whole {
+            let next = words[i].load(.Relaxed)
+            out.push_u64_le((word >> shift) | (next << (64 - shift)))
+            word = next
+        }
     }
-    while i < len {
-        let .Some(n) = p.u8(at + i) else { out.truncate(had); return false }
-        out.push(n)
-        i += 1
+    let left = len & 7
+    if left > 0 {
+        let .Some(n) = p.few(at + (whole << 3), left) else { out.truncate(had); return false }
+        for i in 0..left { out.push((n >> (i << 3)).to_u8()) }
     }
     true
 }

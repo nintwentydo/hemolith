@@ -48,18 +48,20 @@ priv fn delete(mut c: Checker, q: Asked, one: bool, name: hemolith.query.Name, f
     split(c.plan, node, mut filters)
     let ones = early_ones(c.plan, first_node)
     let body = add_loop(mut c, q, 0, .Table(t.number), move filters, [], any_order(), true)?
-    DeleteStep { ones, table: t.number, one, body, cleared: reach(mut c, q, t.number, name.span)?, at: name.span }
+    let (cleared, leaves_links) = reach(mut c, q, t.number, name.span)?
+    DeleteStep { ones, table: t.number, one, body, cleared, leaves_links, at: name.span }
 }
 
 /// Notes everything that deleting from a table could do. Gives the plans of the tables that could have a
-/// reference cleared, because those rows have to be checked again.
-priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> Vec<u32> needs { std.sys.Clock } fails { Stop } {
+/// reference cleared, because those rows have to be checked again, and [[DeleteStep.leaves_links]].
+priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> (Vec<u32>, bool) needs { std.sys.Clock } fails { Stop } {
     // An earlier delete from the same table has noted all of it. A request can have thousands of them.
-    for i in 0..c.reached.len() { if c.reached[i].table == table { return c.reached[i].cleared.clone() } }
+    for i in 0..c.reached.len() { if c.reached[i].table == table { return (c.reached[i].cleared.clone(), c.reached[i].leaves_links) } }
     // Changing the structure empties both lists.
     if c.reached.is_empty() { c.links = list_links(q.everything) }
     let reached: Vec<u32> = [table]
     let cleared: Vec<u32> = []
+    let leaves_links = false
     let next: u64 = 0
     while next < reached.len() {
         need(mut c, .Delete, reached[next])
@@ -74,7 +76,7 @@ priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> 
             might_name(mut c, link.table)
             if hides(q, link.table) {
                 // This need can't be met, so it stops here. Any other refusal comes first, because this one
-                // says that there's a table.
+                // says that there's a table. Nothing that this login can ask goes through such a link either way.
                 if !(f.on_delete is .Restrict) { need(mut c, .Delete, link.table) }
                 continue
             }
@@ -85,7 +87,7 @@ priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> 
                     need(mut c, .Change, link.table)
                     if !cleared.contains(link.table) { cleared.push(link.table) }
                 },
-                .Restrict => {},
+                .Restrict => leaves_links = true,
             }
         }
         next += 1
@@ -94,8 +96,8 @@ priv fn reach(mut c: Checker, q: Asked, table: u32, at: hemolith.query.Span) -> 
     for i in 0..cleared.len() {
         if seen_table(q, cleared[i]) is .Some(from) { plans.push(table_plan(mut c, q, from)?) }
     }
-    c.reached.push(Reached { table, cleared: plans.clone() })
-    plans
+    c.reached.push(Reached { table, cleared: plans.clone(), leaves_links })
+    (plans, leaves_links)
 }
 
 /// Every reference in the database, by the table it can point at. Finding them afresh for each table would go
@@ -198,7 +200,10 @@ priv fn fit(mut c: Checker, q: Asked, move f: Found, wanted: Type, place: str) -
             if fits { return found.node }
         },
     }
-    fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and '${said(q, found.at)}' is ${a_type(q, found)}.")
+    if wanted is .Enum(a) && found.kind is .Enum(b) && !(found.soft is .Choice) {
+        fail refuse(mut c, .TypeMismatch, found.at, "$place can't take what's in ${quoted(q, found.at)}. ${enums_differ(q.everything, a, b)}")
+    }
+    fail refuse(mut c, .TypeMismatch, found.at, "$place is ${a_kind(q, wanted)}, and ${quoted(q, found.at)} is ${a_type(q, found)}.")
 }
 
 priv fn is_subset(a: Vec<u32>, b: Vec<u32>) -> bool {
@@ -228,7 +233,7 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 nee
             if !out.is_empty() { return read_as(mut c, q, std.text.from_utf8_lossy(out), .Json, f.at)?.node }
         }
     }
-    fail refuse(mut c, .TypeMismatch, f.at, "$place is json, and '${said(q, f.at)}' is ${a_type(q, f)}. Put JSON in quotes.")
+    fail refuse(mut c, .TypeMismatch, f.at, "$place is json, and ${quoted(q, f.at)} is ${a_type(q, f)}. Put JSON in quotes.")
 }
 
 // --- What it takes to write a row ---
@@ -236,11 +241,11 @@ priv fn fit_json(mut c: Checker, q: Asked, move f: Found, place: str) -> u32 nee
 /// Makes the plan for writing a table, or finds the one that an earlier statement made. A request can have
 /// thousands of statements, and a table can have long checks and long starting values.
 priv fn table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> u32 needs { std.sys.Clock } fails { Stop } {
-    for i in 0..c.planned.len() { if c.planned[i].number == t.number { return c.planned[i].plan } }
+    if c.planned.lookup(t.number) is .Some(plan) { return plan }
     let made = new_table_plan(mut c, q, t)?
     let plan = c.plan.tables.len().to_u32()
     c.plan.tables.push(made)
-    c.planned.push(PlannedTable { number: t.number, plan })
+    c.planned.insert(t.number, plan)
     plan
 }
 
@@ -277,7 +282,13 @@ priv fn new_table_plan(mut c: Checker, q: Asked, t: hemolith.schema.Table) -> Ta
         take_effort(mut c, text.len(), NOWHERE)?
         let .Some(request) = parse_condition(text) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
         let .Some(id) = only_filter(request) else { fail refuse(mut c, .BadRule, NOWHERE, "A rule of ${t.name} can't be read: check ($text).") }
-        let condition = rule(mut c, Asked { request, text, everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id)?
+        let condition = rule(mut c, Asked { request, text: as_request(text), everything: q.everything, hidden: q.hidden, may_restructure: q.may_restructure, params: q.params, now: q.now }, t, id) catch { stop => {
+            // Only a change to the structure can do this to a rule. The place is one in the rule and not in the request.
+            if c.problem is .Some(why) {
+                if !(why.kind is .WorkLimit | .TimeLimit | .Stopped) { c.problem = .Some(refusal(why.kind, .None, "The rule check ($text) on ${t.name} doesn't work after this change. ${why.message}")) }
+            }
+            fail stop
+        } }
         checks.push(PlanCheck { condition, text: text.to_owned() })
     }
     TablePlan { number: t.number, name: t.name.clone(), version: t.version, slots, before, starts, required, checks }
@@ -289,11 +300,11 @@ priv fn rule(mut c: Checker, q: Asked, t: hemolith.schema.Table, id: hemolith.qu
     let needs = std.mem.replace(mut c.needs, [])
     let totals = c.totals
     c.in_rule = true
-    let node = condition(mut c, q, id)?
+    let node = try condition(mut c, q, id)
     c.in_rule = false
     c.totals = totals
     // Reading its own row to check a rule isn't something a user needs permission for.
     c.needs = move needs
     c.levels = move levels
-    node
+    node?
 }

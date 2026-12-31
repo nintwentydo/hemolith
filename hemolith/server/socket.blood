@@ -15,6 +15,8 @@ priv struct Conn {
     /// What the client calls the request that's being answered, from its `Hemolith-Request` header. It's empty
     /// if there's no such header, or it hasn't been read yet.
     priv id: str = "",
+    /// Which thread this is, and so which of [[Shared.progress]] is its own.
+    priv thread: u64 = 0,
     /// Where a request's line for the log is made. It's here so that every request doesn't need new memory for it.
     priv line: std.bytes.Bytes = std.bytes.Bytes.new(),
     /// Whether it has had an answer. See [[receive_next]].

@@ -23,9 +23,11 @@ pub linear struct Session {
     /// Nothing while the database is being opened.
     priv log: Option<view hemolith.log.Log>,
     priv seat: hemolith.cache.Seat<hemolith.cache.NoSteps>,
+    /// For how long this has been held back since it last had the turn, in nanoseconds. See `is_behind`.
+    priv waited: std.sync.Atomic<u64>,
 }
 
-pub fn Store.open_session(s: Store) -> Session from { s } fails { Error } { Session { store: s.core, log: .Some(s.log), seat: take_seat(s.core)? } }
+pub fn Store.open_session(s: Store) -> Session from { s } fails { Error } { Session { store: s.core, log: .Some(s.log), seat: take_seat(s.core)?, waited: std.sync.Atomic.new<u64>(0) } }
 
 fn take_seat(s: Core) -> hemolith.cache.Seat<hemolith.cache.NoSteps> from { s } fails { Error } {
     s.cache.open_seat() catch { hemolith.cache.Error.NoSeats => fail Error.TooManySessions, e => fail Error.Cache { error: e } }

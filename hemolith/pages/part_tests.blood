@@ -67,9 +67,9 @@ test "a part uses the same memory again, and leaves nothing behind if it fails" 
         for tree in 1u64..3 {
             let root = find_tree(s, toy.names, tree)?
             assert part(s, root, [], .None, .Forwards, 1000, mut got)?
-            let had = (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.edge.cap())
+            let had = (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.first.cap() + got.last.cap())
             for _ in 0u64..5 { assert part(s, root, [], .None, .Forwards, 1000, mut got)? && got.len() == 1000 }
-            assert (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.edge.cap()) == had
+            assert (got.bytes.cap(), got.marks.cap(), got.path.cap(), got.first.cap() + got.last.cap()) == had
         }
         // The third leaf is missing, so a part that stops before it is fine and a longer one isn't.
         let toy = Toy.new()
@@ -131,11 +131,165 @@ test "leaves that overlap are damage, whichever way they're read" {
             for way in [Direction.Forwards, .Backwards] {
                 for go in 0u64..2 {
                     let r = try { if go == 0 { part(s, root, [], .None, way, 6, mut got)? } else { w.part(1, [], .None, way, 6, mut got)? } }
-                    if low[2] == 4 { assert r.is_ok() && got.len() == 6 } else { assert r == .Err(Error.Damaged { page: if way == .Forwards { 21 } else { 20 }, what: .Contents }) && got.len() == 0 }
+                    if low[2] == 4 { assert r.is_ok() && got.len() == 6 } else { assert r == .Err(Error.Damaged { page: 20, what: .Contents }) && got.len() == 0 }
                 }
+                // The first leaf has the key that's out of place, so nothing in it can be relied on.
                 let c = Cursor.open(s, root, [], .None, way)
-                for _ in 0u64..3 { assert c.next()? }
-                assert (try c.next()).is_ok() == (low[2] == 4)
+                let fine: u64 = if low[2] == 4 { 6 } else if way == .Forwards { 0 } else { 3 }
+                for _ in 0u64..fine { assert c.next()? }
+                for _ in 0u64..2 { assert (try c.next()).is_ok() == (low[2] == 4) }
+            }
+        }
+    }
+}
+
+/// Between 1 and `n` numbers in order, each a little higher than the last.
+priv fn climb(mut t: std.rand.Rng, mut at: u64, n: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for _ in 0..1 + t.below(n) { at += 2 + t.below(8); out.push(at.to_u8()) }
+    out
+}
+
+/// Changes one number of a list to another, so that the list is still in order.
+priv fn nudge(mut t: std.rand.Rng, mut keys: Vec<u8>) {
+    let i = t.below(keys.len())
+    let low: u64 = if i == 0 { 0 } else { keys[i - 1].to_u64() }
+    let high: u64 = if i + 1 == keys.len() { 250 } else { keys[i + 1].to_u64() }
+    if high > low + 1 { keys[i] = (low + 1 + t.below(high - low - 1)).to_u8() }
+}
+
+/// Reads from `low` on and before `high`, in parts of `most`. If `stops`, whoever reads it often uses only some of a part, and carries on from there.
+priv fn in_parts<S: PageReader + std.Copy>(s: S, root: Root, low: u8, high: u8, way: Direction, most: u64, stops: bool, mut t: std.rand.Rng) -> Vec<u8> needs { std.sys.Fs } fails { Error } {
+    let got = Entries.new()
+    let found: Vec<u8> = []
+    let from: Vec<u8> = [low]
+    let to: Vec<u8> = [high]
+    loop {
+        let more = part(s, root, from, .Some(to), way, most, mut got)?
+        if got.len() == 0 { return found }
+        let used = if stops { 1 + t.below(got.len()) } else { got.len() }
+        for i in 0..used { found.push_bytes(got.key(i)) }
+        if !more && used == got.len() { return found }
+        if way == .Forwards { from = [found[found.len() - 1], 0] } else { to = [found[found.len() - 1]] }
+    }
+    found
+}
+
+/// A tree of seven keys in three leaves, under two branches. `third` is what the first branch says its second leaf starts with, which is 13.
+priv fn three_leaves(mut toy: Toy, third: u8) -> Root {
+    let a = toy.place(20, leaf(5, [2, 5, 12]))
+    let b = toy.place(21, leaf(5, [13, 17]))
+    let c = toy.place(22, leaf(5, [21, 24]))
+    let low = toy.place(23, branch(1, 5, [(2, a), (third, b)]))
+    let high = toy.place(24, branch(1, 5, [(21, c)]))
+    let root = Root { at: toy.place(25, branch(2, 5, [(2, low), (21, high)])), level: 2, entries: 7 }
+    toy.name_it(26, root)
+    root
+}
+
+test "a branch with a key that belongs under another branch is damage, even if every leaf is fine" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(1)
+        for third in [13u8, 228] {
+            let toy = Toy.new()
+            let root = three_leaves(mut toy, third)
+            let s = OnShelf { shelf: toy.shelf, file }
+            // Forwards, 228 looks like it's past the end of the range, so there'd be nothing more to read. Backwards, a part that stops at 21
+            // carries on in the first branch before 228, which is the first leaf. Either way the second leaf would be skipped.
+            for (way, high) in [(Direction.Forwards, 24u8), (.Backwards, 255)] {
+                for most in 1u64..=7 {
+                    let want: Vec<u8> = if way == .Forwards { [2, 5, 12, 13, 17, 21] } else { [24, 21, 17, 13, 12, 5, 2] }
+                    let r = try in_parts(s, root, 0, high, way, most, false, mut t)
+                    if third == 13 { assert r.is_ok() && r == .Ok(want) } else { assert r == .Err(Error.Damaged { page: 23, what: .Contents }) }
+                }
+            }
+        }
+    }
+}
+
+test "a damaged tree that's read in parts gives every key in order, or an error" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        let t = std.rand.seeded(seed + 500)
+        let (right, wrong) = (0u64, 0u64)
+        for round in 0u64..300 {
+            let at: u64 = 0
+            let leaves = [climb(mut t, mut at, 5) for _ in 0u64..5]
+            let all: Vec<u8> = []
+            for l in leaves { all.push_bytes(l) }
+            // What the branches say each leaf and each half starts with.
+            let left: Vec<u8> = [leaves[0][0], leaves[1][0], leaves[2][0]]
+            let right_side: Vec<u8> = [leaves[3][0], leaves[4][0]]
+            let halves: Vec<u8> = [left[0], right_side[0]]
+            // Every page still makes sense by itself after this. Only pages together don't. A third of the rounds change nothing.
+            let changes = round % 3
+            for _ in 0..changes {
+                match t.below(8) { 5 => nudge(mut t, mut left), 6 => nudge(mut t, mut right_side), 7 => nudge(mut t, mut halves), i => nudge(mut t, mut leaves[i]) }
+            }
+            if changes > 0 { all.clear(); for l in leaves { all.push_bytes(l) } }
+            let toy = Toy.new()
+            let refs = [toy.place(20 + i.to_u32(), leaf(5, leaves[i])) for i in 0u64..5]
+            let a = toy.place(30, branch(1, 5, [(left[0], refs[0]), (left[1], refs[1]), (left[2], refs[2])]))
+            let b = toy.place(31, branch(1, 5, [(right_side[0], refs[3]), (right_side[1], refs[4])]))
+            let root = Root { at: toy.place(32, branch(2, 5, [(halves[0], a), (halves[1], b)])), level: 2, entries: all.len() }
+            toy.name_it(33, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            for way in [Direction.Forwards, .Backwards] {
+                for most in 1u64..=7 {
+                    for stops in [false, true] {
+                        match (try in_parts(s, root, 0, 255, way, most, stops, mut t)) {
+                            .Err(e) => { assert changes > 0 && e is .Damaged { .. }; wrong += 1 },
+                            .Ok(found) => {
+                                if way == .Backwards { found.reverse() }
+                                assert found == all
+                                for i in 1u64..all.len() { assert all[i - 1] < all[i] }
+                                right += 1
+                            },
+                        }
+                        // A range doesn't lead to every page, so it can't notice everything. But whatever a lookup finds has to be there.
+                        let (low, high) = (t.below(all[all.len() - 1].to_u64()).to_u8(), t.below(256).to_u8())
+                        match (try in_parts(s, root, low, high, way, most, stops, mut t)) {
+                            .Err(e) => { assert changes > 0 && e is .Damaged { .. }; wrong += 1 },
+                            .Ok(found) => {
+                                if way == .Backwards { found.reverse() }
+                                for i in 1u64..found.len() { assert found[i - 1] < found[i] }
+                                let value: Vec<u8> = []
+                                for k in all { if k >= low && k < high && get(s, root, [k], mut value)? { assert found.contains(k) } }
+                                for k in found { assert k >= low && k < high && all.contains(k) }
+                                if changes == 0 { assert found == [k for k in all if k >= low && k < high] }
+                                right += 1
+                            },
+                        }
+                    }
+                }
+            }
+        }
+        assert right > 6000 && wrong > 1000
+    }
+}
+
+test "a branch that's a hair too low is damage, even if the leaves are in order" {
+    provide { std.sys.MemFs } {
+        let file = no_file()?
+        defer std.sys.Fs.close_quiet(move file)
+        // Carrying on after 2 means starting from 2 and a zero byte. If the second leaf seems to start just there, the 3 is never seen.
+        for (starts, is_fine) in [([2u8, 0], false), ([3, 0], true), ([4, 0], true)] {
+            let toy = Toy.new()
+            let run = Run.new()
+            run.push_child([1], toy.place(20, leaf(5, [1, 2, 3])))
+            run.push_child(starts, toy.place(21, leaf(5, [5, 6])))
+            let root = Root { at: toy.place(22, page_of(run, 1, 5)), level: 1, entries: 5 }
+            toy.name_it(23, root)
+            let s = OnShelf { shelf: toy.shelf, file }
+            let t = std.rand.seeded(1)
+            for way in [Direction.Forwards, .Backwards] {
+                for most in 1u64..=6 {
+                    let r = try in_parts(s, root, 0, 255, way, most, false, mut t)
+                    if is_fine { assert r.is_ok() && r == .Ok(if way == .Forwards { [1, 2, 3, 5, 6] } else { [6, 5, 3, 2, 1] }) } else { assert r == .Err(Error.Damaged { page: 20, what: .Contents }) }
+                }
             }
         }
     }

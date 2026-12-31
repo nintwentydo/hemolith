@@ -1,0 +1,187 @@
+// The threads that take connections, and what happens when the one that was woken for a connection doesn't come.
+//
+// Each new connection wakes one thread. On a busy machine Linux can leave that thread waiting for a processor for
+// seconds, while the others sleep. So once a connection has waited for 20 ms, the accepting thread wakes another one,
+// by putting a `.None` in the channel. Whoever comes first takes the connection. A thread that finds a `.None` waits
+// again.
+//
+// **This mustn't hide a wake-up that got lost.** Then they'd all be asleep while a connection waits, and waking another
+// one would make that look like a slow machine. A thread can't tell by itself that it was woken for nothing, because the
+// channel sends it back to sleep. So the accepting thread asks Linux first, and counts and logs it when they were all
+// asleep.
+//
+// That doesn't prove that a wake-up got lost. The thread that was woken can fall asleep once more on a lock inside Blood,
+// if some other thread has that lock and can't get a processor. So the line in the log only says what was seen.
+namespace hemolith.server
+
+/// A thread that takes connections.
+priv struct Taker {
+    /// Linux's number for it, or 0 if it couldn't be found out.
+    priv thread: std.sync.Atomic<u64>,
+    /// Whether it's waiting for a connection.
+    priv waiting: std.sync.Atomic<bool>,
+}
+
+priv fn new_taker() -> Taker { Taker { thread: std.sync.Atomic.new(0u64), waiting: std.sync.Atomic.new(false) } }
+
+/// Notes which thread this is. Each one calls it for itself, before it waits for anything.
+priv fn begin_taking(me: Taker) needs { std.sys.Fs } {
+    if about_thread("thread-self") is .Some(about) { me.thread.store(number_in(about.view_of()), .Release) }
+}
+
+/// Waits for the next connection. `.None` once there are no more to come.
+priv fn next_connection(waiting: std.sync.Channel<Option<std.os.Fd>>, me: Taker) -> Option<std.os.Fd> {
+    // This has to be there before it can fall asleep, and until it has taken something.
+    me.waiting.store(true, .Release)
+    defer me.waiting.store(false, .Release)
+    loop {
+        let next = waiting.recv() catch { std.sync.ChannelClosed {} => return .None }
+        if move next is .Some(fd) { return .Some(move fd) }
+    }
+}
+
+/// What a channel for this many connections has to hold: each of them, and as many wake-ups.
+priv fn line_length(connections: u64) -> u64 { 2 * connections }
+
+/// What the accepting thread has put in the channel and nobody has taken yet. Nobody else puts anything in, and it
+/// comes out in the same order.
+priv struct Queue {
+    /// When each connection went in, oldest first. A wake-up is `.None`.
+    priv put: std.VecDeque<Option<u64>> = std.VecDeque.new<Option<u64>>(),
+    /// How many of those are wake-ups.
+    priv wakes: u64 = 0,
+    /// When the last wake-up went in.
+    priv woke: u64 = 0,
+    /// When there was last a line in the log about this.
+    priv said: Option<u64> = .None,
+}
+
+/// Forgets what has been taken, when `left` are still in the channel.
+priv fn forget_taken(mut l: Queue, left: u64) {
+    while l.put.len() > left { if l.put.pop_front() is .Some(.None) { l.wakes -= 1 } }
+}
+
+/// When the connection that has waited longest went in.
+priv fn oldest_in(l: Queue) -> Option<u64> {
+    for i in 0..l.put.len() { if l.put.get(i) is .Some(.Some(at)) { return .Some(at) } }
+    .None
+}
+
+/// How long a connection waits for the thread that was woken for it, before another one is woken too.
+priv const HELP_NS: u64 = 20 * MS
+/// The least time between two lines in the log about this.
+priv const SAY_AGAIN_NS: u64 = 1_000 * MS
+
+/// Wakes one more thread if a connection has waited too long. Gives back how long until it's worth looking again.
+/// `awake` says whether a thread is, or `.None` if that can't be found out.
+priv fn help(mut line: Queue, waiting: std.sync.Channel<Option<std.os.Fd>>, shared: Shared, awake: |u64| -> Option<bool>) -> u64
+    needs { std.sys.Clock, std.sys.Net } {
+    forget_taken(mut line, waiting.len())
+    let .Some(since) = oldest_in(line) else { return LOOK_NS }
+    let now = std.sys.Clock.now()
+    let due = std.num.max(since, line.woke) + HELP_NS
+    if now < due { return due - now }
+    // With a wake-up in there for every thread, another one can't help. So there's always room for every connection
+    // that's allowed.
+    if line.wakes >= shared.settings.connections { return HELP_NS }
+    // This comes before another one is woken, because that one is awake whatever happened to the first.
+    let seen = look_at_takers(shared.takers, awake)
+    // If anything was taken meanwhile, someone was awake after all.
+    if waiting.len() == line.put.len() { say_seen(mut line, seen, now, now - since, shared) }
+    if put(.None, waiting) {
+        line.put.push_back(.None)
+        line.wakes += 1
+        let _ = shared.helped.fetch_add(1, .Relaxed)
+    }
+    // The look can take a while, so this isn't the time from before it.
+    line.woke = std.sys.Clock.now()
+    HELP_NS
+}
+
+/// What the threads that wait for a connection are doing.
+@derive(Copy, Eq, Show)
+priv enum Seen {
+    /// At least one is awake, or none of them waits. So one is on its way.
+    Coming,
+    /// All of them are asleep.
+    Asleep { threads: u64 },
+    /// None is known to be awake, and it's not known of all of them that they're asleep.
+    Unsure { threads: u64 },
+}
+
+priv fn look_at_takers(takers: Vec<Taker>, awake: |u64| -> Option<bool>) -> Seen {
+    let threads: u64 = 0
+    let unsure = false
+    for i in 0..takers.len() {
+        let .Some(thread) = if_waiting(takers[i]) else { continue }
+        threads += 1
+        match awake(thread) {
+            .Some(true) => return .Coming,
+            .Some(false) => (),
+            .None => unsure = true,
+        }
+    }
+    if threads == 0 { .Coming } else if unsure { .Unsure { threads } } else { .Asleep { threads } }
+}
+
+/// The thread's number, if it's waiting for a connection.
+priv fn if_waiting(t: Taker) -> Option<u64> { if t.waiting.load(.Acquire) { .Some(t.thread.load(.Acquire)) } else { .None } }
+
+/// Whether one of our threads is awake. It also is while it waits for a processor, or stands still on one that the
+/// machine has stopped. Linux shows a thread as running from the moment that another one has woken it.
+priv fn is_awake(thread: u64) -> Option<bool> needs { std.sys.Fs } {
+    if thread == 0 { return .None }
+    let .Some(about) = about_thread("self/task/$thread") else { return .None }
+    state_in(about.view_of()).map() { move state => state != 'S' }
+}
+
+/// What Linux says about a thread: its number, its name in brackets, a letter for what it's doing, and more. Other
+/// systems don't have this.
+priv fn about_thread(which: str) -> Option<std.bytes.Bytes> needs { std.sys.Fs } {
+    let about = std.bytes.Bytes.with_capacity(512)
+    std.sys.Fs.read_into("/proc/$which/stat", mut about) catch { std.sys.IoError { .. } => return .None }
+    .Some(about)
+}
+
+priv fn number_in(about: [u8]) -> u64 {
+    let number: u64 = 0
+    for b in about { if b >= '0' && b <= '9' { number = number.saturating_mul(10).saturating_add((b - '0').to_u64()) } else { break } }
+    number
+}
+
+/// The letter for what a thread is doing. A name can have brackets of its own, so it's the last one that counts.
+priv fn state_in(about: [u8]) -> Option<u8> {
+    let .Some(end) = std.bytes.rfind_byte(about, ')') else { return .None }
+    if end + 2 < about.len() { .Some(about[end + 2]) } else { .None }
+}
+
+/// Counts what was seen, and says it in the log unless one is on its way.
+priv fn say_seen(mut line: Queue, seen: Seen, now: u64, waited: u64, shared: Shared) {
+    let what = match seen {
+        .Coming => return,
+        .Asleep { threads } => {
+            let times = shared.asleep.fetch_add(1, .Relaxed) + 1
+            "A connection has waited ${waited / MS} ms, and each of the $threads threads that could take it was asleep when the server looked. That shouldn't happen, even on a busy machine. The server is trying to wake another one. Times this has happened: $times."
+        },
+        .Unsure { threads } => {
+            let times = shared.unsure.fetch_add(1, .Relaxed) + 1
+            "A connection has waited ${waited / MS} ms, and $threads threads were waiting for one when the server looked. This machine doesn't say whether they were all asleep. The server is trying to wake another one. Times this has happened: $times."
+        },
+    }
+    if line.said is .Some(at) && now - at < SAY_AGAIN_NS { return }
+    line.said = .Some(now)
+    say(shared.log, what)
+}
+
+/// Puts a connection or a wake-up where a thread will take it, and says whether there was room.
+priv fn put(move next: Option<std.os.Fd>, waiting: std.sync.Channel<Option<std.os.Fd>>) -> bool needs { std.sys.Net } {
+    match waiting.try_send(move next) {
+        .Ok(_) => true,
+        .Err(e) => { match move e { .Full { item } | .Closed { item } => close_one(move item) }; false },
+    }
+}
+
+/// Closes what nobody took.
+priv fn close_one(move next: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move next { .Some(fd) => std.sys.Net.close_quiet(move fd), .None => () }
+}

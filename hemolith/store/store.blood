@@ -20,23 +20,32 @@ pub struct Options {
     /// to wait behind it.
     pub burst: u64 = 8_388_608,
     pub log: hemolith.log.Options = hemolith.log.Options {},
-    /// Only for someone who has looked into `Error.DiskKeepsFailing`, and has restarted the machine since. It says that what we
-    /// read now is what's really on the disk.
-    pub machine_restarted: bool = false,
+    /// Makes a database on a file system where Hemolith hasn't been tested with a disk that fails. See `Error.UnprovenDisk`.
+    pub allow_unproven_disk: bool = false,
+    /// How far apart the root slots of a new database are. Some SSDs lose a whole megabyte around what they were writing when the power goes.
+    /// Only a test should make this smaller.
+    pub slot_gap: u64 = 1_048_576,
+    /// Which database this is. `create` puts it in the data file, and `open` refuses a data file with another one. Without it, `open` takes
+    /// any. See [[Store.id]].
+    pub id: Option<std.Uuid> = .None,
 }
 
 @derive(Copy, Eq)
 pub enum Error {
-    /// There's a database in this folder already, or part of one.
+    /// There's a database in this folder already, or a file with a name that it needs. A power cut in `create` can leave a `data.new` that
+    /// looks like somebody else's, and a person has to delete that.
     AlreadyThere,
     /// There's no database in this folder. If someone started making one, it was never finished.
     NotThere,
     /// Another program has this database open, or this one has it open twice.
     InUse,
+    /// The data file has another ID than [[Options.id]], so somebody put it here from another database. Nothing has been changed.
+    WrongDataFile,
     /// None of the root slots makes sense, or the newest one says something impossible.
     BadRoot,
-    /// New roots keep failing to reach the disk, and another try would go over the last one we're sure of.
-    DiskKeepsFailing,
+    /// Hemolith hasn't been tested on this kind of file system, or this one doesn't really read from the disk when asked. If a flush fails and
+    /// the server is started again, Linux may show changes there that never reached the disk. Only `create` refuses because of this.
+    UnprovenDisk { kind: u64, reads_directly: bool },
     /// A write or flush failed, so the database has to be opened again. **A write that was being saved may or may not be there.**
     Stopped,
     /// There's no room on the disk. Reading still works, and so does a write that frees space.
@@ -67,8 +76,9 @@ pub fn Error.code(e: Error) -> str {
         .AlreadyThere => "database_exists",
         .NotThere => "database_not_found",
         .InUse => "database_in_use",
+        .WrongDataFile => "wrong_data_file",
         .BadRoot => "bad_root",
-        .DiskKeepsFailing => "disk_keeps_failing",
+        .UnprovenDisk { .. } => "unproven_disk",
         .Stopped => "database_stopped",
         .DiskFull => "disk_full",
         .WriteTooLarge { .. } => "write_too_large",
@@ -87,11 +97,16 @@ pub fn Error.code(e: Error) -> str {
 impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
-            .AlreadyThere => s.push("this folder already has a database in it, or part of one"),
+            .AlreadyThere => s.push("this folder already has a database in it, or a file with a name that one needs (data, data.new, log0, log1 or lock). If the power went while one was being made, data.new may be left from that, and you can delete it"),
             .NotThere => s.push("this folder doesn't have a finished database in it"),
             .InUse => s.push("this database is already open"),
+            .WrongDataFile => s.push("the file called data is from another database. Put back the one that was here, or a backup of the whole folder"),
             .BadRoot => s.push("the start of the data file is damaged"),
-            .DiskKeepsFailing => s.push("changes keep failing to reach the disk. Check the disk, then restart the machine"),
+            .UnprovenDisk { kind, reads_directly } => {
+                let name = hemolith.direct.name_of(kind)
+                s.push(if reads_directly { "Hemolith hasn't been tested on this kind of file system ($name)" } else { "this file system ($name) doesn't read straight from the disk when it's asked to" })
+                s.push(". If the disk fails to save something, a database here could be lost the next time it's opened. Use ext4 or XFS with their usual settings, or set allow_unproven_disk to go ahead")
+            },
             .Stopped => s.push("the disk refused a write, so the database has to be opened again"),
             .DiskFull => s.push("the disk is full"),
             .WriteTooLarge { most } => s.push("this write needs more than the $most bytes of memory it can have"),
@@ -128,9 +143,9 @@ struct Coming { state: State, sealed: hemolith.pages.Sealed }
 @derive(Copy)
 struct Unwritten { at: hemolith.pages.PageRef, ticket: hemolith.cache.Ticket }
 
-/// The newest root that's safe.
+/// The newest root that's safe. `mark` is where the log goes on from it.
 @derive(Copy)
-struct Saved { number: u64, generation: u64, names: hemolith.pages.Root, map: hemolith.pages.Root, pages: u64 }
+struct Saved { number: u64, generation: u64, names: hemolith.pages.Root, map: hemolith.pages.Root, pages: u64, mark: hemolith.log.Mark }
 
 /// What a root says about the log, so that opening can tell if some of it has gone. Each part only ever gets bigger.
 @derive(Copy, Eq)
@@ -159,8 +174,8 @@ struct Desk {
     /// Oldest first.
     coming: std.VecDeque<Coming>,
     saved: Saved,
-    /// How many roots before the next can't be shown to have reached the disk. See `open`.
-    unsure: u64,
+    /// Only whoever has `flush_turn` uses this.
+    roots: Roots,
     /// What the newest root says about the log.
     known: Known,
     /// How long the log's files are. The newest root may not say so yet.
@@ -172,9 +187,36 @@ struct Desk {
     promised: u64,
     /// How many pages went to the data file since `keep_pace` last flushed it.
     unflushed: u64,
+    pace: Pace,
     /// For `Stats`.
+    held_back: u64,
+    squeezes: u64,
     tidied: u64,
     written: u64,
+}
+
+/// A point on a line: when this much of a tidy-up is done, this much of the log can be used.
+@derive(Copy, Eq, Hash)
+struct Line { done: u64, used: u64 }
+
+/// How far the tidy-up that's running has got, so that writes can keep in step with it.
+@derive(Copy)
+struct Pace {
+    is_running: bool,
+    /// How many pages it had to write when it began, and how many have been written since.
+    work: u64,
+    done: u64,
+    /// Every page is written, and only the last flushes are left.
+    is_out: bool,
+    /// Where the line starts that the log has to stay under. See `room_in_step`.
+    from: Line,
+    /// For how long writes have waited for a tidy-up while none was running, in nanoseconds, since the last one that worked. It's for all
+    /// writes together, because a request may give up long before it has waited for a second by itself.
+    idle: u64,
+    /// One of the writes that are waiting keeps that count. So a second is a second, however many of them there are.
+    is_counted: bool,
+    /// Writes waited for a tidy-up that never came. Until somebody calls `upkeep` again, they do them.
+    is_overdue: bool,
 }
 
 /// How many snapshots are open on one state.
@@ -205,6 +247,11 @@ struct Core {
     priv folder: str,
     priv lock: std.os.Fd,
     priv data: std.os.Fd,
+    priv layout: hemolith.pages.Layout,
+    /// The one in the data file.
+    priv file_id: std.Uuid,
+    /// Why somebody should keep backups of this database, if there's a reason.
+    priv warning: Option<Error>,
     priv cache: hemolith.cache.Cache<hemolith.cache.NoSteps>,
     /// Whoever has this is the one write that's running.
     priv turn: std.sync.Semaphore,
@@ -219,9 +266,15 @@ struct Core {
     priv desk_turn: std.sync.Semaphore,
     priv desk: std.sync.Mutex<Desk>,
     priv shown: std.sync.Mutex<Shown>,
+    /// How many pages that aren't in the file yet fit in memory.
+    priv most_unwritten: u64,
+    /// Nobody ever lets go of this, so waiting for it is a short sleep.
+    priv never: std.sync.Semaphore,
 }
 
 fn page_error(e: hemolith.pages.Error) -> Error { Error.Page { error: e } }
+/// Why a write to the data file failed, if the store can go on after that.
+fn write_error(e: hemolith.pages.Error) -> Error { match e { .Disk { kind, .. } if is_full(kind) => .DiskFull, _ => page_error(e) } }
 fn disk_error(e: std.sys.IoError) -> Error { if is_full(e.kind) { .DiskFull } else { .Disk { kind: e.kind } } }
 
 /// Linux's code for a disk quota that has run out, or macOS's.
@@ -317,6 +370,10 @@ pub struct Stats {
     /// the data file.
     pub tidied: u64,
     pub written: u64,
+    /// How many times a write had to wait before it got the turn, because the data file was too far behind.
+    pub held_back: u64,
+    /// How many new pages found memory full, so that everyone had to wait until there was room. That should hardly ever happen.
+    pub squeezes: u64,
 }
 
 /// How long the data file is, in pages. A write that was refused late can have had numbers past the end, but never a page there.
@@ -326,8 +383,20 @@ pub fn Store.stats(s: Store) -> Stats {
     let states_read = s.core.shown.with { mut v => v.readers.len() }
     let log_bytes = s.log.used()
     s.core.with_desk { mut d =>
-        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written }
+        Stats { pages: d.length(), live: d.space.live(), free: d.space.free(), unwritten: d.unwritten.len(), log_bytes, states_read, tidied: d.tidied, written: d.written, held_back: d.held_back, squeezes: d.squeezes }
     }
+}
+
+/// The ID in the data file. It's [[Options.id]] from when the database was made, or all zeros if there was none.
+pub fn Store.id(s: Store) -> std.Uuid { s.core.file_id }
+
+/// What the person who runs this database should know about its disk, if there's something. It goes after a name, as in "The database
+/// shop …". Say it each time the database is opened.
+pub fn Store.warning(s: Store) -> Option<str> {
+    let .Some(.UnprovenDisk { kind, reads_directly }) = s.core.warning else { return .None }
+    let name = hemolith.direct.name_of(kind)
+    let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
+    .Some("is on $name, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups.")
 }
 
 /// How many times anyone has looked for a page, since the database was opened: those that found it in memory, and those that didn't.
@@ -336,10 +405,24 @@ pub fn Store.page_looks(s: Store) -> (u64, u64) {
     (seen.hits, seen.misses)
 }
 
+/// Writes down in the data file which save was the last, and says whether it's there. [[Store.close]] does the same without a word, so whoever
+/// has to know asks this first, once every session is closed.
+///
+/// After `false` the disk has failed, now or earlier. Every write that finished is still safe, but the last ones may only be in the log. If the
+/// end of that is written over before the next `open`, nobody can tell that something is missing. So somebody has to hear that these files have
+/// to stay as they are.
+pub fn Store.tell_end(s: Store) -> bool needs { std.sys.Fs } {
+    if s.core.is_stopped() { return false }
+    if (try s.core.tell_end()).is_ok() { return true }
+    // After a flush that failed, nobody knows what's on the disk. So `close` mustn't try again and take that for the truth.
+    s.core.stop()
+    false
+}
+
 /// Closes the files. Every session has to be closed first, which Blood checks. Every write that finished is safe already.
 pub fn Store.close(move s: Store) needs { std.sys.Fs } {
     let Store { core, log } = move s
-    // So that nothing that happens to the log from here on can pass for a power cut. It's only a help, so it doesn't matter if it fails.
+    // So that nothing that happens to the log from here on can pass for a power cut. [[Store.tell_end]] is for whoever has to know if that fails.
     if !core.is_stopped() { core.tell_end() ?? {} }
     log.close()
     core.close()

@@ -1,0 +1,104 @@
+/// What becomes of a request, or of a keeper, that comes just too late.
+namespace hemolith.engine
+
+priv const PASSWORD: str = "long enough for a test"
+
+/// A server with one admin, ann.
+priv fn with_ann() -> (Engine, hemolith.access.Login) needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } fails { Error, hemolith.access.Error } {
+    let options = Options { database: small_options() }
+    set_up("/srv", options)?
+    let state = hemolith.access.State.new()?
+    match move state.add_admin_without_login("ann", .Some(PASSWORD))? { .Some(p) => { let _ = hemolith.access.Password.into_text(move p) }, .None => () }
+    let first = open("/srv", options)?
+    let saved = try first.save_users(state.to_bytes())
+    first.close()
+    saved?
+    let e = open("/srv", options)?
+    errdefer e.close()
+    let ann = e.users.log_in("ann", PASSWORD)?
+    (move e, ann)
+}
+
+/// Runs a request the way the server does, with permissions that it looked up earlier. Gives the code of its error.
+priv fn ask(e: Engine, by: hemolith.access.Login, allowed: hemolith.access.Allowed, kind: hemolith.server.RequestKind, query: str, once: Option<hemolith.server.Once>) -> Option<str>
+    needs { std.sys.Fs, std.sys.Random, std.sys.Clock } {
+    let request = hemolith.wire.Request { database: "shop", query: query.clone() }
+    let answer = hemolith.wire.AnswerWriter.new()
+    let ran = try e.run(hemolith.server.Work { by, allowed: allowed.clone(), kind, request, once, until: std.u64.MAX, place: 0 }, mut answer) { mut _ => .None }
+    if ran is .Err(why) { return .Some(why.code.clone()) }
+    // A reply that was kept from an earlier time is written like any other, so `run` doesn't fail.
+    match answer.refusal() { .Some(why) => .Some(why.code.clone()), .None => .None }
+}
+
+test "a write for a database that's gone leaves nothing behind in a new one with the same name" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (e, ann) = with_ann()?
+        defer e.close()
+        e.create_database("shop")?
+        let .Some(early) = e.allowed(ann, "shop") else { assert false; return }
+        // Between looking up its permissions and running it.
+        e.remove_database("shop")?
+        e.finish_removals()
+        e.create_database("shop")?
+        let .Some(now) = e.allowed(ann, "shop") else { assert false; return }
+        assert now.database_number() != early.database_number()
+        assert ask(e, ann, now, .Structure, "create table T (n int)", .None) == .None
+        let ms = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        let once = hemolith.server.Once { id: std.Uuid { hi: ms << 16 | 0x7000, lo: 0x8000_0000_0000_0001 }, fingerprint: [7; 32] }
+        let insert = "insert into T set n = 1"
+        assert ask(e, ann, early, .Query, insert, .Some(once)) == .Some("unknown_database")
+        // The same write again, now that it's for the new one. If that one remembered a refusal, it would give it again for ever.
+        assert ask(e, ann, now, .Query, insert, .Some(once)) == .None
+    }
+}
+
+test "a late request doesn't hear why another database with the same name can't be opened" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (e, ann) = with_ann()?
+        defer e.close()
+        e.create_database("shop")?
+        let .Some(early) = e.allowed(ann, "shop") else { assert false; return }
+        e.remove_database("shop")?
+        e.finish_removals()
+        e.create_database("shop")?
+        let .Some(now) = e.allowed(ann, "shop") else { assert false; return }
+        e.places.all.with { mut all => for i in 0..all.len_linear() { if all[i].number == now.database_number() { all[i].health = .Broken("this is a test") } } }
+        assert ask(e, ann, early, .Query, "insert into T set n = 1", .None) == .Some("unknown_database")
+        assert ask(e, ann, now, .Query, "insert into T set n = 1", .None) == .Some("database_unavailable")
+    }
+}
+
+test "closing names the databases that nobody could close properly, and says nothing after a good day" {
+    for is_good in [true, false] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let (e, _) = with_ann()?
+            let made = try { e.create_database("shop")?; e.create_database("other")? }
+            let numbers: Vec<u32> = e.places.all.with { mut all => [all[i].number for i in 0..all.len_linear()] }
+            // As if its disk had failed, and it couldn't be opened again.
+            if !is_good && numbers.len() == 2 { e.leave_unfinished(numbers[1]) }
+            let said = e.close_and_tell()
+            made?
+            assert numbers.len() == 2
+            if is_good { assert said == .None } else {
+                let .Some(text) = said else { assert false; return }
+                assert text.contains(": databases/${numbers[1]}. ")
+            }
+        }
+    }
+}
+
+test "the files of a database that couldn't be made are left to one keeper" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let (e, _) = with_ann()?
+        defer e.close()
+        let (number, _) = e.take_number()?
+        e.is_made(number)
+        // Upkeep can read the list again just then, and find a database that nobody is making. If not, nobody knows of it yet.
+        e.fit_places()
+        for n in [number, number + 1] {
+            e.add_removed(n)
+            let places: Vec<bool> = e.places.all.with { mut all => [all[i].is_removed for i in 0..all.len_linear() if all[i].number == n] }
+            assert places == [true]
+        }
+    }
+}

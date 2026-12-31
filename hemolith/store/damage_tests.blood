@@ -12,7 +12,7 @@ priv fn tally(mut t: Outcomes, o: Outcome) {
 }
 
 /// Opens it, reads everything and runs the check. What was said to be safe has to be there.
-priv fn outcome(a: App) -> Outcome needs { std.sys.Fs } {
+priv fn outcome(a: App) -> Outcome needs { std.sys.Fs, hemolith.direct.Disk } {
     let db = open<Error>("/db", small(), step_back) ?? { return .WontOpen }
     defer db.close()
     let s = db.open_session() ?? { return .WrongAnswer }
@@ -48,7 +48,7 @@ priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
 }
 
 /// Some steps with a tidy-up between, then `last`. It's closed, so everything is flushed and the root says where the log ends.
-priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive } fails { Wrong } {
+priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong } {
     new_folder()?
     let opened = come_back(mut a, small())?
     let .Some(db) = move opened else { fail Wrong.Unreadable }
@@ -61,7 +61,7 @@ priv fn history(mut a: App, seed: u64, last: [bool]) needs { std.sys.Fs, Drive }
 
 /// Damages each page of the data file and each block of the log, in every way. Takes every eighth place, from `share` on.
 priv fn damage_all(seed: u64, last: [bool], share: u64) -> (Outcomes, Outcomes, Outcomes, Option<(u64, u64, u64, Outcome)>) needs { std.sys.Fs } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let a = new_app()
         let went: Option<()> = try history(mut a, seed, last)
         let start = if went.is_some() { outcome_then_back(a) } else { Outcome.WrongAnswer }
@@ -89,7 +89,7 @@ priv fn damage_all(seed: u64, last: [bool], share: u64) -> (Outcomes, Outcomes, 
 }
 
 /// `outcome` tidies up, so this puts the files back as they were.
-priv fn outcome_then_back(a: App) -> Outcome needs { std.sys.Fs, Drive } {
+priv fn outcome_then_back(a: App) -> Outcome needs { std.sys.Fs, Drive, hemolith.direct.Disk } {
     let files = [Drive.find("data"), Drive.find("log0"), Drive.find("log1")]
     let good = [Drive.bytes(f, false) for f in files]
     let o = outcome(a)
@@ -110,7 +110,7 @@ test "damage: in any page or block, everything's there or it says so" (seed: u64
 }
 
 /// Some saves, then a quiet moment, and then the program dies. The log only grows here, so it's full of saves the root doesn't have.
-priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { std.sys.Fs, Drive } fails { Wrong } {
+priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong } {
     new_folder()?
     let opened = come_back(mut a, Options { log_limit: 10_000_000, ..small() })?
     let .Some(db) = move opened else { fail Wrong.Unreadable }
@@ -125,7 +125,7 @@ priv fn quiet_then_dies(mut a: App, seed: u64, saves: u64, rests: bool) needs { 
 
 /// Harms the log in one way at a time, and gives how many opened with everything there, refused, and lost something.
 priv fn harm_log(seed: u64, saves: u64, rests: bool, cuts_short: bool) -> (u64, u64, u64) needs { std.sys.Fs } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let a = new_app()
         let went: Option<()> = try quiet_then_dies(mut a, seed, saves, rests)
         Drive.set_faults(Faults {})
@@ -172,12 +172,18 @@ test "damage: a log file that's been cut short is noticed" (seed: u64) {
     }
 }
 
+/// Where the copies of the newest root are.
+priv fn newest_copies(b: Vec<u8>) -> Vec<u64> {
+    let all = newest_roots(b)
+    [start for start in all if std.bytes.load_u64_le(b, start + 8) == std.bytes.load_u64_le(b, all[0] + 8)]
+}
+
 /// Where every whole root of the newest state is, newest first. A root is saved again when there's more to say about the log, so they don't
 /// all have the same generation.
 priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
     let best: u64 = 0
     let found: Vec<(u64, u64)> = []
-    for slot in 1u64..FIRST {
+    for slot in 1u64..=LAYOUT.slots {
         let start = slot * hemolith.pages.PAGE
         let end = start + hemolith.pages.PAGE - 4
         if std.hash.crc32(b.view_of()[start..end]) != std.bytes.load_u32_le(b, end) { continue }
@@ -193,7 +199,7 @@ priv fn newest_roots(b: Vec<u8>) -> Vec<u64> {
 /// damaged as well: one copy, or all of them. Going back to the root before would leave the change out, so that must never happen
 /// without anyone noticing.
 priv fn cut_then_damage(seed: u64, at: u64, mix: u64, how: u64, all: bool, more: bool) -> (Outcome, bool) needs { std.sys.Fs } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let a = new_app()
         let went: Option<()> = try history(mut a, seed, [])
         if went.is_none() { return (.WrongAnswer, false) }
@@ -212,7 +218,7 @@ priv fn cut_then_damage(seed: u64, at: u64, mix: u64, how: u64, all: bool, more:
     }
 }
 
-priv fn load_and_save(mut a: App, seed: u64, more: bool) needs { std.sys.Fs } fails { Wrong } {
+priv fn load_and_save(mut a: App, seed: u64, more: bool) needs { std.sys.Fs, hemolith.direct.Disk } fails { Wrong } {
     let opened = come_back(mut a, small())?
     let .Some(db) = move opened else { fail Wrong.Unreadable }
     defer db.close()
@@ -242,20 +248,214 @@ test "damage: to the newest root, after a power cut around a structure change" (
     }
 }
 
+/// The store has more slots than it needs, so that losing one does no harm.
+test "damage: a root slot that's broken for good loses nothing, and doesn't stop the database" (seed: u64) {
+    for slot in 0u64..LAYOUT.slots {
+        for shows_lost in [false, true] {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                let a = new_app()
+                history(mut a, seed, [])?
+                Drive.set_faults(Faults { unreadable: 2u64 << slot, unwritable: 2u64 << slot, shows_lost })
+                let o = outcome(a)
+                if o != .Right { let _ = dbg("slot $slot: $o") }
+                assert o == .Right
+                // However many roots it saves, it never tries to write there while it's in use, because then it would have to stop.
+                for i in 0u64..4 { assert live(mut a, small(), seed + 60 + i, 12)? }
+            }
+        }
+    }
+}
+
+/// Nobody can say what was in the other half. With a slot like that taken for an empty one, both copies of the newest root would be written
+/// over.
+test "damage: half a slot counts as one that can't be read" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        new_folder()?
+        let a = new_app()
+        root_that_nobody_mentions(mut a, seed)?
+        Drive.cut(1)
+        let slots: u64 = 0
+        for at in newest_copies(Drive.bytes(Drive.find("data"), false)) { slots = slots | 1u64 << at / hemolith.pages.PAGE }
+        assert slots.popcount() == 2
+        Drive.set_faults(Faults { unreadable: slots, read_stops: true })
+        assert outcome(a) == .WontOpen
+        Drive.set_faults(Faults {})
+        assert outcome(a) == .Right
+    }
+}
+
+/// The power goes at `at`, during a day or just after it. Then the disk can't read the newest root, and the program dies at `dies` while it
+/// opens, or some time after that. After that the disk is fine again. Gives false once `dies` is past the end.
+priv fn unreadable_for_a_while(seed: u64, at: u64, dies: u64, cuts: bool) -> (bool, Outcome) needs { std.sys.Fs } fails { Wrong, Error, hemolith.pages.Error, std.sys.IoError } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        new_folder()?
+        let a = new_app()
+        if !live(mut a, small(), seed, 9)? { fail Wrong.Unhealthy }
+        Drive.set_faults(Faults { power: at })
+        let _ = live(mut a, small(), seed + 1, 6)?
+        Drive.cut(at + seed)
+        let newest = {
+            let data = std.sys.Fs.open("/db/data", .Read)?
+            defer std.sys.Fs.close_quiet(move data)
+            hemolith.pages.newest_slot(hemolith.pages.read_slots(data, LAYOUT)?) ?? { fail Wrong.Unhealthy }
+        }
+        Drive.set_faults(Faults { unreadable: 2u64 << newest, power: dies })
+        let went = try live(mut a, small(), seed + 2, 2)
+        Drive.set_faults(Faults {})
+        if cuts { Drive.cut(dies + at) } else { Drive.all_let_go() }
+        (went != .Ok(true), outcome(a))
+    }
+}
+
+test "damage: a root that can't be read for a while doesn't get mixed up with a later one" (seed: u64) {
+    provide { std.sys.MemFs } {
+        let lost: u64 = 0
+        let at = 1 + seed % 4
+        while at < 30 {
+            for dies in 1u64..26 {
+                let (died, o) = unreadable_for_a_while(seed, at, dies, (at + dies) % 2 == 0)?
+                if o != .Right { lost += 1; let _ = dbg("cut at $at, died at $dies: $o") }
+                if !died { break }
+            }
+            at += 4
+        }
+        assert lost == 0
+    }
+}
+
+/// A new root is saved, and a big write puts pages of its own where only the root before it had any. Then the power goes, before the log
+/// says anything about the new root. So only that root is any good, and nothing but the pages themselves can tell.
+priv fn root_that_nobody_mentions(mut a: App, seed: u64) needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Wrong, Error, hemolith.log.Error } {
+    let opened = come_back(mut a, small())?
+    let .Some(db) = move opened else { fail Wrong.Unreadable }
+    defer db.close()
+    let s = db.open_session()?
+    defer s.close()
+    for i in 0u64..12 { app_saves(mut a, s, 10 * stir(seed * 50 + i) + 3, false)?; if i % 4 == 2 { s.tidy()? } }
+    let .Some(log) = s.log else { fail Wrong.Unhealthy }
+    s.store.turn.acquire(1)
+    let started = try start_tidy(s, log)
+    s.store.turn.release(1)
+    let begun = match move started { .Ok(b) => b, .Err(e) => fail e }
+    let .Some(Tidy { switched, state, changes, log_sizes }) = move begun else { fail Wrong.Unhealthy }
+    let saved: Option<()> = try log.finish(move switched) { mark => s.save_root(state, changes, mark, log_sizes)? }
+    s.store.file_turn.release(1)
+    if saved.is_none() { fail Wrong.Unhealthy }
+    let _ = hand_in_long(s, 1_000_000 + seed, 100_000)?
+    s.write_out()?
+    // From here on nothing works, and nothing has flushed the log.
+    Drive.set_faults(Faults { power: 1 })
+}
+
+/// Everything that uses pages of the root before is on the disk now. So there have to be two of the newest root, and either one is enough.
+test "damage: if a copy of the newest root can't be read, there's another one" (seed: u64) {
+    for which in 0u64..2 {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+            new_folder()?
+            let a = new_app()
+            root_that_nobody_mentions(mut a, seed)?
+            Drive.cut(1)
+            let newest = newest_copies(Drive.bytes(Drive.find("data"), false))
+            assert newest.len() == 2
+            Drive.set_faults(Faults { unreadable: 1u64 << newest[which] / hemolith.pages.PAGE })
+            assert outcome(a) == .Right
+        }
+    }
+}
+
+/// The first version of the store only saved one copy of a root. So this takes the other one away.
+test "damage: a root that can't be read isn't replaced by one that has lost its pages" (seed: u64) {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        new_folder()?
+        let a = new_app()
+        root_that_nobody_mentions(mut a, seed)?
+        // Everything that was written lands.
+        Drive.cut(1)
+        let data = Drive.find("data")
+        let b = Drive.bytes(data, false)
+        let newest = newest_copies(b)
+        harm(mut b, newest[1], hemolith.pages.PAGE, 9)
+        Drive.replace(data, b.view_of())
+        {
+            let file = std.sys.Fs.open("/db/data", .Read)?
+            defer std.sys.Fs.close_quiet(move file)
+            let slots = hemolith.pages.read_slots(file, LAYOUT)?
+            // This is only a test if the one before it really has lost some.
+            slots[newest[0] / hemolith.pages.PAGE - 1] = .Damaged
+            let before = hemolith.pages.newest_slot(slots) ?? { fail Wrong.Unhealthy }
+            let .Valid { root } = slots[before] else { fail Wrong.Unhealthy }
+            assert hemolith.pages.check_saved(hemolith.pages.Uncached { file }, LAYOUT, root).len() > 0
+        }
+        for _ in 0u64..3 {
+            Drive.set_faults(Faults { unreadable: 1u64 << newest[0] / hemolith.pages.PAGE })
+            assert outcome(a) == .WontOpen && Drive.bytes(data, false).view_of() == b.view_of()
+        }
+        // One day the disk can read it again.
+        Drive.set_faults(Faults {})
+        assert outcome(a) == .Right
+    }
+}
+
+/// There could be roots in both, each much newer than the last one, and nothing could say how much.
+test "damage: two root slots that can't be read stop the database from opening, and nothing is written" {
+    provide { std.sys.MemFs } {
+        for a_slot in 0u64..LAYOUT.slots {
+            for other in a_slot + 1..LAYOUT.slots {
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                    let a = new_app()
+                    history(mut a, 3, [])?
+                    let before = Drive.bytes(Drive.find("data"), false)
+                    Drive.set_faults(Faults { unreadable: 2u64 << a_slot | 2u64 << other })
+                    assert outcome(a) == .WontOpen && Drive.bytes(Drive.find("data"), false).view_of() == before.view_of()
+                    Drive.set_faults(Faults {})
+                    assert outcome(a) == .Right
+                }
+            }
+        }
+    }
+}
+
+/// Numbers in the file can be anything, even in a root that isn't damaged. Counting on from them must never overflow, because that would
+/// stop the whole program.
+test "damage: a root with a huge number is refused, or it opens" {
+    provide { std.sys.MemFs } {
+        let most = hemolith.pages.MOST
+        for n in [std.u64.MAX, std.u64.MAX - 1, most + 1, most, most - 1, most - NEW_OPENING + 1, most - NEW_OPENING, most - NEW_OPENING - 1, most - NEW_OPENING - 2, most - NEW_OPENING - 3] {
+            for (generation, number) in [(n, 1u64), (3, n), (n, n)] {
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                    create("/db", small())?
+                    let root = root_now()?
+                    {
+                        let file = std.sys.Fs.open("/db/data", .ReadWrite)?
+                        defer std.sys.Fs.close_quiet(move file)
+                        for slot in 0u64..2 { hemolith.pages.write_slot(file, LAYOUT, slot, hemolith.pages.SavedRoot { generation, number, extra: root.extra.clone(), ..root })? }
+                    }
+                    let opened = try open<Error>("/db", small(), again)
+                    match move opened {
+                        .Err(e) => assert e == Error.BadRoot && n > most - NEW_OPENING - 3,
+                        .Ok(db) => { defer db.close(); let s = db.open_session()?; defer s.close(); let _ = try save(s, 1, "a", "b"); assert generation == 3 || n < most - NEW_OPENING },
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// What comes next after the newest root has been damaged.
 @derive(Copy, Eq, Show)
 priv enum Next { Save, Tidy, Load, Close }
 
-/// The newest root goes bad while the database is in use. Nothing needs it until a root is saved again, and that must not start from an
-/// older one: its pages have been used for other things since.
+/// The newest root goes bad while the database is in use. The store never reads it again, so it doesn't notice. The next root comes from
+/// what's in memory, and must not start from an older one, because the pages of that have been used for other things since.
+///
+/// If nothing else is saved and every copy is bad, then it has to refuse the next time.
 test "damage: to the newest root, while the database is in use" (seed: u64) {
     provide { std.sys.MemFs } {
         for next in [Next.Save, .Tidy, .Load, .Close] {
-            for how in 0u64..8 {
-                provide { std.sys.MemFs, DriveState, DiskFs } {
+            for (how, all) in [(0u64, true), (1, true), (2, true), (3, true), (4, true), (5, true), (6, true), (7, true), (seed % 8, false)] {
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                     let a = new_app()
                     new_folder()?
-                    let ended = false
                     {
                         let .Some(db) = come_back(mut a, small())? else { assert false; return }
                         defer db.close()
@@ -265,21 +465,22 @@ test "damage: to the newest root, while the database is in use" (seed: u64) {
                         if next == .Tidy { app_saves(mut a, s, 10 * stir(seed * 50 + 20) + 3, false)? }
                         let data = Drive.find("data")
                         let b = Drive.bytes(data, false)
-                        harm(mut b, newest_roots(b)[0], hemolith.pages.PAGE, how)
+                        let copies = newest_copies(b)
+                        for start in copies.view_of()[..if all { copies.len() } else { 1 }] { harm(mut b, start, hemolith.pages.PAGE, how) }
                         Drive.replace(data, b.view_of())
-                        ended = match next {
+                        match next {
                             // The first save after a tidy-up has something to tell the root.
-                            .Save => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, false)).is_err(),
-                            .Tidy => (try s.tidy()).is_err(),
-                            .Load => (try app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, true)).is_err(),
-                            .Close => true,
+                            .Save => app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, false)?,
+                            .Tidy => s.tidy()?,
+                            .Load => app_saves(mut a, s, 10 * stir(seed * 50 + 21) + 3, true)?,
+                            .Close => assert copies.len() == 2,
                         }
-                        if ended != s.store.is_stopped() && next != .Close { let _ = dbg("$next, harm $how: ended $ended"); assert false }
                     }
                     Drive.all_let_go()
                     let o = outcome(a)
-                    if !ended || (o != .Right && o != .WontOpen) { let _ = dbg("$next, harm $how: ended $ended, then $o") }
-                    assert ended && (o == .Right || o == .WontOpen)
+                    let want = if next == .Close && all { Outcome.WontOpen } else { Outcome.Right }
+                    if o != want { let _ = dbg("$next, harm $how, all $all: $o") }
+                    assert o == want
                 }
             }
         }
@@ -297,7 +498,7 @@ priv fn saves_big(db: Store, from: u64, count: u64) -> bool needs { std.sys.Fs }
 /// A log file grows, maybe while a tidy-up is making a root that still has its old size. As soon as the saves are done, the power goes,
 /// and the end of that file goes missing as well. Says how many of the saves are there afterwards, or nothing if it won't open.
 priv fn grow_then_cut(during: bool) -> Option<u64> needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let options = Options { log_limit: 1 << 40, ..small() }
         let after: Vec<Vec<u8>> = []
@@ -339,7 +540,7 @@ priv fn grow_then_cut(during: bool) -> Option<u64> needs { std.sys.Fs, std.tasks
 
 /// Puts these bytes in the three files, as if the program had died, and opens the database. Says how many big records are there, or
 /// nothing if it won't open because of its log.
-priv fn count_big(files: Vec<Vec<u8>>, options: Options) -> Option<u64> needs { std.sys.Fs, Drive } fails { Error, Wrong } {
+priv fn count_big(files: Vec<Vec<u8>>, options: Options) -> Option<u64> needs { std.sys.Fs, Drive, hemolith.direct.Disk } fails { Error, Wrong } {
     for i in 0u64..3 { Drive.replace(Drive.find(NAMES[i]), files[i].view_of()) }
     Drive.all_let_go()
     let opened = try open<Error>("/db", options, again)
@@ -375,7 +576,7 @@ test "damage: a log file that has just grown is noticed when it's cut short, eve
 test "damage: a log file that grows doesn't have to wait for the tidy-up that's running" {
     // Each save makes the log's file longer, and so saves the last root again. This tries the next root in the places before and after.
     for first in 10u64..13 {
-        provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
             create("/db", small())?
             let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
             let (during, again_later): (Vec<Vec<u8>>, Vec<Vec<u8>>) = ([], [])
@@ -429,7 +630,7 @@ test "damage: a log file that grows doesn't have to wait for the tidy-up that's 
 /// A tidy-up has written some of its pages and not flushed them. Then a write makes the log's file longer, and this flush fails. Says how many
 /// writes were saved, and how many are there after the power goes too.
 priv fn grow_then_fail(flush: u64, mix: u64) -> (u64, Option<u64>) needs { std.sys.Fs, std.tasks.Tasks } fails { Error, Wrong } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
         let count: u64 = 12
@@ -483,7 +684,7 @@ priv fn save_and_grow(s: Session, i: u64) -> Option<u64> needs { std.sys.Fs } fa
 }
 
 test "damage: a log file that is still growing isn't as long as it looks" {
-    provide { std.sys.MemFs, DriveState, DiskFs, std.tasks.PoolTasks } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself, std.tasks.PoolTasks } {
         create("/db", small())?
         let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
         let files: Vec<Vec<u8>> = []
@@ -518,7 +719,7 @@ test "damage: a log file that is still growing isn't as long as it looks" {
 test "damage: a log file that loses part of a block that it never used still opens" {
     let odd: u64 = 0
     for mix in 0u64..16 {
-        provide { std.sys.MemFs, DriveState, DiskFs } {
+        provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
             create("/db", small())?
             {
                 let db = open<Error>("/db", small(), again)?
@@ -556,7 +757,7 @@ test "damage: a log file that loses part of a block that it never used still ope
 
 /// A tidy-up measures both files before it knows that either has grown. Whatever a root says about them, the next one can't say less.
 test "damage: no root ever says that a log file is shorter than an earlier one did" (seed: u64) {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         create("/db", small())?
         let db = open<Error>("/db", small(), again)?
         defer db.close()
@@ -566,7 +767,7 @@ test "damage: no root ever says that a log file is shorter than an earlier one d
         for i in 0u64..60 {
             let r = stir(seed * 100 + i)
             if r % 5 == 0 { s.tidy()? } else { save(s, 1, "k${r % 7}", "a".repeat(1 + r % 9000))? }
-            let .Some((_, _, known)) = read_extra(root_now()?.extra) else { assert false; return }
+            let .Some((_, known)) = read_note(root_now()?.extra) else { assert false; return }
             if known.sizes.0 < most.0 || known.sizes.1 < most.1 { let _ = dbg("step $i: from $most to ${known.sizes}") }
             assert known.sizes.0 >= most.0 && known.sizes.1 >= most.1
             if known.sizes != most { grew += 1 }

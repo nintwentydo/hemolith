@@ -1,0 +1,521 @@
+/// Structure changes that go through every row of a table: what the rows have afterwards, and which ones are named when some don't fit.
+///
+/// The answers here were worked out by hand, or with Python's `decimal`.
+namespace hemolith.tables
+
+/// A copy of the structure that's saved.
+priv fn structure_now(mut s: Session) -> hemolith.schema.Schema needs { std.sys.Fs } fails { Error } {
+    let m = s.start()?
+    defer m.close()
+    copy_of(m.schema())
+}
+
+priv fn copy_of(s: hemolith.schema.Schema) -> hemolith.schema.Schema { s.clone() }
+
+/// What came of a structure change in a request of its own.
+priv fn try_change(mut s: Session, changes: [hemolith.schema.Change]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error, hemolith.pages.Error } {
+    let before = fingerprint(mut s)?
+    let said = {
+        let m = s.start()?
+        defer m.close()
+        let applied = hemolith.schema.apply(m.schema(), changes, 777)?
+        provide { Tables.Stored(m) } {
+            begin_now()?
+            let done = try hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})
+            if done is .Ok(_) { save_it()? } else {
+                // Nothing but `undo` works after a refusal.
+                assert (try save_it()) == Result<(), hemolith.run.ChangeError>.Err(refused("must_undo", 0))
+                hemolith.run.Changes.undo()
+                hemolith.run.Changes.settle()?
+            }
+            verdict_on(done)
+        }
+    }
+    check_all_is_well(mut s)?
+    if said != "done" { assert fingerprint(mut s)? == before }
+    said
+}
+
+/// A refusal in short, with the last digits of each ID.
+priv fn verdict_on(done: Result<(), hemolith.run.ChangeError>) -> str {
+    match done {
+        .Ok(_) => "done",
+        .Err(.NotEmpty { step }) => "step $step needs an empty table",
+        .Err(.DoesNotFit { step, slot, rows }) => {
+            let where_at: str = match slot { .Some(x) => "slot $x", .None => "whole" }
+            "step $step $where_at: ${some_of(rows)}"
+        },
+        .Err(.SavedKeysTooLong { index, rows, .. }) => "index $index too long: ${some_of(rows)}",
+        .Err(.SavedRowsClash { index, count, first, .. }) => "index $index clash $count: ${std.text.join(["${c.repeat.lo & 0xffff}=${c.lowest.lo & 0xffff}" for c in first], " ")}",
+        .Err(.Failed(e)) => e.code.clone(),
+        .Err(e) => "$e",
+    }
+}
+
+priv fn some_of(m: hemolith.run.Misfits) -> str { "${m.count} of ${std.text.join(["${id.lo & 0xffff}" for id in m.first], " ")}" }
+
+/// One field of every row, in order of row number, printed in full.
+priv fn texts_of(schema: hemolith.schema.Schema, table: str, field: str) -> Vec<str> needs { hemolith.run.Rows } fails { hemolith.run.ReadError, hemolith.value.Error } {
+    let out: Vec<str> = []
+    let .Some(t) = schema.table_named(table) else { return out }
+    let .Some(f) = t.field_named(field) else { return out }
+    let batch = hemolith.run.RowBatch.new()
+    batch.reset(1000, 4_000_000)
+    let _ = hemolith.run.Rows.scan(t.number, .None, mut batch)?
+    for i in 0..batch.len() {
+        let .Some(row) = hemolith.value.Row.open(batch.row(i)) else { out.push("damaged"); continue }
+        // Every row was written again, so there's nothing that's older than the field.
+        match row.value(f.slot.to_u64(), f.kind) {
+            .Here(v) => out.push(if v is .Enum(c) { (schema.choice_text(c) ?? "?").to_owned() } else { hemolith.value.to_text(v)? }),
+            .Missing => out.push("-"),
+            .NotYet => out.push("not yet"),
+            .Damaged => out.push("damaged"),
+        }
+    }
+    out
+}
+
+/// Runs `body` in a request, and saves it.
+priv fn fill_table(mut s: Session, table: str, rows: [(u64, Vec<(str, hemolith.value.Value)>)]) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 0..rows.len() { let _ = put_row(m.schema(), table, rows[i].0, rows[i].1)? }
+        save_it()?
+    }
+}
+
+/// Every pair of number types that can turn into each other. Each value comes with what it has to become, or `no`.
+priv fn number_pairs() -> Vec<(hemolith.schema.NewType, hemolith.schema.NewType, Vec<(str, str)>)> {
+    [
+        (.Int, .Decimal(2), [
+            ("0", "0.00"),
+            ("-1", "-1.00"),
+            ("9223372036854775807", "9223372036854775807.00"),
+            ("-9223372036854775808", "-9223372036854775808.00"),
+        ]),
+        (.Int, .Decimal(10), [
+            ("7922816251426433759", "7922816251426433759.0000000000"),
+            ("7922816251426433760", "no"),
+            ("-7922816251426433759", "-7922816251426433759.0000000000"),
+            ("-7922816251426433760", "no"),
+            ("9223372036854775807", "no"),
+            ("3", "3.0000000000"),
+        ]),
+        (.Int, .Decimal(28), [("7", "7.0000000000000000000000000000"), ("8", "no"), ("-7", "-7.0000000000000000000000000000"), ("-8", "no"), ("0", "0.0000000000000000000000000000")]),
+        (.Int, .Float, [
+            ("0", "0"),
+            ("9007199254740992", "9007199254740992"),
+            ("9007199254740993", "no"),
+            ("9007199254740994", "9007199254740994"),
+            ("-9007199254740993", "no"),
+            ("-9223372036854775808", "-9223372036854775808"),
+            ("9223372036854775807", "no"),
+            ("9223372036854774784", "9223372036854774784"),
+            ("-3", "-3"),
+        ]),
+        (.Decimal(2), .Int, [
+            ("5.00", "5"),
+            ("5.50", "no"),
+            ("-5.00", "-5"),
+            ("0.01", "no"),
+            ("-0.01", "no"),
+            ("9223372036854775807.00", "9223372036854775807"),
+            ("9223372036854775808.00", "no"),
+            ("-9223372036854775808.00", "-9223372036854775808"),
+            ("-9223372036854775809.00", "no"),
+            ("792281625142643375935439503.35", "no"),
+            ("-0.00", "0"),
+        ]),
+        (.Decimal(4), .Decimal(2), [
+            ("1.2300", "1.23"),
+            ("1.2340", "no"),
+            ("-1.2300", "-1.23"),
+            ("0.0001", "no"),
+            ("-0.0100", "-0.01"),
+            ("7922816251426433759354395.0335", "no"),
+            ("7922816251426433759354395.0300", "7922816251426433759354395.03"),
+        ]),
+        (.Decimal(2), .Decimal(4), [
+            ("792281625142643375935439503.35", "no"),
+            ("7922816251426433759354395.03", "7922816251426433759354395.0300"),
+            ("7922816251426433759354395.04", "no"),
+            ("-7922816251426433759354395.03", "-7922816251426433759354395.0300"),
+            ("0.05", "0.0500"),
+        ]),
+        (.Decimal(2), .Decimal(0), [("3.00", "3"), ("3.10", "no"), ("-0.00", "0"), ("792281625142643375935439503.00", "792281625142643375935439503")]),
+    ]
+}
+
+test "rebuild: a number turns into another type exactly, or its row is named" {
+    let pairs = number_pairs()
+    for p in 0..pairs.len() {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let cases = pairs[p].2
+            let field = hemolith.schema.NewField { name: "v", kind: pairs[p].0.clone(), optional: true }
+            let wanted: Vec<str> = []
+            let before: Vec<(u64, u64, u64)> = []
+            {
+                let db = database_of([new_table("T", [field, int_field("n")], [["v", "n"]], .None), new_index("T", ["-v"])])?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let from = pairs[p].0.clone()
+                let was: hemolith.value.FieldType = match from { .Decimal(x) => .Decimal(x), _ => .Int }
+                let bad: Vec<u64> = []
+                let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(100, [])]
+                for i in 0..cases.len() {
+                    rows.push((i + 1, [("v", hemolith.value.read_text(cases[i].0, was)?), ("n", .Int(1))]))
+                    if cases[i].1 == "no" { bad.push(i + 1) }
+                }
+                fill_table(mut s, "T", rows)?
+                let change: hemolith.schema.Change = .SetType { table: "T", field: "v", kind: pairs[p].1.clone() }
+                if !bad.is_empty() {
+                    let named = std.text.join(["$id" for id in bad], " ")
+                    assert try_change(mut s, [change.clone()])? == "step 0 slot 2: ${bad.len()} of $named"
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } { begin_now()?; let _ = remove(m.schema(), "T", [id + 1 for id in bad], 100)?; save_it()? }
+                }
+                assert try_change(mut s, [change])? == "done"
+                wanted = ["-"]
+                for i in 0..cases.len() {
+                    if cases[i].1 == "no" { continue }
+                    // How a float is printed isn't what this is about.
+                    wanted.push(if pairs[p].1 is .Float { hemolith.value.to_text(hemolith.value.read_text(cases[i].1, .Float)?)? } else { cases[i].1.clone() })
+                }
+                before = fingerprint(mut s)?
+            }
+            check_again(before)?
+            let db = open("/db", small())?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } { assert texts_of(m.schema(), "T", "v")? == wanted }
+        }
+    }
+}
+
+test "rebuild: a row from before a field gets what the field said it had, in the new type" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        fill_table(mut s, "T", [(1, [("n", .Int(1))]), (2, [])])?
+        let half = hemolith.value.read_text("5.50", .Decimal(2))?
+        restructure_now(mut s, [
+            .AddField { table: "T", field: hemolith.schema.NewField { name: "a", kind: .Int, optional: true, default: .Some(.Value(.Int(7))) } },
+            .AddField { table: "T", field: hemolith.schema.NewField { name: "b", kind: .Decimal(2), optional: true, default: .Some(.Value(half)) } },
+            .AddField { table: "T", field: hemolith.schema.NewField { name: "c", kind: .Text, optional: true, default: .Some(.Value(.Text("old"))) } },
+        ])?
+        fill_table(mut s, "T", [(3, [("n", .Int(3))])])?
+        // Another default since then says nothing about these rows.
+        restructure_now(mut s, [.SetDefault { table: "T", field: "a", default: .Some(.Value(.Int(9))) }, .SetDefault { table: "T", field: "b", default: .None }])?
+        assert try_change(mut s, [.SetType { table: "T", field: "b", kind: .Int }])? == "step 0 slot 4: 2 of 1 2"
+        assert try_change(mut s, [.SetType { table: "T", field: "a", kind: .Decimal(1) }, .SetOptional { table: "T", field: "c", optional: false }])? == "step 1 slot 3: 1 of 3"
+        assert try_change(mut s, [.SetType { table: "T", field: "a", kind: .Decimal(1) }])? == "done"
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            assert texts_of(m.schema(), "T", "n")? == ["1", "-", "3"]
+            assert texts_of(m.schema(), "T", "a")? == ["7.0", "7.0", "-"]
+            assert texts_of(m.schema(), "T", "b")? == ["5.50", "5.50", "-"]
+            assert texts_of(m.schema(), "T", "c")? == ["old", "old", "-"]
+        }
+    }
+}
+
+/// A choice of the enum type that a field has.
+priv fn choice_in(s: hemolith.schema.Schema, table: str, field: str, choice: u16) -> hemolith.value.Value {
+    if s.table_named(table) is .Some(t) { if t.field_named(field) is .Some(f) { if f.kind is .Enum(e) { return .Enum(hemolith.value.EnumChoice { enum_type: e, choice }) } } }
+    .Missing
+}
+
+test "rebuild: an enum field that's required now can't be missing" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
+        let db = database_of([new_table("T", [size], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        fill_table(mut s, "T", [(1, [])])?
+        assert try_change(mut s, [.SetOptional { table: "T", field: "size", optional: false }])? == "step 0 slot 0: 1 of 1"
+    }
+}
+
+test "rebuild: rows keep their choice when the choices are put in another order" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
+        let db = database_of([new_table("T", [size], [], .None), new_index("T", ["size"])])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        fill_table(mut s, "T", [(1, [("size", choice_in(schema, "T", "size", 0))]), (2, [("size", choice_in(schema, "T", "size", 2))])])?
+        assert try_change(mut s, [.SetType { table: "T", field: "size", kind: .Choices(["l", "m", "s"]) }])? == "done"
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { assert texts_of(m.schema(), "T", "size")? == ["s", "l"] }
+    }
+}
+
+test "rebuild: choices go by their numbers, even when the same change gives one the name of another" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true }
+        let db = database_of([new_table("T", [size], [], .None), new_index("T", ["size"])])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        fill_table(mut s, "T", [(1, [("size", choice_in(schema, "T", "size", 0))]), (2, [("size", choice_in(schema, "T", "size", 2))]), (3, []), (4, [("size", choice_in(schema, "T", "size", 1))])])?
+        let of: hemolith.schema.EnumName = .On { table: "T", field: "size" }
+        // Someone has the choice that goes.
+        assert try_change(mut s, [.DropChoice { of: of.clone(), choice: "l" }])? == "step 0 slot 0: 1 of 2"
+        assert try_change(mut s, [.RenameChoice { of: of.clone(), choice: "s", to: "x" }, .RenameChoice { of: of.clone(), choice: "l", to: "s" }, .RenameChoice { of: of.clone(), choice: "x", to: "l" }, .SetType { table: "T", field: "size", kind: .Choices(["l", "m", "s"]) }])? == "done"
+        let m = s.start()?
+        defer m.close()
+        // What was "s" is "l" now, and the other way round.
+        provide { Tables.Stored(m) } { assert texts_of(m.schema(), "T", "size")? == ["l", "s", "-", "m"] }
+    }
+}
+
+test "rebuild: a refusal counts every row, names the lowest IDs, and is the first that applies" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([
+            new_table("A", [int_field("n"), int_field("k"), text_field("t"), ref_field("to", ["A", "B"], .Restrict)], [], .None),
+            new_table("B", [int_field("n"), text_field("t")], [], .None),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+        // The highest ID goes in first. Rows 1 to 12 have no `n`. Rows 21 to 23 have the same `k`, and so do 31 and 32.
+        let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(12 - i, [("k", .Int(100 + i.to_i64())), ("to", ref_to(a, 12 - i))]) for i in 0u64..12]
+        for id in [23u64, 21, 22] { rows.push((id, [("n", .Int(1)), ("k", .Int(5)), ("to", ref_to(b, 1))])) }
+        for id in [31u64, 32] { rows.push((id, [("n", .Int(1)), ("k", .Int(6)), ("t", .Text("long".repeat(400)))])) }
+        rows.push((40, [("n", .Int(1))]))
+        rows.push((41, [("n", .Int(1))]))
+        fill_table(mut s, "B", [(1, [("t", .Text("x"))]), (2, [("n", .Int(4)), ("t", .Text("long".repeat(300)))])])?
+        fill_table(mut s, "A", rows)?
+        let (must_a, must_b): (hemolith.schema.Change, hemolith.schema.Change) = (.SetOptional { table: "A", field: "n", optional: false }, .SetOptional { table: "B", field: "n", optional: false })
+        let only_a: hemolith.schema.Change = .SetType { table: "A", field: "to", kind: .Reference(["A"]) }
+        let one_k: hemolith.schema.Change = .AddUnique { table: "A", unique: hemolith.schema.NewUnique { fields: ["k"] } }
+        let one_n: hemolith.schema.Change = .AddUnique { table: "A", unique: hemolith.schema.NewUnique { fields: ["n"] } }
+        assert try_change(mut s, [must_a.clone()])? == "step 0 slot 0: 12 of 1 2 3 4 5 6 7 8 9 10"
+        assert try_change(mut s, [only_a])?.ends_with(": 3 of 21 22 23")
+        // The first table comes first, whatever order they were asked for in.
+        assert try_change(mut s, [must_b.clone(), must_a.clone()])? == "step 1 slot 0: 12 of 1 2 3 4 5 6 7 8 9 10"
+        // Nothing clashes on a missing value, and there are 12 of those as well as two with nothing in `k`.
+        assert try_change(mut s, [one_k.clone()])?.ends_with("clash 3: 22=21 23=21 32=31")
+        assert try_change(mut s, [one_n.clone()])?.ends_with("clash 6: 22=21 23=21 31=21 32=21 40=21 41=21")
+        // The first rule by number is the one that was asked for first.
+        assert try_change(mut s, [one_n.clone(), one_k.clone()])?.ends_with("clash 6: 22=21 23=21 31=21 32=21 40=21 41=21")
+        assert try_change(mut s, [one_k.clone(), one_n.clone()])?.ends_with("clash 3: 22=21 23=21 32=31")
+        // A key that's too long comes before a clash, and after a row that doesn't fit, even in a later table.
+        assert try_change(mut s, [one_k.clone(), new_index("A", ["t"])])?.ends_with("too long: 2 of 31 32")
+        assert try_change(mut s, [new_index("B", ["t"]), new_index("A", ["-t", "n"])])?.ends_with("too long: 1 of 2")
+        assert try_change(mut s, [new_index("A", ["t"]), must_b])? == "step 1 slot 0: 1 of 1"
+        // Nothing got in the way of the next request.
+        fill_table(mut s, "B", [(3, [("n", .Int(9))])])?
+        // Here the rows that clash are the very last ones in the index, with nothing after them.
+        restructure_now(mut s, [new_table("C", [int_field("n")], [], .None)])?
+        fill_table(mut s, "C", [(51, [("n", .Int(1))]), (52, [("n", .Int(9))]), (53, [("n", .Int(9))])])?
+        assert try_change(mut s, [.AddUnique { table: "C", unique: hemolith.schema.NewUnique { fields: ["n"] } }])?.ends_with("clash 1: 53=52")
+        // The later table's index has the lower number here, so its entries come out of the sort first.
+        assert try_change(mut s, [new_index("B", ["-n"]), new_index("A", ["k", "-n"])])? == "done"
+    }
+}
+
+/// A table where each field is one that some change makes stricter, with rows from before most of the fields and after.
+priv fn stricter_ones() -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None), new_table("T", [int_field("first")], [], .None)])?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        fill_table(mut s, "A", [(1, [])])?
+        fill_table(mut s, "B", [(2, [])])?
+        fill_table(mut s, "T", [(1, [("first", .Int(1))])])?
+        let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m", "l"]), optional: true, default: .Some(.Value(.Text("m"))) }
+        let must = hemolith.schema.NewField { name: "must", kind: .Int, default: .Some(.Value(.Int(4))) }
+        restructure_now(mut s, [
+            .AddField { table: "T", field: size }, .AddField { table: "T", field: must }, .AddField { table: "T", field: int_field("plain") },
+            .AddField { table: "T", field: ref_field("to", ["A", "B", "T"], .Restrict) },
+        ])?
+        let schema = structure_now(mut s)?
+        let (a, b) = (number_of_table(schema, "A"), number_of_table(schema, "B"))
+        fill_table(mut s, "T", [
+            (2, [("must", .Int(1)), ("size", choice_in(schema, "T", "size", 0)), ("to", ref_to(a, 1)), ("plain", .Int(1))]),
+            (3, [("must", .Int(1)), ("size", choice_in(schema, "T", "size", 2)), ("to", ref_to(b, 2)), ("first", .Int(3)), ("plain", .Int(2))]),
+        ])?
+    }
+    db
+}
+
+test "rebuild: only fields that ask for more than before are looked at, and each of those is" {
+    let of: hemolith.schema.EnumName = .On { table: "T", field: "size" }
+    let price: hemolith.schema.Check = hemolith.schema.Check { name: .None, text: "must >= 0" }
+    // `slot 1` is `size`, `slot 2` is `must`, `slot 3` is `plain` and `slot 4` is `to`.
+    let cases: Vec<(Vec<hemolith.schema.Change>, str)> = [
+        ([.SetOptional { table: "T", field: "first", optional: false }], "step 0 slot 0: 1 of 2"),
+        // The row that's older than the field shows nothing in it.
+        ([.SetOptional { table: "T", field: "plain", optional: false }], "step 0 slot 3: 1 of 1"),
+        // It shows "m" for `size`, and nobody has that saved.
+        ([.SetOptional { table: "T", field: "size", optional: false }], "done"),
+        ([.SetDefault { table: "T", field: "size", default: .None }, .DropChoice { of: of.clone(), choice: "m" }], "step 0 slot 1: 1 of 1"),
+        ([.DropChoice { of: of.clone(), choice: "l" }], "step 0 slot 1: 1 of 3"),
+        ([.SetType { table: "T", field: "to", kind: .Reference(["A", "T"]) }], "step 0 slot 4: 1 of 3"),
+        ([.SetType { table: "T", field: "to", kind: .Reference(["A", "B"]) }], "done"),
+        ([.AddCheck { table: "T", check: price.clone() }], "done"),
+    ]
+    for i in 0..cases.len() {
+        // By itself, and with a rule that asks for a look at the rows without saying at what.
+        for with_check in [false, true] {
+            if with_check && i + 1 == cases.len() { continue }
+            provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+                let db = stricter_ones()?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let changes = cases[i].0.clone()
+                if with_check { changes.push(.AddCheck { table: "T", check: price.clone() }) }
+                assert try_change(mut s, changes)? == cases[i].1
+            }
+        }
+    }
+}
+
+test "rebuild: both ends of a link can still be found from the other side when the ends change, and the last field is one of them" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let from: hemolith.schema.NewEnds = .From { start: "a", end: "b" }
+        let between: hemolith.schema.NewEnds = .Between { a: "a", b: "b" }
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None),
+            new_table("K", [int_field("n"), end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(from.clone())),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        let p = number_of_table(schema, "P")
+        fill_table(mut s, "P", [(1, []), (2, []), (3, [])])?
+        // One row goes the other way, and one has the same row at both ends.
+        fill_table(mut s, "K", [(11, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))]), (12, [("a", ref_to(p, 3)), ("b", ref_to(p, 1))]), (13, [("a", ref_to(p, 2)), ("b", ref_to(p, 2))])])?
+        // Every index is compared with the rows after each of these.
+        for ends in [Option<hemolith.schema.NewEnds>.None, .Some(from.clone()), .Some(between.clone()), .None, .Some(between), .Some(from)] {
+            let changes: Vec<hemolith.schema.Change> = [.SetEnds { table: "K", ends: .None }]
+            if ends.is_some() { changes.push(.SetEnds { table: "K", ends: ends.clone() }) }
+            assert try_change(mut s, changes)? == "done"
+        }
+    }
+}
+
+test "rebuild: a new field counts as what the same list says older rows have" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        fill_table(mut s, "T", [(1, []), (2, [("n", .Int(2))])])?
+        let size = hemolith.schema.NewField { name: "size", kind: .Choices(["s", "m"]), optional: true, default: .Some(.Value(.Text("m"))) }
+        let new: Vec<hemolith.schema.Change> = [.AddField { table: "T", field: size }, .SetDefault { table: "T", field: "size", default: .None }]
+        let gone = new.clone()
+        gone.push(.DropChoice { of: .On { table: "T", field: "size" }, choice: "m" })
+        assert try_change(mut s, gone)? == "step 0 slot 1: 2 of 1 2"
+        assert try_change(mut s, new)? == "done"
+    }
+}
+
+test "rebuild: a row that would be too long to save is named, and isn't cut short" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [text_field("a"), text_field("b"), int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        let half = "x".repeat(500_000)
+        // How long the second text can be, so that the row is saved with nothing to spare.
+        let empty = row_of(schema, "T", [("a", .Text(half.clone())), ("b", .Text("y".repeat(500_000))), ("n", .Int(1))])?.len() - 500_000
+        let most = hemolith.value.MAX_ROW_BYTES - empty
+        fill_table(mut s, "T", [(1, [("a", .Text(half.clone())), ("b", .Text("y".repeat(most))), ("n", .Int(1))])])?
+        fill_table(mut s, "T", [(2, [("a", .Text(half.clone())), ("b", .Text("y".repeat(most - 40))), ("n", .Int(1))])])?
+        let longer: Option<()> = try fill_table(mut s, "T", [(3, [("a", .Text(half)), ("b", .Text("y".repeat(most + 1))), ("n", .Int(1))])])
+        assert longer.is_none()
+        // A decimal takes more bytes than a small number.
+        let longer_n: hemolith.schema.Change = .SetType { table: "T", field: "n", kind: .Decimal(20) }
+        assert try_change(mut s, [longer_n.clone()])? == "step 0 whole: 1 of 1"
+        // A field that doesn't fit comes first, even if a later change is to blame for it.
+        fill_table(mut s, "T", [(4, [("n", .Int(1))])])?
+        assert try_change(mut s, [longer_n, .SetOptional { table: "T", field: "b", optional: false }])? == "step 1 slot 1: 1 of 4"
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } { assert texts_of(m.schema(), "T", "n")? == ["1", "1", "1"] }
+    }
+}
+
+test "rebuild: a file in the database's folder that isn't the database's stays the same, whether an index is built or refused" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let db = database_of([new_table("T", [int_field("n")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // It's enough rows that the entries don't fit in memory, and two of them clash.
+        let rows: Vec<(u64, Vec<(str, hemolith.value.Value)>)> = [(i, [("n", .Int(if i == 300 { 1 } else { i.to_i64() }))]) for i in 1u64..=300]
+        fill_table(mut s, "T", rows)?
+        let own = std.bytes.of_str("My shopping list")
+        std.sys.Fs.write("/db/sort", own)?
+        let before = names_in("/db")?
+        assert before.contains("sort")
+        assert try_change(mut s, [new_index("T", ["n"])])? == "done"
+        assert std.sys.Fs.read("/db/sort")? == own && names_in("/db")? == before
+        assert try_change(mut s, [.AddUnique { table: "T", unique: hemolith.schema.NewUnique { fields: ["n"] } }])?.ends_with("clash 1: 300=1")
+        assert std.sys.Fs.read("/db/sort")? == own && names_in("/db")? == before
+    }
+}
+
+priv fn names_in(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = [e.name.clone() for e in std.sys.Fs.list(folder)?]
+    names.sort()
+    names
+}
+
+priv fn kind_field(name: str) -> hemolith.schema.NewField { hemolith.schema.NewField { name: name.clone(), kind: .Enum("Kind"), optional: true } }
+
+priv fn a_kind(schema: hemolith.schema.Schema, choice: u16) -> hemolith.value.Value { choice_in(schema, "T", "a", choice) }
+
+priv fn drop_kind(choice: u64) -> hemolith.schema.Change { .DropChoice { of: .Named("Kind"), choice: "c$choice" } }
+
+test "rebuild: rows that lost different things are each told by the step that took it" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let kinds: Vec<str> = ["c$i" for i in 0..60u64]
+        let db = database_of([.CreateType { name: "Kind", choices: kinds }, new_table("Other", [kind_field("k")], [], .None), new_table("T", [kind_field("a"), int_field("n"), kind_field("b")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let schema = structure_now(mut s)?
+        fill_table(mut s, "T", [(1, [("a", a_kind(schema, 50)), ("b", a_kind(schema, 3))]), (2, [("a", a_kind(schema, 3)), ("b", a_kind(schema, 41))]), (3, [("a", a_kind(schema, 59)), ("b", a_kind(schema, 41))]), (4, [("b", a_kind(schema, 59))])])?
+        // Nobody has these. Each is a step for `Other.k`, one for `a` and one for `b`, in that order.
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(c) for c in 10u64..40]
+        assert try_change(mut s, changes)? == "done"
+        // Rows 2 and 3 have the first of these that anyone has, in `b`.
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(40), drop_kind(41), drop_kind(42), drop_kind(50)]
+        assert try_change(mut s, changes)? == "step 5 slot 2: 2 of 2 3"
+        let changes: Vec<hemolith.schema.Change> = [drop_kind(40), drop_kind(50), drop_kind(41)]
+        assert try_change(mut s, changes)? == "step 4 slot 0: 1 of 1"
+        // The same when the field changes its type as well, and every row is written again.
+        let next: hemolith.schema.Change = .CreateType { name: "Next", choices: ["c$i" for i in 0..60u64] }
+        let turn: hemolith.schema.Change = .SetType { table: "T", field: "a", kind: .Enum("Next") }
+        assert try_change(mut s, [next.clone(), drop_kind(50), turn.clone()])?.ends_with(": 1 of 1")
+        assert try_change(mut s, [next, turn])? == "done"
+        let m = s.start()?
+        defer m.close()
+        provide { Tables.Stored(m) } {
+            assert texts_of(m.schema(), "T", "a")? == ["c50", "c3", "c59", "-"]
+        }
+    }
+}

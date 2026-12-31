@@ -3,14 +3,16 @@
 
     conformance_server.py PASSWORD_FILE [MISTAKE]
 
-It prints its port, and stops when its standard input ends. Then it prints how many times it made its mistake.
+It prints its port, and stops when its standard input ends. Then it prints how many times it made its mistake, and how
+many databases are left.
 MISTAKES has them all, and conformance_check.py uses them to see that a wrong server fails.
 
-It's here so that conformance_target.py can be tried before Hemolith can answer real queries. It has one user, `ann`,
-and makes a database when it first hears its name. It keeps everything in memory and does one request at a time.
+It's here to try conformance_target.py without building Hemolith, and with a server that's wrong. It has one user, `ann`,
+and the only things it can manage are databases. It keeps everything in memory and does one request at a time.
 """
 
 import base64
+import copy
 import json
 import re
 import sys
@@ -26,6 +28,7 @@ from conformance.reference import text as language
 from conformance.reference.check import Checker
 from conformance.reference.errors import Refused as CantParse
 from conformance.reference.serve import Server as Reference
+from conformance.reference.structure_text import Alter
 
 STATUS = {"unknown_table": 404, "work_limit": 422, "check_failed": 409, "unique_clash": 409, "missing_row": 409, "delete_blocked": 409, "id_taken": 409, "not_one": 409,
           "needs_value": 409}
@@ -42,31 +45,45 @@ MISTAKES = {
     "maybe_done": "refuses, and says that the request may have happened",
     "failed": "refuses with the status for a fault of its own",
     "one_way": "gives a two-way link from one of its ends only",
+    "not_empty": "gives a new database what was in the one before it",
+    "old_values": "says that a field is empty in every row of a table that has been changed, when it's asked what's saved",
+    "field_left": "does nothing when it's told to drop a field, and says that it did",
 }
 FIELDS = ("database", "query", "parameters", "write_id", "time_limit_ms", "row_limit", "read_only")
 
 
 class Rows:
-    """The parameters of one request that were sent as `{"table": …, "id": …}`, and the ones that were used as a row.
+    """The parameters of one request that were sent as `{"table": …, "id": …}`.
 
-    The reference is told both rows and JSON in one form, and takes such an object for a row wherever one fits. Hemolith
-    is told which of the two it is. So here, JSON is never a row, and a row that nothing uses as one is an error."""
+    The reference is told both rows and JSON in one form, and takes such an object for a row unless it's set into a JSON
+    field. Hemolith is told which of the two it is. So here, JSON is never a row. And a row has to have a table that's
+    there and a good ID, even where it's only kept as JSON."""
 
-    sent, used = set(), set()
-
-
-as_a_row = Checker.reference
+    sent = set()
 
 
-def reference(self, node, kind):
-    name = node.said.removeprefix("$")
-    if name not in Rows.sent:
-        return node
-    Rows.used.add(name)
-    return as_a_row(self, node, kind)
+could_be_a_row, as_it_was = Checker.names_a_row, Checker.new_value
 
 
-Checker.reference = reference
+def names_a_row(self, tree):
+    return could_be_a_row(self, tree) and tree.name in Rows.sent
+
+
+def new_value(self, tree, wanted, scope):
+    if wanted.name == "json" and names_a_row(self, tree):
+        self.reference(tree)
+    return as_it_was(self, tree, wanted, scope)
+
+
+Checker.names_a_row, Checker.new_value = names_a_row, new_value
+
+
+def altered_in(query):
+    """The tables that a request changes, under the names they have after it."""
+    if not re.search(r"\balter\s+table\b", query, re.I):
+        return set()
+    changes = [s for s in language.parse(query) if isinstance(s, Alter)]
+    return {name for s in changes for name in (s.table, *(e.to for e in s.edits if e.what == "rename to"))}
 
 
 class Refusal(Exception):
@@ -108,12 +125,14 @@ class Handler(BaseHTTPRequestHandler):
 
     def answer(self, body, length):
         server = self.server
-        if self.path not in ("/query", "/structure") or not length.isdigit():
+        if self.path not in ("/query", "/structure", "/manage") or not length.isdigit():
             raise Refusal(400, "bad_request", "This isn't a request.")
         if self.headers.get("Authorization") != "Basic " + base64.b64encode(f"ann:{server.password}".encode()).decode():
             raise Refusal(401, "bad_login", "The name or password is wrong.")
         if self.headers.get("Content-Type") != "application/json" or not self.headers.get("Host"):
             raise Refusal(400, "bad_request", "A header is missing.")
+        if self.path == "/manage":
+            return self.manage(body)
         try:
             parts = typed.members_of(body.decode(), halves=True)
             parameters = typed.members_of(parts.get("parameters", "{}"), halves=True)
@@ -123,17 +142,22 @@ class Handler(BaseHTTPRequestHandler):
         if set(parts) - set(FIELDS):
             raise Refusal(400, "bad_request", "There's a field that isn't known.")
         with server.lock:
-            Rows.sent, Rows.used = set(), set()
+            Rows.sent = set()
             given = ",".join(f"{json.dumps(name)}:{for_the_reference(name, raw)}" for name, raw in parameters.items())
-            reference = server.databases.setdefault(database, Reference())
+            if database not in server.databases:
+                raise Refusal(404, "unknown_database", "There's no database of that name.")
+            reference = server.databases[database]
+            before = copy.deepcopy(reference.db) if server.mistake == "field_left" and " drop column " in query else None
             found = reference.answer(f'{{"ask":{json.dumps(query)},"params":{{{given}}}}}'.encode())
             if "error" in found and server.mistake == "table_left":
                 self.leave_a_table(reference, query)
+            if "error" not in found and before:
+                reference.db = before
+                server.made += 1
         if "error" in found:
             raise self.refusal(found["error"], query)
-        if Rows.sent - Rows.used:
-            raise Refusal(400, "type_mismatch", f"These were sent as rows, and nothing here takes a row: {sorted(Rows.sent - Rows.used)}")
-        self.spoil(query, found)
+        server.altered |= {(database, name) for name in altered_in(query)}
+        self.spoil(database, query, found)
         text = ""
         if "columns" in found:
             rows = json.dumps(found["rows"], ensure_ascii=False)
@@ -142,7 +166,28 @@ class Handler(BaseHTTPRequestHandler):
             text = '"columns":' + json.dumps([{"name": n, "type": t} for n, t in found["columns"]]) + ',"rows":' + rows + ","
         return "{" + text + f'"changed":{found["changed"]},"complete":true}}'
 
-    def spoil(self, query, found):
+    def manage(self, body):
+        try:
+            parts = {name: json.loads(raw) for name, raw in typed.members_of(body.decode()).items()}
+        except ValueError as e:
+            raise Refusal(400, "bad_json", f"The body can't be read: {e}") from None
+        action, name, server = parts.get("action"), parts.get("database"), self.server
+        if set(parts) != {"action", "database"} or action not in ("create_database", "remove_database") or not typed.is_name(name):
+            raise Refusal(400, "bad_request", "This small server only makes and removes databases.")
+        with server.lock:
+            if action == "remove_database":
+                if name not in server.databases:
+                    raise Refusal(404, "unknown_database", "There's no database of that name.")
+                server.last = server.databases.pop(name)
+            elif name in server.databases:
+                raise Refusal(409, "name_taken", "There's already a database of that name.")
+            else:
+                left_over = server.mistake == "not_empty" and server.last is not None
+                server.databases[name] = server.last if left_over else Reference()
+                server.made += left_over
+        return '{"complete":true}'
+
+    def spoil(self, database, query, found):
         """Makes the mistake that this server was started with, wherever it fits, and counts it."""
         rows, before = found.get("rows", []), json.dumps(found)
         whats_saved = query.startswith("select id as c")        # That's how conformance_target.py asks.
@@ -160,6 +205,9 @@ class Handler(BaseHTTPRequestHandler):
                 found["rows"] = [[*row, 1] for row in rows]
             case "read_changes" if whats_saved:
                 found["changed"] = 99
+            case "old_values" if whats_saved and (database, query.split(" from ")[-1]) in self.server.altered:
+                for row in rows:
+                    row[1:] = [None] * len(row[1:])
             case "one_way" if " from paths(" in query and rows:
                 found["rows"] = [row for i, row in enumerate(rows) if row[0] not in [r[0] for r in rows[:i]]]
         self.server.made += json.dumps(found) != before
@@ -194,8 +242,8 @@ class Handler(BaseHTTPRequestHandler):
             before[-1] = before[-1][:error["column"] - 1]
             start = len("\n".join(before).encode())
             made.error["position"] = {"start": start, "end": start, "line": error["line"], "column": error["column"]}
-        if "blockers" in error:
-            made.error["details"] = {"blockers": error["blockers"]}
+        if details := {k: error[k] for k in ("blockers", "misfits") if k in error}:
+            made.error["details"] = details
         if mistake in ("maybe_done", "failed"):
             self.server.made += 1
             made.status, made.error["maybe_done"] = (500, False) if mistake == "failed" else (made.status, True)
@@ -225,7 +273,8 @@ class ConformanceServer(ThreadingHTTPServer):
             raise SystemExit(f"There's no mistake called {mistake!r}. They are: {', '.join(MISTAKES)}")
         super().__init__(("127.0.0.1", 0), Handler)
         self.mistake, self.made = mistake, 0        # What to get wrong, and how often it has.
-        self.password, self.databases, self.lock = password, {}, threading.Lock()
+        self.altered = set()                        # Each table that was changed, with its database.
+        self.password, self.databases, self.last, self.lock = password, {}, None, threading.Lock()
 
 
 if __name__ == "__main__":
@@ -235,4 +284,4 @@ if __name__ == "__main__":
     print(made.server_port, flush=True)
     threading.Thread(target=made.serve_forever, daemon=True).start()
     sys.stdin.read()
-    print(made.made, flush=True)
+    print(made.made, len(made.databases), flush=True)

@@ -6,7 +6,7 @@ You talk to it over HTTP, in one query language for both.
 
 > **Hemolith is new, and there's no release yet.** The way it keeps files on the disk can change from one version to the next, and a newer version doesn't have to open an older one's files.
 >
-> **Never keep your only copy of anything in it.** It has [known faults](differences.md#known-faults), and the worst can lose a whole database if its disk keeps failing.
+> **Never keep your only copy of anything in it.** It has [known faults](differences.md#known-faults), and some of them can lose data.
 
 <!-- data: shipments -->
 
@@ -57,6 +57,8 @@ order by first.number
 | [What it doesn't do](differences.md) | What's missing, and what's different from Postgres and Neo4j |
 
 There's also [a client library for Blood](../hemolith/client/README.md).
+
+To work on Hemolith's own code, start with [the map](../hemolith/README.md).
 
 ## About the examples
 

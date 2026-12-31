@@ -12,7 +12,7 @@ priv fn restructure_here(changes: [hemolith.schema.Change]) -> hemolith.run.Stru
 }
 
 test "layer: a structure number is never used twice, and a database with a gap in them opens again" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", small())?
         let before: Vec<(u64, u64, u64)> = []
         for round in 0u64..2 {
@@ -55,7 +55,7 @@ test "layer: a structure number is never used twice, and a database with a gap i
 }
 
 test "layer: a request has to be checked against the newest structure of the same database" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let (s, other) = (db.open_session()?, db.open_session()?)
@@ -92,7 +92,7 @@ test "layer: a request has to be checked against the newest structure of the sam
 }
 
 test "layer: calls in the wrong order are refused, and a request that's left open is undone" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -145,7 +145,7 @@ test "layer: calls in the wrong order are refused, and a request that's left ope
 }
 
 test "layer: nothing a caller passes in makes it trap" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([
             new_table("P", [int_field("n")], [["n"]], .None),
             new_table("Knows", [end_field("a", "P", .Cascade), end_field("b", "P", .Restrict)], [["a", "b"]], .Some(.Between { a: "a", b: "b" })),
@@ -237,7 +237,7 @@ test "layer: nothing a caller passes in makes it trap" {
 }
 
 test "layer: once a change is saved, nothing reads from before it, however the next request ends" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("n")], [["n"]], .None)])?
         defer db.close()
         let (s, other) = (db.open_session()?, db.open_session()?)
@@ -293,7 +293,7 @@ test "layer: once a change is saved, nothing reads from before it, however the n
 }
 
 test "layer: a row has to be written for the table as it is now" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("T", [int_field("a"), int_field("b")], [], .None)])?
         defer db.close()
         let s = db.open_session()?
@@ -332,7 +332,7 @@ test "layer: a row has to be written for the table as it is now" {
 }
 
 test "layer: after a change that failed, nothing can be read until it's undone" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let db = database_of([new_table("P", [int_field("n")], [], .None), new_table("C", [ref_field("p", ["P"], .Restrict)], [], .None), new_index("P", ["n"])])?
         defer db.close()
         let s = db.open_session()?
@@ -378,7 +378,7 @@ priv fn still_answers(m: view Moment, p: u32) needs { hemolith.run.Rows } fails 
     assert known.id.number == m.structure().number && [t.name.clone() for t in known.schema.tables()] == ["P", "A", "B"]
 }
 
-priv fn ask_for_the_structure(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } {
+priv fn ask_for_the_structure(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, hemolith.direct.Disk } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } {
     let db = database_of([new_table("P", [int_field("n")], [["n"]], .None), new_table("A", [int_field("n")], [], .None), new_table("B", [int_field("n")], [], .None)])?
     defer db.close()
     let s = db.open_session()?
@@ -415,10 +415,10 @@ priv fn ask_for_the_structure(w: Watch) needs { std.sys.Fs, std.sys.Clock, std.s
     check_all_is_well(mut s)?
 }
 
-priv fn with_ask_for_the_structure(w: Watch) needs { std.sys.Random } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } { provide { std.sys.MemFs, Watching(w) } { ask_for_the_structure(w)? } }
+priv fn with_ask_for_the_structure(w: Watch) needs { std.sys.Random, std.sys.Fs } fails { Error, hemolith.schema.Error, hemolith.run.ChangeError, hemolith.run.ReadError } { provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Watching(w) } { ask_for_the_structure(w)? } }
 
 test "layer: after a change that failed, the structure is still the one from before it" {
-    provide { std.sys.Random.Fixed } { with_ask_for_the_structure(new_watch())? }
+    provide { std.sys.MemFs, std.sys.Random.Fixed } { with_ask_for_the_structure(new_watch())? }
 }
 
 /// Fields with this much text make a row that takes exactly as many bytes as one can.
@@ -459,7 +459,7 @@ priv fn saved_bytes(mut s: Session, table: str, number: u64) -> Vec<u8> needs { 
 }
 
 test "layer: any row that a request can write can be saved, whatever its references add" {
-    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         create("/db", roomy())?
         for is_new in [true, false] {
             let db = open("/db", roomy())?
@@ -510,7 +510,7 @@ test "layer: any row that a request can write can be saved, whatever its referen
 /// That takes 16 bytes away, and puts back one byte, 4 for the new field's place, and the default.
 test "layer: a row that would get too long when its reference is cleared stays, and the refusal names it" {
     for (size, fits) in [(11u64, true), (12, false), (200, false)] {
-        provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
             create("/db", roomy())?
             let db = open("/db", roomy())?
             defer db.close()
@@ -555,5 +555,86 @@ test "layer: a row that would get too long when its reference is cleared stays, 
             assert saved_bytes(mut s, "P", 1)?.is_empty() == fits
             check_all_is_well(mut s)?
         }
+    }
+}
+
+/// The names of the tables in the newest moment, as a new session sees them, and whether it had to work the structure out.
+priv fn names_now(db: Database) -> (Vec<str>, bool) needs { std.sys.Fs } fails { Error } {
+    let s = db.open_session()?
+    defer s.close()
+    let had = s.plan.with { p => p.number }
+    let m = s.start()?
+    defer m.close()
+    ([t.name.clone() for t in m.schema().tables()], m.structure().number != had)
+}
+
+test "layer: a new session starts with the last one's structure, and never uses one that's out of date" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        {
+            let db = database_of([new_table("A", [int_field("n")], [], .None)])?
+            defer db.close()
+            // The first one works it out, and the others don't have to.
+            assert names_now(db)? == (["A"], true)
+            for _ in 0..3 { assert names_now(db)? == (["A"], false) }
+
+            // Three sessions that all have the old one, and give it back after somebody has changed it.
+            {
+                let (one, two, three) = (db.open_session()?, db.open_session()?, db.open_session()?)
+                defer one.close()
+                defer two.close()
+                defer three.close()
+                for _ in 0..2 {
+                    let (a, b) = (one.start()?, two.start()?)
+                    defer a.close()
+                    defer b.close()
+                    assert a.schema().table_named("A").is_some() && b.schema().table_named("A").is_some()
+                }
+                restructure_now(mut three, [.RenameTable { table: "A", to: "B" }])?
+                // An old moment keeps its own.
+                let m = one.start()?
+                defer m.close()
+                assert m.schema().table_named("B").is_some()
+            }
+            // Whichever they're handed, all of them say what's there now. Taken together, that's every one that was kept.
+            {
+                let (one, two, three, four) = (db.open_session()?, db.open_session()?, db.open_session()?, db.open_session()?)
+                defer one.close()
+                defer two.close()
+                defer three.close()
+                defer four.close()
+                let (a, b, c, d) = (one.start()?, two.start()?, three.start()?, four.start()?)
+                defer a.close()
+                defer b.close()
+                defer c.close()
+                defer d.close()
+                for m in [a.schema(), b.schema(), c.schema(), d.schema()] { assert [t.name.clone() for t in m.tables()] == ["B"] }
+            }
+
+            // A change that was undone was never anybody's structure, and the next change has another number.
+            {
+                let s = db.open_session()?
+                defer s.close()
+                let m = s.start()?
+                defer m.close()
+                provide { Tables.Stored(m) } {
+                    begin_now()?
+                    let _ = restructure_here([new_table("Undone", [int_field("n")], [], .None)])?
+                    hemolith.run.Changes.undo()
+                }
+            }
+            assert names_now(db)? == (["B"], false)
+            {
+                let s = db.open_session()?
+                defer s.close()
+                restructure_now(mut s, [new_table("C", [int_field("n")], [], .None)])?
+                // This session hasn't looked since, so what it gives back is old.
+            }
+            assert names_now(db)? == (["B", "C"], true)
+            assert names_now(db)? == (["B", "C"], false)
+        }
+        // Another time that it's open has nothing from this one.
+        let db = open("/db", small())?
+        defer db.close()
+        assert names_now(db)? == (["B", "C"], true)
     }
 }

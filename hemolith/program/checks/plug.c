@@ -3,7 +3,7 @@
 // cc -shared -fPIC -O2 -o libplug.so plug.c -ldl, then start the program with LD_PRELOAD=libplug.so, PLUG_ROOT=FOLDER, and any of:
 //
 //   PLUG_JOURNAL=FILE   Notes each change to a file or folder in FOLDER before it's made, with what it takes to undo it, and each
-//                       flush that worked. When the program has been killed, plug.py undoes any part of what wasn't flushed, as a
+//                       flush that worked or was made to fail. When the program has been killed, plug.py undoes any part of what wasn't flushed, as a
 //                       power cut could.
 //   PLUG_STOP=N         The program is killed when it's about to make its Nth change or flush.
 //   PLUG_FAIL=FILE      When this file is there, the next flush of a file whose path contains its first line fails with EIO, once.
@@ -43,6 +43,7 @@ enum {
     ZEROS = 7,     // a write over nothing but zeros. The rest is how many there were (u64). New files are full of these.
     CUT = 8,       // the offset, and the old bytes, of what went when a file was made shorter
     NEVER = 9,     // the change to a name with this number failed, so it never happened
+    FAILED = 10,   // a flush that was made to fail
 };
 struct head { uint32_t kind, path_len; uint64_t offset, len, number; };
 
@@ -365,7 +366,13 @@ static int flush(int fd, int (*real)(int)) {
     int was_dirty = *dirty(path);
     *dirty(path) = 0;
     pthread_mutex_unlock(&turn);
-    if (should_fail(fd, path, was_dirty)) { errno = EIO; return -1; }
+    if (should_fail(fd, path, was_dirty)) {
+        pthread_mutex_lock(&turn);
+        note(FAILED, path, 0, 0, NULL);
+        pthread_mutex_unlock(&turn);
+        errno = EIO;
+        return -1;
+    }
     pthread_mutex_lock(&turn);
     step();
     uint64_t before = journal_len;

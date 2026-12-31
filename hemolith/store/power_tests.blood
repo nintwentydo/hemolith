@@ -2,7 +2,7 @@
 namespace hemolith.store
 
 /// The power goes at `at` on the first day, and again on the next two days, often while it's still opening. Says what went wrong.
-priv fn three_cuts(seed: u64, steps: u64, at: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs, Drive } {
+priv fn three_cuts(seed: u64, steps: u64, at: u64, mix: u64) -> Option<Wrong> needs { std.sys.Fs, Drive, hemolith.direct.Disk } {
     try {
         new_folder()?
         let a = new_app()
@@ -26,7 +26,7 @@ priv fn three_cuts(seed: u64, steps: u64, at: u64, mix: u64) -> Option<Wrong> ne
 
 /// How many writes and flushes this day has when nothing goes wrong, and how many steps it ends with.
 priv fn quiet_day(seed: u64, steps: u64) -> (Counts, u64, Option<Wrong>) needs { std.sys.Fs } {
-    provide { std.sys.MemFs, DriveState, DiskFs } {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         let a = new_app()
         let wrong = try { new_folder()?; Drive.set_faults(Faults {}); if live(mut a, small(), seed, steps)? { Option<Wrong>.None } else { Option<Wrong>.Some(Wrong.Unreadable) } } catch { e => .Some(e) }
         (Drive.counts(), a.steps.len(), wrong)
@@ -43,7 +43,7 @@ priv fn cut_everywhere(seed: u64, steps: u64, mixes: u64, first: u64, every: u64
     let at = first
     while at <= counts.edges {
         for mix in 0u64..mixes {
-            provide { std.sys.MemFs, DriveState, DiskFs } {
+            provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
                 cuts += 1
                 if three_cuts(seed, steps, at, mix + at * 8) is .Some(w) { return (cuts, .Some((at, mix, w))) }
             }
@@ -68,4 +68,44 @@ test "power: any mix of unflushed pieces leaves every saved write" (seed: u64) {
     let _ = dbg("day ${1 + seed / 8}: $cuts power cuts, first bad ${bad.is_some()}")
     if bad is .Some(b) { let _ = dbg("bad at write or flush ${b.0}, mix ${b.1}: ${b.2}") }
     assert bad.is_none()
+}
+
+/// The file has just grown, and a root needs the pages at its new end. If their flush leaves out how long the file is, the root can be on
+/// the disk while the file goes back to what it was.
+test "power: a root never gets to the disk before the length of the file does" {
+    let options = Options { log_limit: 1 << 40, burst: 8_388_608, ..small() }
+    let (at, finished) = (0u64, false)
+    provide { std.sys.MemFs } {
+        while !finished {
+            at += 1
+            assert at < 40
+            for mix in 0u64..16 {
+                provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+                    create("/db", options)?
+                    {
+                        let db = open<Error>("/db", options, long_again)?
+                        defer db.close()
+                        let s = db.open_session()?
+                        defer s.close()
+                        // The first save after opening saves the root again, and that would flush the length too.
+                        save_long(s, 0, 10)?
+                        save_long(s, 1, 200_000)?
+                        Drive.set_faults(Faults { power: at })
+                        finished = (try s.tidy()).is_ok()
+                        // Closing would save more.
+                        Drive.set_faults(Faults { power: 1 })
+                    }
+                    Drive.set_faults(Faults {})
+                    Drive.cut(mix)
+                    let db = open<Error>("/db", options, long_again)?
+                    defer db.close()
+                    let s = db.open_session()?
+                    defer s.close()
+                    assert db.stats().live * hemolith.pages.PAGE > 200_000
+                    is_healthy(s)?
+                }
+            }
+        }
+    }
+    assert at > 4
 }

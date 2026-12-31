@@ -22,7 +22,10 @@ priv struct Telling {
 pub fn Ready.explain(r: Ready, text: [u8]) -> str {
     let out: Vec<u8> = []
     let t = Telling { text, schema: r.schema(), before: r.known.schema }
-    for i in 0..r.steps.len() { tell_step(r.plan, t, mut out, r.steps[i]) }
+    for i in 0..r.steps.len() {
+        tell_step(r.plan, t, mut out, step_at(r, i, false))
+        if quicker_for(r, i).is_some() { line(mut out, 1, "If something could point at a missing row by then, look at every row that might need it.") }
+    }
     std.text.from_utf8_lossy(out)
 }
 

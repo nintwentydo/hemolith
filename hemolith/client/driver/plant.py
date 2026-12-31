@@ -38,16 +38,23 @@ def tool(words):
     return "tool", words
 
 
+def managing(words):
+    """A check of the tool's commands for users, roles and databases."""
+    return "managing", words
+
+
 PAGE = ("page", "")
 
 # What's planted, the file, the code to look for, what goes in its place, and the check that has to notice.
 # Some need more than one change, and those have a list of (file, code, instead).
 MISTAKES = [
+    ("a list of users can leave out what a manager hands out", L + "manage.blood",
+     "    for u in users { if (u.kind is .Manager) != u.hands_out.is_some() { return false } }\n", "", test("a list of users says what each manager can hand out")),
     # --- What to do after each try
     ("a try that nobody knows about is forgotten", L + "decide.blood",
-     ".Unsure => s.maybe_happened = s.is_write,", ".Unsure => (),", test("every order")),
+     ".Write => s.maybe_happened = true,", ".Write => (),", test("every order")),
     ("a write that's asked about again starts as if it never went", L + "decide.blood",
-     "maybe_happened: is_write && id_was_given,", "maybe_happened: is_write && id_was_given && false,", reply("a bad login for an earlier write")),
+     "maybe_happened: sort == .Write && id_was_given,", "maybe_happened: sort == .Write && id_was_given && false,", reply("a bad login for an earlier write")),
     ("every refusal is worth another try", L + "decide.blood",
      '(status == 408 || status == 503) && code != "broken_answer"', 'status > 0 && code != ""', reply("a bad login")),
     ("maybe_done isn't looked at", L + "decide.blood",
@@ -62,6 +69,30 @@ MISTAKES = [
      "status != 500 && ", "", reply("a 500 that says")),
     ("it says to ask again when that tells nothing", L + "decide.blood",
      """ && code != "write_id_reused" && code != "damaged_reply" && code != "saved_without_answer\"""", "", test("only says to ask again")),
+    ("a write that happened sounds unclear", L + "client.blood",
+     'if happened { return "This write happened. $said" }', "", test("a write that surely happened says so first")),
+    ("a claim of a save is believed with the wrong status", L + "attempt.blood",
+     'status == 500 && e.code == "saved_without_answer"', 'e.code == "saved_without_answer"', test("only the server's own way of saying it")),
+    ("a claim of a save is believed with the wrong marks", L + "attempt.blood",
+     '"saved_without_answer" && e.maybe_done()', '"saved_without_answer"', test("only the server's own way of saying it")),
+    ("a claim of a save is believed before all of the request went", L + "attempt.blood",
+     "if !all_sent { came.happened = false }", "", reply("from a server that never had all of it")),
+    ("half an answer proves that a write happened", L + "attempt.blood",
+     "if says_complete(held.view_of()) {", "if true {", reply("a type from a later version, and then")),
+    ("an answer with an error in it is complete", L + "attempt.blood",
+     "complete && !failed && rest.at_end()", "complete && rest.at_end()", test("an answer is only complete if")),
+    ("an answer is complete with something after it", L + "attempt.blood",
+     "complete && !failed && rest.at_end()", "complete && !failed", test("an answer is only complete if")),
+    ("an answer is complete with another field after the mark", L + "attempt.blood",
+     'complete = f.key_raw == b"complete" && f.value.as_bool()?', 'complete = complete || f.key_raw == b"complete" && f.value.as_bool()?', test("an answer is only complete if")),
+    ("an app never hears that a write happened", L + "client.blood",
+     "write_id: work.write_id, happened, tries }", "write_id: work.write_id, tries }", reply("its answer couldn't be written")),
+    ("a change to users is marked as a write that happened", L + "client.blood",
+     "came.happened && ending is .Unknown && work.sort == .Write", "came.happened && ending is .Unknown", reply("a change to users that's saved")),
+    ("a read with half an answer isn't tried again", L + "attempt.blood",
+     "if says_complete(held.view_of()) {", "if work.sort == .Read || says_complete(held.view_of()) {", reply("and then nothing, in a read")),
+    ("a used write ID puts a doubt on this write", L + "client.blood",
+     """if code == "write_id_reused" { return said.clone() }""", "", test("puts no doubt on this write")),
     ("waits don't get longer", L + "decide.blood",
      "std.num.min(wait.saturating_mul(2), longest_ms)", "std.num.min(wait, longest_ms)", test("each wait doubles")),
     ("Retry-After is ignored", L + "decide.blood",
@@ -78,7 +109,7 @@ MISTAKES = [
     ("an answer that names no request is taken", L + "attempt.blood",
      "reply.request.is_none() && reply.status == 200 {", "reply.request.is_none() && reply.status == 0 {", reply("a reply with no name")),
     ("a late refusal that names no request is taken", L + "attempt.blood",
-     "&& (line.reused || work.write_id.is_some())", "&& !line.reused && work.write_id.is_some()", reply("a refusal with no name on a used")),
+     "&& (line.reused || work.sort != .Read)", "&& !line.reused && work.sort != .Read", reply("a refusal with no name on a used")),
     ("a connection with bytes left over is kept", [
         (L + "attempt.blood", "clean = body.done && line.rx.is_empty() && reply.keep", "clean = body.done && reply.keep"),
         (L + "socket.blood", "    if !line.rx.is_empty() { return false }\n", "")], reply("bytes left after a reply")),
@@ -152,6 +183,46 @@ MISTAKES = [
      "        if t.kind is .Unclosed { return .InQuotes }\n", "", test("where a request ends")),
     ("the server isn't told that a read only reads", L + "client.blood",
      "read_only: write_id.is_none(),", "read_only: false,", tool("requests go as they are")),
+    # --- Users, roles and databases
+    ("a change is sent again after nobody knows", L + "decide.blood",
+     ".Change => return .Stop(.Unknown),", ".Change => s.maybe_happened = true,", test("every order")),
+    ("the same, over a network", L + "decide.blood",
+     ".Change => return .Stop(.Unknown),", ".Change => s.maybe_happened = true,", test("when connections break")),
+    ("a change goes as a read", L + "manage.blood",
+     "{ .Read } else { .Change }", "{ .Read } else { .Read }", reply("a change that gets")),
+    ("a change's refusal with no name is believed", L + "attempt.blood",
+     "(line.reused || work.sort != .Read)", "(line.reused || work.sort == .Write)", reply("a change that gets a refusal with no name")),
+    ("a change goes on a connection that may be closing", L + "attempt.blood",
+     "if work.sort == .Change { .None } else { take_idle(c) }", "take_idle(c)", reply("a change never uses a kept connection")),
+    ("a change's connection is kept", L + "attempt.blood",
+     "if keep && work.sort != .Change {", "if keep {", reply("a change's connection isn't kept")),
+    ("a change is tried again when that can't help", L + "decide.blood",
+     """ && code != "not_saved" && code != "ids_run_out" && code != "random_failed"
+        && code != "no_users" && code != "lost_request\"""", "", reply("every code in the format's table")),
+    ("what the server says about a change is repeated", L + "attempt.blood",
+     "{ came.refusal = .Some(in_own_words(about, e)) }", "{ let _ = in_own_words(about, e) }", reply("a password that comes back in its message")),
+    ("a code that nobody knows is repeated", L + "manage.blood",
+     "Error.new(e.kind, UNKNOWN_REFUSAL,", "Error.new(e.kind, e.code,", reply("a password that comes back as its code")),
+    ("nobody hears that a database can't be opened", L + "manage.blood",
+     "        \"database_unavailable\" => ", "        \"database_unavailable_\" => ", reply("every code in the format's table")),
+    ("a name comes out of the server's words", L + "manage.blood",
+     "    if names.len() == 1 { return .Some(quoted_name(names[0])) }\n", "    if message.len() > 1 { return .Some(shortened(message, 100)) }\n", test("nothing that a server says")),
+    ("one of two names is picked by chance", L + "manage.blood",
+     "        if found.is_some() { return .None }\n", "", test("which name it's about")),
+    ("a refusal in our own words loses maybe_done", L + "manage.blood",
+     "if e.maybe_done() { said.with_maybe_done() } else { said }", "said", test("nothing that a server says")),
+    ("any answer will do for a change", L + "manage.blood",
+     "if !fits(change, found) {", "if !fits(change, found) && until == 0 {", reply("a password that comes back as a password it made")),
+    ("half a password will do", L + "manage.blood",
+     "    n >= LEAST_PASSWORD_CHARACTERS\n", "    n > 0\n", reply("and half of one came")),
+    ("a password with a line break will do", L + "manage.blood",
+     "if c <= 0x20 || ", "if ", reply("and one with a line break came")),
+    ("someone else's removal will do", L + "manage.blood",
+     "found is .Removed(names) && names.contains(user)", "found is .Removed(_)", reply("a removal of someone else")),
+    ("a lost change doesn't say to look first", L + "client.blood",
+     "else if work.sort == .Change { unknown_change(said) }", "else if work.sort == .Change { said }", reply("a change that gets nothing")),
+    ("a request with no database is sent", L + "client.blood",
+     "    if database.is_empty() {\n", "    if database.is_empty() && limit == 0 {\n", test("needs a database")),
     # --- The password, and where it goes
     ("any address will do", L + "settings.blood",
      "if !is_this_machine(ip) && !s.allow_unprotected {", 'if !is_this_machine(ip) && given == "" {', test("only this machine")),
@@ -241,11 +312,11 @@ MISTAKES = [
      "so it wasn't sent.\")\n        worst = worse(worst, WRONG_USAGE)", "so it wasn't sent.\")", tool("the shell from a pipe")),
     # --- Replies that can't be shown to be about this request
     ("a refusal of a write with no name is believed on a new connection", L + "attempt.blood",
-     "&& (line.reused || work.write_id.is_some())", "&& line.reused", reply("an old refusal with no name, on a later try")),
+     "&& (line.reused || work.sort != .Read)", "&& line.reused", reply("an old refusal with no name, on a later try")),
     ("the same, on the first try", L + "attempt.blood",
-     "&& (line.reused || work.write_id.is_some())", "&& line.reused", reply("an old refusal with no name, on the first try")),
+     "&& (line.reused || work.sort != .Read)", "&& line.reused", reply("an old refusal with no name, on the first try")),
     ("a late refusal that names no request is taken for a read", L + "attempt.blood",
-     "&& (line.reused || work.write_id.is_some())", "&& work.write_id.is_some()", reply("a refusal of a read with no name on a used")),
+     "&& (line.reused || work.sort != .Read)", "&& work.sort != .Read", reply("a refusal of a read with no name on a used")),
     ("a refusal that names another request is believed", L + "attempt.blood",
      "if reply.request is .Some(other) && other != id {", "if reply.status == 200 && reply.request is .Some(other) && other != id {", reply("an old refusal with another request's name")),
     ("a refusal with no name means that nothing ran", L + "attempt.blood",
@@ -316,7 +387,8 @@ MISTAKES = [
      "    let watching = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch { _ => return NO_ANSWER }\n"
      "    defer { std.sys.Signals.close(move watching) ?? () }\n    let p = new_printer(o.format, false, source)\n", tool("ctrl c anywhere else")),
     ("a stopped write waits for the server", C + "stop.blood",
-     "std.sys.Process.exit(say_stopped(ask, o, source))", "let _ = say_stopped(ask, o, source)", tool("a stopped write ends at once")),
+     "{ std.sys.Process.exit(match what { .Write { ask, connection, .. } => say_stopped(ask, connection, source), .Change(e) => say_change_stopped(e) }) }",
+     "{ let _ = match what { .Write { ask, connection, .. } => say_stopped(ask, connection, source), .Change(e) => say_change_stopped(e) } }", tool("a stopped write ends at once")),
     ("nobody looks at the signals if there's only one thread", C + "stop.blood",
      "if !has_second_thread() {", "if false {", tool("ctrl c works with few threads")),
     ("an answer that came isn't taken into account", C + "run.blood",
@@ -324,7 +396,87 @@ MISTAKES = [
     ("a stopped shell's command loses its backslashes", C + "stop.blood",
      "if c == 0x5c { out.push(\"\\\\\\\\\") }", "if c == 0x5c { out.push(\"\\\\\") }", tool("a stopped shell gives the whole command")),
     ("a stopped shell's command leaves out the database", C + "stop.blood",
-     "    if o.database is .Some(name) { command.push(\" --database ${quoted(name)}\") }\n", "", tool("a stopped shell gives the whole command")),
+     "    if o.database is .Some(name) { command.push(with_value(\"--database\", name)) }\n", "", tool("a stopped shell gives the whole command")),
+    # --- The tool's commands for users, roles and databases
+    ("a stopped change says that nothing changed", C + "manage.blood",
+     '"Stopped. This change may or may not have happened."', '"Stopped. Nothing changed."', managing("a stopped change is never a failure")),
+    ("a stopped change says that, as well as not knowing", C + "manage.blood",
+     '"Stopped. This change may or may not have happened."', '"Stopped. This change may or may not have happened. No answer came, so most likely nothing changed."', managing("a stopped change is never a failure")),
+    ("an unclear change sounds refused", L + "manage.blood",
+     "The server gave a code that", "The server refused this with a code that", reply("when it may have happened")),
+    ("a stopped change says that it happened", C + "manage.blood",
+     "    say_lines(lines)\n    UNKNOWN\n}\n\n/// The same, once", "    say_lines(lines)\n    WORKED\n}\n\n/// The same, once", managing("a stopped change ends at once")),
+    ("a change isn't watched for a stop", C + "manage.blood",
+     "    send_watched(db, .Change(e), .Command).code", "    send_change(db, e, std.sync.Atomic.new(SENDING)).code", managing("a stopped change ends at once")),
+    ("a made password is in the message too", C + "manage.blood",
+     'if found is .Password(_) { lines[0].push(" The password is', 'if found is .Password(text) { lines[0].push(" The password $text is', managing("a made password comes out once")),
+    ("a made password isn't on a line of its own", C + "manage.blood",
+     'std.bytes.of_str("$text\\n")', 'std.bytes.of_str("Password: $text\\n")', managing("a made password comes out once")),
+    ("a password that can't be written out is lost without a word", C + "manage.blood",
+     "if wrote is .Err(why) {", "if wrote is .Err(why) && false {", managing("a password that cannot be written out")),
+    ("a password that can't be written out is in the error", C + "manage.blood",
+     "couldn't be written out: ${why.kind.message()}.", "couldn't be written out: ${why.kind.message()} ${if found is .Password(text) { text } else { \"\" }}.", managing("a password that cannot be written out")),
+    ("a password may go to a closed output", C + "manage.blood",
+     "if !chosen.choose_password && goes_nowhere() {", "if !chosen.choose_password && goes_nowhere() && false {", managing("a password that cannot be written out")),
+    ("names that couldn't be shown are lost without a word", C + "manage.blood",
+     "if told.is_err() && matters {", "if told.is_err() && matters && false {", managing("a password that cannot be written out")),
+    ("a stop while the password is written says nothing about it", C + "manage.blood",
+     "    if makes_one { say_lines", "    if makes_one && false { say_lines", managing("a stop while the password is written")),
+    ("Hemolith may make your own password", C + "manage.blood",
+     "if is_own(o.name, o.login) && !o.chosen", "if is_own(o.name, o.login) && false && !o.chosen", managing("your own password has to be chosen")),
+    ("the steps for your own password try the old one first", C + "manage.blood",
+     "let new = Login { password_file: if e.from is .File(path) { .Some(path.clone()) } else { .None }, ..e.login.clone() }", "let new = e.login.clone()", managing("a lost change of your own password")),
+    ("the second time that a password is typed doesn't matter", C + "manage.blood",
+     '    if ask_password("The same again: ")? != password {', '    if ask_password("The same again: ")?.is_empty() {', managing("a chosen password never shows")),
+    ("a new password in a file that others can read is fine", C + "connect.blood",
+     'read_own_file(option, path) catch', 'std.sys.Fs.read_regular_bounded(path, MAX_PASSWORD_FILE + 1) catch', managing("a chosen password never shows")),
+    ("an option with a password in it is only checked at its start", C + "main.blood",
+     'if name.contains("pass") ||', 'if name.starts_with("--pass") ||', managing("a new password is never an option")),
+    ("with no table, a role gets all of them", [
+        (C + "manage.blood", "if narrow && o.table.is_empty() != o.all_tables {", "if false {"),
+        (C + "manage.blood", "if o.all_tables { found.push(", "if o.all_tables || o.table.is_empty() { found.push(")], managing("nothing is wider than what was typed")),
+    ("structure can stand beside a table", C + "manage.blood",
+     "if wide && (narrow ||", "if wide && false && (narrow ||", managing("nothing is wider than what was typed")),
+    ("export of one database is export of them all", C + "manage.blood",
+     "{ found.push(.Export { database: .Some(database.clone()) }); continue }", "{ found.push(.Export { database: .None }); continue }", managing("nothing is wider than what was typed")),
+    ("many tables can each get something else", C + "manage.blood",
+     "if o.allow.len() > 1 && o.table.len() > 1 {", "if false {", managing("nothing is wider than what was typed")),
+    ("a change goes out with nobody to watch for Ctrl-C", C + "stop.blood",
+     ".Err(why) => return say_unwatched(what, source, why.kind.message()) }", ".Err(_) => return send_it(db, what, source, at) }", managing("nothing goes out if nobody can watch")),
+    ("a try that never went out settles the write", C + "stop.blood",
+     "return Ended { code: UNKNOWN, lost: .Some(Lost { id, can_ask: true }) }", "return Ended { code: UNKNOWN, lost: .None }", tool("never goes out settles nothing")),
+    ("a try that never went out says that nothing changed", C + "stop.blood",
+     "return Ended { code: UNKNOWN, lost: .Some(Lost { id, can_ask: true }) }", "return Ended { code: NO_ANSWER, lost: .Some(Lost { id, can_ask: true }) }", tool("never goes out settles nothing")),
+    ("a write that never went out may have happened", C + "stop.blood",
+     "&& !ask.write_id_is_new && ", "&& ", managing("nothing goes out if nobody can watch")),
+    ("a login is told to take the password of its own name", C + "manage.blood",
+     ".CreateUser { user, .. } if is_own(user, e.login) => [look, again],", "", managing("what it shows works for names with a dash")),
+    ("an option is shown after the name", C + "manage.blood",
+     'command("user password$option", [user.clone()], e.login)}"', 'command("user password", [user.clone()], e.login)}$option"', managing("what it shows works for names with a dash")),
+    ("a user that starts with a dash is shown with a space", C + "manage.blood",
+     'if value.starts_with("-") { " $option=${quoted(value)}" } else', 'if false { "" } else', managing("what it shows works for names with a dash")),
+    ("nobody hears that the first change can come last", C + "manage.blood",
+     "The first request can still arrive after that, and then the password you were shown stops working. ", "", managing("the first change can still come last")),
+    ("the steps for your own password forget that the first change can come between them", C + "manage.blood",
+     "If that says bad_login too, or nobody", "If nobody", managing("the first change can still come last")),
+    ("add allows change", C + "manage.blood",
+     ".Read => .Read, .Add => .Add,", ".Read => .Read, .Add => .Change,", managing("nothing is wider than what was typed")),
+    ("a database goes without being asked about", C + "manage.blood",
+     "if !o.yes { make_sure(o.name)? }", "if !o.yes && std.sys.Stdio.is_tty(0) { make_sure(o.name)? }", managing("a database goes only if")),
+    ("any name will do to remove a database", C + "manage.blood",
+     "if typed != name {", "if typed.is_empty() {", managing("a database goes only if")),
+    ("a lost change says to look at the wrong list", C + "manage.blood",
+     '=> "role list",', '=> "user list",', managing("a lost change is sent once")),
+    ("a lost user add doesn't say how to get a password that works", C + "manage.blood",
+     '            "If that says name_taken, the user may be yours from this time. To get a password that works, run: ${command("user password", [user.clone()], e.login)}",\n', "", managing("a lost change is sent once")),
+    ("a lost change is explained as a write", C + "manage.blood",
+     "if !(why.ending is .Unknown) { return", "if true { return", managing("a lost change is sent once")),
+    ("nobody hears who else was removed", C + "manage.blood",
+     "for name in names if name != user]", "for name in names if name != user && false]", managing("every command does what it says")),
+    ("a role that allows nothing isn't in the list", C + "lists.blood",
+     "if permissions.is_empty() { rows.push(", "if permissions.is_empty() && false { rows.push(", managing("lists are what the server says")),
+    ("a list doesn't say how far a permission goes", C + "lists.blood",
+     '(action_name(action), "all tables"', '(action_name(action), "one table"', managing("lists are what the server says")),
 ]
 
 
@@ -357,7 +509,7 @@ def check(folder, stand_in, built, which):
     else:
         if trouble := program(folder, built, "hemolith/cli", "hemolith-cli"):
             return False, [], trouble
-        command = [C + "checks/checks.py", "--tool", "hemolith-cli", "--stand-in", stand_in, "--only", words]
+        command = [C + ("checks/manage.py" if kind == "managing" else "checks/checks.py"), "--tool", "hemolith-cli", "--stand-in", stand_in, "--only", words]
     _, said, code = run([sys.executable, *command], folder)
     if kind != "page" and code == 0 and "fine " not in said:
         return False, [], f"nothing is called '{words}'"
@@ -388,10 +540,10 @@ def plant(folder, stand_in, mistake):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, with | between choices")
+    parser.add_argument("--only", default="", help="plant only the mistakes with these words in their description, or that this kind of check has to notice, with | between choices")
     parser.add_argument("--at-once", type=int, default=10, help="how many to run at the same time")
     a = parser.parse_args()
-    chosen = [m for m in MISTAKES if any(words in m[0] for words in a.only.split("|"))]
+    chosen = [m for m in MISTAKES if any(words in m[0] or words == m[-1][0] for words in a.only.split("|"))]
     if not chosen:
         sys.exit("No mistake has those words.")
     started = time.monotonic()

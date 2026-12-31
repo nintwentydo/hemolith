@@ -4,7 +4,8 @@
     python3 conformance/run.py --target "python3 hemolith/client/checks/conformance_target.py HOST:PORT USER PASSWORD_FILE"
 
 It reads `open`, `ask` and `dump` lines, as conformance/format.md describes, and sends what they need with the client
-in typed.py. It uses conformance's parser to learn which tables and fields there are, and nothing else from there.
+in typed.py. The user has to be an admin, because each `open` gets a database of its own, and the one before it is
+removed. It uses conformance's reference to follow which tables and fields there are, and nothing else from there.
 Set CONFORMANCE to the folder that holds conformance/ if it isn't the top of this repo.
 
 Values go on to the runner in the server's own digits, because writing one again could tidy up a mistake.
@@ -14,22 +15,29 @@ Three things can't be seen from outside:
 - Which end of a two-way link was saved as `a`. It gives the order the link was loaded with while both ends are the
   same, and otherwise the row with the smaller ID first. conformance_check.py compares those two as a pair.
 - A row that a reference names, if it can be in several tables. It asks each table about each of its rows instead.
-- Which tables there are. It asks about each one that a request tried to make, even if the request was refused.
+- Which tables and fields there are. It asks about each one that a request tried to make, even if the request was refused,
+  and about each one that should be gone.
 """
 
+import contextlib
 import dataclasses
 import json
 import os
 import re
+import secrets
 import sys
+import time
 from pathlib import Path
 
 import typed
 
 sys.path.insert(0, os.environ.get("CONFORMANCE") or str(Path(__file__).resolve().parents[3]))
 
+from conformance.reader import BadQuestion, add_tables  # noqa: E402
 from conformance.reference import text as language  # noqa: E402
 from conformance.reference.errors import Refused as CantParse  # noqa: E402
+from conformance.reference.schema import Schema  # noqa: E402
+from conformance.reference.structure_text import Alter  # noqa: E402
 
 
 class NotOverHttp(Exception):
@@ -40,23 +48,51 @@ class WrongAnswer(Exception):
     """The server answered, and the answer can't be right whatever the question was."""
 
 
-def make_empty_database(client, number):
-    """STILL TO DO: make a new, empty database with `POST /manage`, and delete the one before it.
+def make_empty_database(client, made):
+    """Makes a new, empty database for the client to use, and removes the ones that are left in `made`.
 
-    conformance_server.py makes one when it first hears its name, so for now a new name is all this takes. A real
-    server needs to be asked, and this is the only place to change. Without the deleting, a run leaves about a
-    thousand behind. The user needs the right to do both.
+    The user has to be an admin. Each name is new, because nobody can be sure that an old one is free again.
     """
-    client.database = f"conformance_{os.getpid()}_{number}"
+    remove_databases(client, made)
+    name = f"conformance_{os.getpid()}_{secrets.token_hex(6)}"
+    made.append(name)       # First, because it may be there even if no answer comes.
+    try:
+        manage(client, "create_database", database=name)
+    except (typed.Refused, typed.NotRun):
+        made.pop()          # This surely made nothing. If there's one of that name, it's somebody else's.
+        raise
+    client.database = name
 
 
-def sent(raw, is_row=False):
+def remove_databases(client, made):
+    while made:
+        try:
+            manage(client, "remove_database", database=made[-1])
+        except typed.Refused as e:
+            if e.code != "unknown_database":
+                raise
+        made.pop()
+
+
+def manage(client, action, **fields):
+    """Sends a change again only if the server was busy, and surely did nothing."""
+    for left in reversed(range(5)):
+        try:
+            return client.manage(action, **fields)
+        except typed.Refused as e:
+            if e.status != 503 or not left:
+                raise
+            time.sleep(e.retry_after or 1)
+
+
+def sent(raw, only_json):
     """A parameter in conformance's form, as the server wants it. Both are JSON text, so no digit is lost."""
-    if is_row:
+    if could_be_a_row(raw) and not only_json:
         return raw
-    if raw[0] in "{[":
+    is_float = raw[0] in "-0123456789" and re.search("[.eE]", raw)
+    if raw[0] in "{[" or is_float and only_json:
         return f'{{"json":{raw}}}'
-    if raw[0] in "-0123456789" and re.search("[.eE]", raw):
+    if is_float:
         return f'{{"float":{raw}}}'      # Without this it would be an exact decimal.
     return raw
 
@@ -69,10 +105,10 @@ def could_be_a_row(raw):
 
 
 def params_in(tree, tables):
-    """Each parameter in a request, with whether a row fits where it stands.
+    """Each parameter in a request, with whether it's set into a JSON field there.
 
-    conformance has one form for a row and for JSON with the same two names, and says which it is by where it stands.
-    A row fits on either side of a comparison, because JSON can't be compared, and in a field that references a table."""
+    conformance has one form for a row and for JSON with the same two names. It's only JSON where it's set into a JSON
+    field, and a row everywhere else."""
     if isinstance(tree, language.Param):
         yield tree.name, False
     elif isinstance(tree, (list, tuple)):
@@ -81,13 +117,11 @@ def params_in(tree, tables):
     elif dataclasses.is_dataclass(tree):
         for part in dataclasses.fields(tree):
             value = getattr(tree, part.name)
-            if isinstance(tree, language.Compare) and isinstance(value, language.Param):
-                yield value.name, True
-            elif part.name == "sets":
-                types = {f.name: f.type for f in tables[tree.table].fields} if tree.table in tables else {}
+            if part.name == "sets":
+                types = {f.name: f.type.name for f in tables[tree.table].fields.values()} if tree.table in tables else {}
                 for name, _, given in value:
                     if isinstance(given, language.Param):
-                        yield given.name, name == "id" or types.get(name) == "references"
+                        yield given.name, types.get(name) == "json"
                     else:
                         yield from params_in(given, tables)
             else:
@@ -96,7 +130,16 @@ def params_in(tree, tables):
 
 class Target:
     def __init__(self, client):
-        self.client, self.opened, self.tables, self.pairs, self.tried = client, 0, {}, {}, set()
+        self.client, self.made = client, []
+        self.forget()
+
+    def forget(self):
+        """`tried` and `tried_fields` hold every name that a table or a field had, or that a request tried to give one."""
+        self.schema, self.pairs, self.tried, self.tried_fields = Schema(), {}, set(), set()
+
+    @property
+    def tables(self):
+        return self.schema.tables
 
     def answer(self, line):
         parts = typed.members_of(line, halves=True)     # Half of a character is for the server to refuse.
@@ -106,9 +149,15 @@ class Target:
             if "ask" in parts:
                 params = typed.members_of(parts["params"], halves=True) if parts.get("params", "null") != "null" else {}
                 text = json.loads(parts["ask"])
-                rows = self.rows_among(text, params)
-                return self.ask(text, {name: sent(raw, name in rows) for name, raw in params.items()})
-            return self.dump()
+                only_json = self.only_json(text) if params else ()
+                return self.ask(text, {name: sent(raw, only_json is None or name in only_json) for name, raw in params.items()})
+            try:
+                return self.dump()
+            except Exception:
+                # run.py kills this program if it can't give a dump, so the database has to go now.
+                with contextlib.suppress(typed.Refused, typed.NotRun, typed.Unsure):
+                    remove_databases(self.client, self.made)
+                raise
         except typed.Refused as e:
             return self.refusal(e)
         except NotOverHttp as e:
@@ -126,9 +175,11 @@ class Target:
                          f"{json.dumps(e.error.get('maybe_done'))}, so it may have happened. It was {e.code}: {e.message}")
         found = {"code": e.code, "message": e.message}
         found |= {k: v for k, v in e.error.get("position", {}).items() if k in ("line", "column")}
-        blockers = e.error.get("details", {}).get("blockers")
-        if blockers:        # The server says more about each than a question asks.
-            found["blockers"] = [{k: b.get(k) for k in ("table", "field", "count")} for b in blockers]
+        details = e.error.get("details", {})
+        if details.get("blockers"):      # The server says more about each than a question asks.
+            found["blockers"] = [{k: b.get(k) for k in ("table", "field", "count")} for b in details["blockers"]]
+        if "misfits" in details:
+            found["misfits"] = details["misfits"]
         return json.dumps({"error": found})
 
     def send(self, query, parameters=None, path="/query", writes=None):
@@ -160,16 +211,35 @@ class Target:
         return found
 
     def learn(self, text):
-        """Remembers the tables that a request made."""
-        if re.search(r"\bcreate\b", text, re.I):
-            self.tables |= {s.table: s for s in language.parse(text) if isinstance(s, language.Create)}
+        """Follows what a request did to the structure. A name that's gone after it mustn't be there any more."""
+        old, self.schema = self.tables, self.after(text)
+        self.tried |= set(old) - set(self.tables)
+        for name, table in old.items():
+            self.tried_fields |= set(table.fields) - set(self.tables[name].fields if name in self.tables else ())
+
+    def after(self, text):
+        """The structure as this request leaves it, or as it is if conformance's reference doesn't take the request."""
+        try:
+            return add_tables(self.schema.copy(), text, changes=True)
+        except BadQuestion:
+            return self.schema
 
     def remember(self, text):
-        """The names of the tables that a request tried to make. It may not have made them, or not even be a good request."""
-        if not re.search(r"\bcreate\b", text, re.I):
+        """The names a request tried to give tables and fields. It may not have done it, or not even be a good request."""
+        if not re.search(r"\b(create|alter)\b", text, re.I):
             return
         try:
-            self.tried |= {s.table for s in language.parse(text) if isinstance(s, language.Create)}
+            for s in language.parse(text):
+                if isinstance(s, language.Create):
+                    self.tried.add(s.table)
+                for e in s.edits if isinstance(s, Alter) else ():
+                    match e.what:
+                        case "rename to":
+                            self.tried.add(e.to)
+                        case "rename column":
+                            self.tried_fields.add(e.to)
+                        case "add column":
+                            self.tried_fields.add(e.value.name)
         except CantParse:
             for name in re.findall(r"\bcreate\s+table\s+(\w+)", text, re.I):
                 try:
@@ -178,26 +248,19 @@ class Target:
                 except CantParse:
                     pass        # No table can have this name.
 
-    def rows_among(self, text, params):
-        """The parameters that say which row they mean."""
-        maybe = {name for name, raw in params.items() if could_be_a_row(raw)}
-        if not maybe:
-            return maybe
+    def only_json(self, text):
+        """The parameters that only go into JSON fields. If one goes somewhere else too, a row that's there works in both.
+        None if the request can't be read, because then the server refuses it before it looks at them."""
         try:
             statements = language.parse(text)
         except CantParse:
-            return set()        # The server refuses it before it looks at them.
-        tables = self.tables | {s.table: s for s in statements if isinstance(s, language.Create)}
-        uses = {use for use in params_in(statements, tables) if use[0] in maybe}
-        both = {name for name, _ in uses if {(name, True), (name, False)} <= uses}
-        if both:
-            raise NotOverHttp(f"{sorted(both)} would have to be a row and JSON at once, and a request says which one it is.")
-        return {name for name, is_row in uses if is_row}
+            return None
+        uses = set(params_in(statements, self.after(text).tables))
+        return {name for name, _ in uses} - {name for name, is_json in uses if not is_json}
 
     def open(self, given):
-        self.opened += 1
-        make_empty_database(self.client, self.opened)
-        self.tables, self.pairs, self.tried = {}, {}, set()
+        make_empty_database(self.client, self.made)
+        self.forget()
         schema, rows = json.loads(given.get("schema", '""')), typed.members_of(given.get("rows", "{}"))
         if schema.strip():
             self.send(schema, path="/structure")
@@ -224,9 +287,9 @@ class Target:
                 there.add(json.loads(row["id"]))
                 sets = [f"id = {named(row['id'])}"]
                 # Every field is set, because one that's left out would get its starting value.
-                for f in self.tables[table].fields if table in self.tables else ():
+                for f in self.fields(table):
                     sets.append(f"{f.name} = " + self.value(f, row.get(f.name, "null"), named))
-                if table not in self.tables or set(row) - {"id"} - {f.name for f in self.tables[table].fields}:
+                if table not in self.tables or set(row) - {"id"} - set(self.tables[table].fields):
                     raise NotOverHttp(f"{table} has a row that doesn't fit it.")
                 going.append(f"insert into {table} set " + ", ".join(sets))
                 ends = self.two_ways(table)
@@ -237,9 +300,11 @@ class Target:
             if changed != len(going):
                 raise WrongAnswer(f"{len(going)} rows went in, and the answer says {changed}")
 
+    def fields(self, table):
+        return tuple(self.tables[table].fields.values()) if table in self.tables else ()
+
     def needs(self, table, row):
-        fields = self.tables[table].fields if table in self.tables else ()
-        return {json.loads(row[f.name])["id"] for f in fields if several(f) and row.get(f.name, "null") != "null"}
+        return {json.loads(row[f.name])["id"] for f in self.fields(table) if several(f) and row.get(f.name, "null") != "null"}
 
     def value(self, f, raw, named):
         if raw == "null":
@@ -247,11 +312,11 @@ class Target:
         if several(f):
             row = json.loads(raw)
             return f"one({row['table']} where id = {named(json.dumps(row['id']))})"
-        return named(f'{{"json":{raw}}}' if f.type == "json" else f'{{"float":{raw}}}' if f.type == "float" else raw)
+        return named(f'{{"json":{raw}}}' if f.type.name == "json" else f'{{"float":{raw}}}' if f.type.name == "float" else raw)
 
     def two_ways(self, table):
         ends = self.tables[table].ends
-        return (ends[0].a, ends[0].b) if ends and ends[0].both_ways else None
+        return (ends.a, ends.b) if ends and ends.both_ways else None
 
     def ask(self, text, parameters):
         self.remember(text)
@@ -265,6 +330,9 @@ class Target:
     def dump(self):
         """Every field of every row."""
         tables = {name: self.rows_of(name) for name in self.tables}
+        for name, table in self.tables.items():
+            for field in sorted(self.tried_fields - set(table.fields) - {"id"}):       # Every table has an `id`.
+                self.no_field(name, field)
         for name in sorted(self.tried - set(tables)):
             try:
                 tables[name] = [f'{{"id":"{id}"}}' for id in self.ids(name)]
@@ -273,11 +341,20 @@ class Target:
                     raise
         return '{"tables":{' + ",".join(f"{json.dumps(name)}:[{','.join(rows)}]" for name, rows in tables.items()) + "}}"
 
+    def no_field(self, table, field):
+        try:
+            self.saved([field], table)
+        except typed.Refused as e:
+            if e.code not in ("unknown_field", "many_rows"):    # A way back can have the name, and it can be many rows.
+                raise
+        else:
+            raise WrongAnswer(f"{table} has a field called {field} that shouldn't be there.")
+
     def rows_of(self, name):
         """Each row that the server gave, even if two have the same ID. The runner has to see that."""
-        fields, ends = self.tables[name].fields, self.two_ways(name) or ()
+        fields, ends = self.fields(name), self.two_ways(name) or ()
         plain = [f for f in fields if not several(f) and f.name not in ends]
-        rows, texts = self.saved(["id", *(f.name + (".id" if f.type == "references" else "") for f in plain)], name)
+        rows, texts = self.saved(["id", *(f.name + (".id" if f.type.name == "row" else "") for f in plain)], name)
         known, more = {row[0].id for row in rows}, {}
         for f in filter(several, fields):
             for id, target in self.targets(name, f, known).items():
@@ -297,7 +374,7 @@ class Target:
         """The row that each row names, by asking each table about each of its rows."""
         left = set(self.ids(name, f" where {f.name} is not null")) if known else set()
         found = {}
-        for table, _ in f.details:
+        for table in f.type.tables:
             for row in self.ids(table) if left - set(found) else ():
                 for id in self.ids(name, f" where {f.name} = one({table} where id = $row)", {"row": json.dumps(row)}):
                     if id in found or id not in left:
@@ -327,7 +404,7 @@ def error(code, message):
 
 
 def several(f):
-    return f.type == "references" and len(f.details) > 1
+    return f.type.name == "row" and len(f.type.tables) > 1
 
 
 def list_of(raw):
@@ -346,6 +423,7 @@ def main():
     sys.setrecursionlimit(20_000)       # Requests can nest 128 levels, and conformance's parser calls itself a lot.
     for line in sys.stdin:
         print(target.answer(line), flush=True)
+    remove_databases(target.client, target.made)
 
 
 if __name__ == "__main__":

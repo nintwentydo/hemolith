@@ -16,12 +16,13 @@ import signal
 import statistics
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from pathlib import Path
 
-from real import TROUBLE, WORKSPACE, Real, Refused, build, uuid7
+from real import ANY_DISK, NOT_CLOSED, BadEnd, TROUBLE, WORKSPACE, Real, Refused, build, uuid7
 
 problems = []
 
@@ -46,6 +47,8 @@ def make_user(server, admin, name, roles=(), **more):
     return server.client(name)
 
 
+# Where the roots of a data file end. The rest of it is after that.
+ROOTS_END = 8 << 20
 ORDERS = """
 create table Order (number int unique, note text optional);
 create table Secret (code text unique, about references Order inverse secrets);
@@ -183,14 +186,19 @@ def damaged_files(program):
         server.passwords["max"] = "the password of max, long enough"
         c.manage("create_user", user="max", password=server.passwords["max"], kind="manager")
         roles = c.manage("list_roles")
-        check(server.stop() == 0, "it didn't stop")
+        # Killed, so that the rows are still in the log. A normal stop moves them to the data file, and then nobody needs the logs.
+        check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
         folder = server.data / "databases/2"
         kept = server.folder / "kept"
         shutil.copytree(folder, kept)
         size = (folder / "data").stat().st_size
 
         def all_roots():
-            write_over(folder / "data", 0, 9 * 8192, rng)
+            write_over(folder / "data", 0, ROOTS_END, rng)
+
+        def both_logs():
+            for i in (0, 1):
+                write_over(folder / f"log{i}", 0, 200_000, rng)
 
         ways = {
             "every root is written over": all_roots,
@@ -199,7 +207,7 @@ def damaged_files(program):
             "the data file is cut short": lambda: os.truncate(folder / "data", 100_000),
             "the data file is gone": lambda: (folder / "data").unlink(),
             "both logs are gone": lambda: [(folder / f"log{i}").unlink() for i in (0, 1)],
-            "both logs are written over": lambda: [write_over(folder / f"log{i}", 0, 200_000, rng) for i in (0, 1)],
+            "both logs are written over": both_logs,
             "the folder is gone": lambda: shutil.rmtree(folder),
             "nobody can read it": lambda: folder.chmod(0),
             "the data file is a folder": lambda: ((folder / "data").unlink(), (folder / "data").mkdir()),
@@ -229,11 +237,16 @@ def damaged_files(program):
                 check(c.value("select count(*) as n from Order", database=database) == 20, f"{what}: {database} lost rows")
                 c.ask("insert into Order set number = 100; delete from Order where number = 100", database=database)
             check("bad" in json.dumps(c.manage("list_databases")), f"{what}: it isn't on the list")
-            odd = server.odd_lines()
+            # The server says it at its next upkeep. On a fast disk, everything above can be over before that.
+            until = time.monotonic() + 30
+            while not (odd := server.odd_lines()) and time.monotonic() < until:
+                time.sleep(0.05)
             check(odd and all(TROUBLE.match(line) and TROUBLE.sub("", line).startswith("Database 2 can't be opened: ") for line in odd), f"{what}: the log says {odd}")
             check(server.stop() == 0, f"{what}: it didn't stop cleanly")
-            listed = server.command("databases", server.data).stdout
+            ran = server.command("databases", server.data, works=False)
+            listed = ran.stdout
             check(re.search(r"^bad\tcan't be used: .", listed, re.M) and "good\n" in listed, f"{what}: {listed}")
+            check(ran.returncode == 1 and "1 of the 3 databases" in ran.stderr, f"{what}: a script couldn't tell from {ran.returncode} and {ran.stderr!r} that one can't be used")
             print(f"  {what}: {said}")
             if folder.exists():
                 folder.chmod(0o755)
@@ -243,12 +256,34 @@ def damaged_files(program):
         c = server.client()
         check(c.value("select count(*) as n from Order", database="bad") == 20, "it didn't come back with its files")
         check(c.manage("list_roles") == roles, "the roles changed")
+        c.ask("insert into Order set number = 50", database="bad")  # so that there's something in the log for the stop to move
+        check(server.stop() == 0, "it didn't stop")
+        both_logs()
+        server.start()
+        c = server.client()
+        try:
+            rows = sorted(row[0] for row in c.ask("select number from Order", database="bad")["rows"])
+            check(rows == [*range(20), 50], f"both logs are written over after a normal stop: it opened without the last row, or others: {rows}")
+            print(f"  both logs are written over after a normal stop: it opened with {len(rows)} of 21 rows")
+        except Refused as e:
+            check(False, f"both logs are written over after a normal stop, when nobody needs them any more: {e}")
+        # Now the newest save is in the log again, and the last tidy-up is still from that stop. Opening without this row would be a loss that nobody hears about.
+        c.ask("insert into Order set number = 51", database="bad")
+        check(server.stop(signal.SIGKILL) == -signal.SIGKILL, "it ended before it was killed")
+        both_logs()
+        server.start()
+        c = server.client()
+        try:
+            check(False, f"a row was saved after a normal stop and a new start, then the server was killed and both logs were written over: it opened, with {c.value('select count(*) as n from Order', database='bad')} of 22 rows")
+        except Refused as e:
+            check(e.code == "database_unavailable" and "log is damaged" in str(e), f"a save after a normal stop, and then both logs are written over: {e}")
+            print(f"  the same after one more save and a kill: {e.error['message']}")
         c.manage("remove_database", database="bad")
         check(server.stop() == 0, "it didn't stop")
 
         users = server.data / "users"
         shutil.copytree(users, server.folder / "users kept")
-        for what, damage in {"cut short": lambda: os.truncate(users / "data", 50_000), "written over": lambda: write_over(users / "data", 0, 9 * 8192, rng),
+        for what, damage in {"cut short": lambda: os.truncate(users / "data", 50_000), "written over": lambda: write_over(users / "data", 0, ROOTS_END, rng),
                              "gone": lambda: shutil.rmtree(users)}.items():
             damage()
             ran = server.command("serve", server.data, "port=0", works=False)
@@ -261,6 +296,89 @@ def damaged_files(program):
                 check(again.returncode != 0, f"setup made a new admin beside databases {left} that nobody can see any more")
             shutil.rmtree(users, ignore_errors=True)
             shutil.copytree(server.folder / "users kept", users)
+
+
+def failed_at_the_stop(program):
+    """A disk fails just as the server stops, or it failed before and hasn't got better. Everything that was answered is still there, but only
+    in the log. If that lost its end now, the next start couldn't tell. So this is no normal stop, and the last line says whose files have to
+    stay as they are."""
+    rng = random.Random(1)
+    with Real(program, ("fine", "bad"), plug=True) as server:
+        folder, kept = server.data / "databases/2", server.folder / "kept"
+        logs = [folder / f"log{i}" for i in (0, 1)]
+
+        def numbers():
+            return sorted(row[0] for row in server.client().ask("select n from T", database="bad")["rows"])
+
+        def ends_badly(which, when):
+            wrong, last = server.stop_after_trouble(("users", "databases/1", "databases/2")), server.log().rstrip("\n").rpartition("\n")[2]
+            check(wrong is None, f"{when}: {wrong}")
+            check(server.process.returncode == 1 and last.startswith(f"{NOT_CLOSED}{which}. "), f"{when}, it ended with {server.process.returncode} and said: {last}")
+            check("don't change or remove any of them" in last, f"{when}, nobody heard that the files have to stay as they are: {last}")
+            print(f"  {when}: {last}")
+
+        def put_back():
+            shutil.rmtree(folder)
+            shutil.copytree(kept, folder)
+
+        server.start()
+        for database in ("fine", "bad"):
+            server.client().ask("create table T (n int)", database=database)
+        check(server.stop() == 0, "it didn't stop on a healthy disk")
+        server.start()
+        c = server.client()
+        c.ask("insert into T set n = 1", database="bad")
+        after_one = [log.read_bytes() for log in logs]
+        c.ask("insert into T set n = 2", database="bad")
+        server.fail_flush("/databases/2/data", always=100)
+        ends_badly("databases/2", "its disk fails at the stop")
+        server.mend()
+        shutil.copytree(folder, kept)
+        server.start()
+        check((rows := numbers()) == [1, 2], f"its disk failed at the stop, nobody touched its files, and it came back with {rows}")
+        check(server.stop() == 0, "it didn't stop once the disk was back")
+        # What that line warns of. Everything from the second save on is written over.
+        put_back()
+        for log, before in zip(logs, after_one):
+            now = log.read_bytes()
+            new = next((at for at in range(0, len(now), 4096) if now[at:at + 4096] != before[at:at + 4096]), len(now))
+            write_over(log, new, len(now) - new, rng)
+        server.start()
+        try:
+            rows = numbers()
+            check(rows == [1], f"the log lost everything from the second save on, and it came back with {rows}, so this shows nothing")
+            print("  known: if the log loses the second save after that, the next start doesn't notice. That line is the only warning")
+        except Refused as e:
+            check(e.code == "database_unavailable", f"the log lost the second save: {e}")
+            print(f"  if the log loses the second save after that, the next start notices: {e.error['message']}")
+        server.stop()
+        put_back()
+
+        server.start()
+        c = server.client()
+        c.ask("insert into T set n = 3", database="bad")
+        server.fail_flush("/databases/2/", always=100)
+        check(refusal(c.ask, "insert into T set n = 4", database="bad"), "a write was saved on a disk that doesn't work")
+        until = time.monotonic() + 60
+        while "Database 2 can't be opened" not in server.log() and time.monotonic() < until:
+            time.sleep(0.02)
+        check("Database 2 can't be opened" in server.log(), "it was opened on a disk that doesn't work, or nobody tried, so this shows nothing")
+        c.ask("insert into T set n = 1", database="fine")
+        ends_badly("databases/2", "its disk failed a while before the stop")
+        server.mend()
+        server.start()
+        # Nobody was told whether the fourth was saved.
+        check((rows := numbers()) in ([1, 2, 3], [1, 2, 3, 4]), f"its disk failed before the stop, and it came back with {rows}")
+
+        server.fail_flush("/users/", always=100)
+        password = "a-long-enough-password"
+        check(refusal(server.client().manage, "create_user", user="late", password=password), "a user was saved on a disk that doesn't work")
+        ends_badly("users", "the disk with the users failed")
+        server.mend()
+        server.start()
+        refusal(server.client().manage, "create_user", user="late", password=password)  # nobody was told whether it's there
+        check("late" in json.dumps(server.client().manage("list_users")), "there's no new user, though the disk is back")
+        check(server.stop() == 0, "it didn't stop at the end")
 
 
 def names_used_again(program):
@@ -380,6 +498,49 @@ def removed_while_used(program):
         while list((server.data / "databases").iterdir()) and time.monotonic() < until:
             time.sleep(0.01)
         check(not list((server.data / "databases").iterdir()), "its files are still there")
+
+
+def removed_while_waiting(program):
+    """Somebody removes a database and makes another one with the same name, while a write to the old one waits for its turn. That write is
+    refused, and the new database mustn't remember it. Otherwise it would refuse the same write each time it's sent again."""
+    # One database can have three of the four turns, and the last one does the removing and making.
+    with Real(program, ("shop",), running=4, turn_wait_ms=60_000, work=10 ** 15) as server:
+        server.start()
+        admin = server.client()
+        tables = "create table T (n int unique); create table Stop (number int unique); create table Road (a references Stop inverse out, b references Stop inverse back, from a to b)"
+        for seconds in (4, 8, 16, 32):
+            admin.ask(tables if seconds == 4 else tables.partition("; ")[2], database="shop")
+            admin.ask("; ".join(f"insert into Stop set number = {n}" for n in range(10)), database="shop")
+            admin.ask("; ".join(f"insert into Road set a = one(Stop where number = {a}), b = one(Stop where number = {b})" for a in range(10) for b in range(10)), database="shop")
+            got, write = [], {"write_id": uuid7(), "time_limit_ms": 60_000, "database": "shop"}
+
+            def endless():
+                refusal(server.client(timeout=90).ask, "select count(*) as n from paths(Road, 12)", database="shop", time_limit_ms=seconds * 1000)
+
+            def late():
+                got.append(refusal(server.client(timeout=90).ask, "insert into T set n = 1", **write))
+
+            threads = [threading.Thread(target=endless) for _ in range(3)]
+            for t in threads:
+                t.start()
+            time.sleep(0.5)
+            threads.append(threading.Thread(target=late))
+            threads[-1].start()
+            time.sleep(0.5)
+            admin.manage("remove_database", database="shop")
+            admin.manage("create_database", database="shop")
+            admin.ask("create table T (n int unique)", database="shop")
+            has_waited = not got
+            for t in threads:
+                t.join()
+            if has_waited and got != [None]:
+                break
+        else:
+            return check(False, f"the write never waited until the new database was there, so this shows nothing. It got {got}")
+        check(got == ["unknown_database"], f"a write to a database that's gone got {got}")
+        again = refusal(admin.ask, "insert into T set n = 1", **write)
+        check(again is None and admin.value("select count(*) as n from T", database="shop") == 1, f"the same write sent again to the new database got {again}")
+        print(f"  the write waited while three requests of {seconds} s had the turns. It got {got[0]}, and sent again it {f'got {again}' if again else 'worked'}")
 
 
 def stuck_log(program):
@@ -508,7 +669,7 @@ def odd_names(program):
         server.stop()
         lines = server.command("databases", server.data).stdout.split("\n")[:-1]
         check(len(lines) == len(names) and "new\\u{a}line" in lines, f"the {len(names)} databases take {len(lines)} lines: {lines}")
-        ran = subprocess.run([server.program, "setup", os.fsencode(server.folder) + b"/not utf-8 \xff", "ann"], capture_output=True)
+        ran = subprocess.run([server.program, "setup", os.fsencode(server.folder) + b"/not utf-8 \xff", "ann", ANY_DISK], capture_output=True)
         check(ran.returncode == 1 and b"UTF-8" in ran.stderr, f"a folder whose name isn't UTF-8 got {ran.returncode}: {ran.stderr}")
         # A byte that isn't UTF-8 reaches the program as U+FFFD, and that's a letter like any other in a name.
         server.command("remove-database", server.data, names[0])
@@ -567,6 +728,39 @@ def what_stays(program):
         for words in (("databases", theirs), ("create-database", theirs, "a"), ("remove-database", theirs, "a"), ("serve", theirs, "port=0")):
             ran = server.command(*words, works=False)
             check(ran.returncode == 1 and sorted(p.name for p in theirs.rglob("*")) == ["names.txt", "users"], f"{words[0]} ended with {ran.returncode}, and in someone's own folder there's now {sorted(p.name for p in theirs.rglob('*'))}")
+
+
+def last_words(program):
+    """The same, and then the server stops a moment later, or it's killed before it could finish any of them and a command does the rest.
+    Somebody has said about each folder why it stays."""
+    names = [f"d{i}" for i in range(8)]
+    for how in ("a stop", "a kill and a command"):
+        is_stopped = how == "a stop"
+        with Real(program, names, plug=not is_stopped, slow=(20, "users/") if is_stopped else None, cache_mb=8) as server:
+            folders = [server.data / "databases" / str(i + 1) for i in range(len(names))]
+            for folder in folders:
+                (folder / "notes.txt").write_text("mine")
+            server.start()
+            c = server.client()
+            if not is_stopped:
+                # The server flushes a folder before it takes its mark away. So it can't finish any, however fast it is.
+                server.fail_flush(f"{server.data}/databases", always=100)
+            for name in names[:-1]:
+                c.manage("remove_database", database=name)
+            if is_stopped:
+                time.sleep(0.3)
+                c.manage("remove_database", database=names[-1])
+                check(server.stop() == 0, "it didn't stop")
+                said = server.log()
+                check(said.splitlines().count("Stopped") == 1, f"it said 'Stopped' before it had said everything: {said[-600:]}")
+                server.start()
+                time.sleep(3)
+                said += server.log()
+            else:
+                server.stop(9)
+                said = server.command("remove-database", server.data, names[-1]).stderr
+            missing = [f.name for f in folders if f"databases/{f.name} stays, because" not in said]
+            check(not missing, f"after {how}, nobody said why these stay: {missing}. It said: {said[-1500:]}")
 
 
 def busy_disk(program):
@@ -726,6 +920,23 @@ def little_memory(program):
         server.start()
         check(warnings(server) == [], f"with a lower cache_mb it still said {warnings(server)}")
         print("  7 databases and 64 MB of memory: a warning with cache_mb=16, and none with 8")
+    # If there isn't enough, Linux can stop the server while it opens the databases. So it has to say this before that, also if there's a warning
+    # about the disk to say first. Opening one takes seconds here, so it listens long after that.
+    with Real(program, ("a", "b"), pretend_mb=64, cache_mb=40, slow=(500, "databases/")) as server:
+        server.begin()
+        seen, until = {}, time.monotonic() + 60
+        while len(seen) < 2 and server.alive() and time.monotonic() < until:
+            for words in ("lower cache_mb", "Listening on"):
+                if words not in seen and words in server.log():
+                    seen[words] = time.monotonic()
+            time.sleep(0.01)
+        check(len(seen) == 2 and seen["Listening on"] - seen["lower cache_mb"] > 1, f"the warning about memory came too late, or never: {server.log()}")
+    # Each request that can run at once needs a bit of the cache, so the usual number of them has to leave this room.
+    with Real(program, ("a",), cache_mb=6) as server:
+        server.start()
+        c = server.client()
+        c.ask("create table T (n int); insert into T set n = 1", database="a")
+        check(c.value("select count(*) as n from T", database="a") == 1, "a database can't be used with cache_mb=6")
 
 
 def left_alone(program):
@@ -829,7 +1040,7 @@ def removal_in_doubt(program):
             data = server.folder / "new"
             server.fail_flush("/users/", always=100, after=works)
             env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
-            ran = subprocess.run([server.program, "setup", data, "ann"], env=env, capture_output=True, text=True, timeout=60)
+            ran = subprocess.run([server.program, "setup", data, "ann", ANY_DISK], env=env, capture_output=True, text=True, timeout=60)
             if ran.returncode == 0:
                 break
             check(not ran.stdout, f"setup failed and showed a password: {ran.stderr}")
@@ -844,7 +1055,7 @@ def removal_in_doubt(program):
             with Real(program, plug=True) as server:
                 server.fail_flush("/users/log", always=100, after=works)
                 env = {**os.environ, "LD_PRELOAD": str(server.plug), "PLUG_ROOT": str(server.folder), "PLUG_JOURNAL": str(server.folder / "journal"), "PLUG_FAIL": str(server.folder / "fail")}
-                ran = subprocess.run([server.program, action, server.data, name], env=env, capture_output=True, text=True, timeout=60)
+                ran = subprocess.run([server.program, action, server.data, name, *([ANY_DISK] if action == "create-database" else [])], env=env, capture_output=True, text=True, timeout=60)
                 listed = name in server.command("databases", server.data).stdout.split()
                 said = "\n".join(line for line in ran.stderr.split("\n") if not line.startswith("plug:"))
                 if ran.returncode == 0:
@@ -1015,7 +1226,52 @@ def odd_settings(program):
     print(f"  {len(settings)} settings, and it started {started} times out of {2 * len(settings)}")
 
 
-CHECKS = [busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, names_used_again, removed_while_used, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, log_limits, odd_settings]
+def any_disk(program):
+    """On a disk that Hemolith wasn't tested on, it only makes a database if it's told to. Then it warns about it at each start."""
+    memory = Path("/dev/shm")
+    if "tmpfs" not in subprocess.run(["stat", "-f", "-c", "%T", memory], capture_output=True, text=True).stdout:
+        print("  not looked at, because there's no disk in memory here")
+        return
+    folder = Path(tempfile.mkdtemp(prefix="hemolith-any-disk-", dir=memory))
+    try:
+        for words in ((), ("allow_unproven_disk=0",), ("allow_unproven_disk=1", "more")):
+            ran = subprocess.run([program, "setup", folder / "data", "ann", *words], capture_output=True, text=True, timeout=60)
+            check(ran.returncode == 1 and not ran.stdout and not (folder / "data/users/data").exists(), f"setup with {words} on a disk in memory ended with {ran.returncode}: {ran.stderr}")
+            if not words:
+                check("tmpfs" in ran.stderr and "ext4 or XFS" in ran.stderr and "allow_unproven_disk" in ran.stderr, f"setup on a disk in memory says: {ran.stderr}")
+        password = subprocess.run([program, "setup", folder / "data", "ann", ANY_DISK], check=True, capture_output=True, text=True, timeout=60).stdout.strip()
+        # Another admin for a server that's there already makes no database.
+        ran = subprocess.run([program, "setup", folder / "data", "bob"], capture_output=True, text=True, timeout=60)
+        check(ran.returncode == 0 and ran.stdout, f"a second admin on a disk in memory ended with {ran.returncode}: {ran.stderr}")
+        for words, works in (((), False), (("allow_unproven_disk=0",), False), ((ANY_DISK,), True)):
+            ran = subprocess.run([program, "create-database", folder / "data", "made", *words], capture_output=True, text=True, timeout=60)
+            check((ran.returncode == 0) == works, f"create-database with {words} on a disk in memory ended with {ran.returncode}: {ran.stderr}")
+            if not words:
+                check("tmpfs" in ran.stderr and "allow_unproven_disk" in ran.stderr, f"create-database on a disk in memory says: {ran.stderr}")
+            listed = subprocess.run([program, "databases", folder / "data"], capture_output=True, text=True, timeout=60).stdout.split()
+            check(listed == ["made"] * works, f"after create-database with {words} there's {listed}")
+        with Real(program, there=(folder, {"ann": password})) as server:
+            # The third one tries the refused name again. None leaves the setting out.
+            for allowed, name in ((None, "new"), (0, "new"), (1, "new"), (None, "newer")):
+                server.settings["allow_unproven_disk"] = allowed
+                server.start()
+                c = server.client()
+                got = refusal(c.manage, "create_database", database=name)
+                check(got == (None if allowed else "not_saved"), f"with allow_unproven_disk={allowed}, making a database gets {got}")
+                check((name in c.manage("list_databases")["databases"]) == bool(allowed), f"with allow_unproven_disk={allowed}, {name} is on the list or off it, and got {got}")
+                check((code := refusal(c.ask, f"create table T{server.starts} (n int)", database="made")) is None, f"using a database on a disk in memory gets {code}")
+                until = time.monotonic() + 10
+                while "hasn't been tested" not in server.log() and time.monotonic() < until:
+                    time.sleep(0.05)
+                check(server.stop() == 0, "it didn't stop")
+                said = [line for line in server.log().split("\n") if "hasn't been tested" in line]
+                check(len(said) == 1 and f"The folder {folder / 'data'} is on tmpfs" in said[0] and "Keep backups" in said[0], f"the log says {said}")
+        print("  refused without the setting, made with it, and one warning at each start")
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+CHECKS = [any_disk, busy_disk, many_at_once, number_not_saved, hidden_things, gone_offline, damaged_files, failed_at_the_stop, names_used_again, removed_while_used, removed_while_waiting, stuck_log, one_at_a_time, private_folders, odd_names, room_for_files, little_memory, left_alone, removal_in_doubt, while_making, another_list, what_stays, last_words, log_limits, odd_settings]
 
 
 def main():
@@ -1032,6 +1288,8 @@ def main():
             before = len(problems)
             try:
                 run(program)
+            except BadEnd as e:
+                check(False, e)
             except Exception:
                 check(False, f"{run.__name__} broke: {traceback.format_exc()[-900:]}")
             if len(problems) == before:

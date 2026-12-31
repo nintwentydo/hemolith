@@ -1,0 +1,127 @@
+/// Getting out of a full disk: dropping a table or an index has to work when nothing else does.
+namespace hemolith.tables
+
+/// A disk with a big table on it, which then gets filled until not even the smallest row fits.
+priv fn fill_the_disk(db: Database, room: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let s = db.open_session()?
+    defer s.close()
+    Disk.set_trouble(Trouble { room: Disk.used() + room })
+    let id: u64 = 10_000
+    // Smaller and smaller ones, so that every last bit of room goes.
+    for size in [20_000u64, 1000, 1] {
+        let is_full = false
+        while !is_full {
+            id += 1
+            let done = try add_small(mut s, id, size)
+            if done is .Err(e) {
+                if !(e is hemolith.run.ChangeError.Failed(why) && why.code == "disk_full") { fail e }
+                is_full = true
+            }
+            assert id < 20_000
+        }
+    }
+    // An insert changes a few trees, so there can still be room for something that changes fewer. A new table only changes one.
+    let tables: u64 = 0
+    while new_name(mut s, tables)? == "done" { tables += 1; assert tables < 2000 }
+}
+
+/// The smallest write there is that takes room and gives none back. It says `done` or why not.
+priv fn new_name(mut s: Session, n: u64) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    change_when_full(mut s, [new_table("Extra$n", [int_field("n")], [], .None)])?
+}
+
+priv fn add_small(mut s: Session, id: u64, size: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hemolith.run.ChangeError } {
+    let .Ok(m) = move (try s.start()) else { fail refused("no_start", 0) }
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let done = try { let _ = put_row(m.schema(), "Small", id, [("t", .Text("x".repeat(size)))])?; save_it()? }
+        if done is .Err(e) { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()?; fail e }
+    }
+}
+
+/// Makes these changes in one request, and says what came of it.
+priv fn change_when_full(mut s: Session, changes: [hemolith.schema.Change]) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let m = s.start()?
+    defer m.close()
+    let applied = hemolith.schema.apply(m.schema(), changes, 777)?
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        let done = try { hemolith.run.Changes.restructure(applied.schema, applied.steps, hemolith.run.Cutoff {})?; save_it()? }
+        if done.is_err() { hemolith.run.Changes.undo(); hemolith.run.Changes.settle()? }
+        verdict_on(done)
+    }
+}
+
+/// A database with a big table, a tiny one and one that fills the disk. Then there's no room left on it.
+priv fn full_database(room: u64) -> Database needs { std.sys.Fs, std.sys.Clock, std.sys.Random, Disk, hemolith.direct.Disk } fails { Error, hemolith.run.ChangeError, hemolith.schema.Error } {
+    let db = database_of([new_table("Big", [text_field("t"), int_field("n")], [["n"]], .None), new_table("Small", [text_field("t")], [], .None), new_table("Tiny", [int_field("n")], [], .None), new_index("Big", ["t"]), new_index("Tiny", ["n"])])?
+    errdefer db.close()
+    {
+        let s = db.open_session()?
+        defer s.close()
+        for round in 0u64..4 { fill_table(mut s, "Big", [(round * 200 + i + 1, [("t", .Text("$i ${"y".repeat(400)}")), ("n", .Int((round * 200 + i).to_i64()))]) for i in 0u64..200])? }
+        fill_table(mut s, "Tiny", [(1, [("n", .Int(1))])])?
+        s.tidy()?
+    }
+    fill_the_disk(db, room)?
+    db
+}
+
+priv fn index_on(table: str, field: str) -> hemolith.schema.Change { .DropIndex(.On { table: table.clone(), fields: [hemolith.schema.NewIndexField { name: field.clone() }] }) }
+
+priv fn is_full(mut s: Session) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Random } { (try add_small(mut s, 29_999, 1)) is .Err(.Failed(e)) && e.code == "disk_full" }
+
+/// Rooms where a disk gets full in different ways. Some end up with a page or two more to spare than others.
+priv fn rooms() -> Vec<u64> { [400_000 + step * 51_700 for step in 0u64..5] }
+
+test "full: a table or an index can be dropped when the disk is full, and then there's room again" {
+    let drops: Vec<(str, hemolith.schema.Change)> = [("a big table", .DropTable("Big")), ("a big index", index_on("Big", "t")), ("a tiny table", .DropTable("Tiny")), ("a tiny index", index_on("Tiny", "n"))]
+    for i in 0..drops.len() {
+        for room in rooms() {
+            provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
+                let db = full_database(room)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                assert is_full(mut s) && new_name(mut s, 5000)? == "disk_full"
+                std.test.assert_eq("dropping ${drops[i].0} with room for $room", change_when_full(mut s, [drops[i].1.clone()])?, "done")
+                check_all_is_well(mut s)?
+                // The tiny ones only give back a page or two.
+                if i > 1 { continue }
+                s.tidy()?
+                add_small(mut s, 30_000, 20_000)?
+                check_all_is_well(mut s)?
+            }
+        }
+    }
+}
+
+test "full: a request that drops something and adds something else is refused when the disk is full" {
+    let adds: Vec<(str, hemolith.schema.Change)> = [
+        ("a table", new_table("New", [int_field("n")], [], .None)),
+        ("an index on an empty table", new_index("Extra0", ["n"])),
+        ("an index on a table with a row", new_index("Tiny", ["-n"])),
+        ("a field", .AddField { table: "Tiny", field: text_field("field_with_quite_a_long_name") }),
+    ]
+    for i in 0..adds.len() {
+        let refused_ones: u64 = 0
+        for room in rooms() {
+            provide { std.sys.MemFs, DiskState, DiskFs, DiskItself, At(MORNING), Drawn(1) } {
+                let db = full_database(room)?
+                defer db.close()
+                let s = db.open_session()?
+                defer s.close()
+                let before = fingerprint(mut s)?
+                // Where there's a page or two to spare, it can fit without what's kept back.
+                if change_when_full(mut s, [index_on("Tiny", "n"), adds[i].1.clone()])? == "done" { continue }
+                refused_ones += 1
+                assert fingerprint(mut s)? == before
+                check_all_is_well(mut s)?
+                std.test.assert_eq("dropping the index alone with room for $room", change_when_full(mut s, [index_on("Tiny", "n")])?, "done")
+            }
+        }
+        if refused_ones == 0 { let _ = dbg("adding ${adds[i].0} was never refused") }
+        assert refused_ones > 0
+    }
+}

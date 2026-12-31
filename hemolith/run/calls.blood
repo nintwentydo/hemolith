@@ -92,7 +92,7 @@ priv fn total_allowed(mut c: Checker, q: Asked, at: hemolith.query.Span) fails {
         .InSmall => "A total can't stand inside a small table's function. Use sum(field from rows) for the inner one.",
         .InChange => "Use sum(field from rows) to add up a small table.",
     }
-    fail refuse(mut c, .MisplacedTotal, at, "'${said(q, at)}' has no rows to add up here. $why")
+    fail refuse(mut c, .MisplacedTotal, at, "${quoted(q, at)} has no rows to add up here. $why")
 }
 
 priv fn total(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemolith.query.TotalKind, repeats: hemolith.query.Repeats, value: hemolith.query.ExprId) -> Found needs { std.sys.Clock } fails { Stop } {
@@ -140,7 +140,7 @@ priv fn total_type(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemoli
         .Count => {
             if repeats is .Distinct {
                 if f.kind is .List(_) | .Json {
-                    fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and distinct can't compare one.")
+                    fail refuse(mut c, .TypeMismatch, f.at, "${quoted(q, f.at)} is ${a_type(q, f)}, and distinct can't compare one.")
                 }
             } else if f.kind is .Row(_) {
                 fail refuse(mut c, .CountRow, at, "The same row can turn up twice. Use count(distinct ${said(q, f.at)}) for different rows, or count(*) for every match.")
@@ -156,10 +156,10 @@ priv fn total_type(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemoli
         .Sum | .Avg => {
             let arg = number(mut c, q, move f, name)?
             if arg.kind is .Null {
-                fail refuse(mut c, .TypeMismatch, arg.at, "$name needs a number, and '${said(q, arg.at)}' is always missing.")
+                fail refuse(mut c, .TypeMismatch, arg.at, "$name needs a number, and ${quoted(q, arg.at)} is always missing.")
             }
             if repeats is .Any && dotted(c.plan, arg.node, level) {
-                fail refuse(mut c, .Repeats, at, "'${said(q, arg.at)}' belongs to another row, which could be added more than once. Start from that row's table, or say $name(all …) to add it every time.")
+                fail refuse(mut c, .Repeats, at, "${quoted(q, arg.at)} belongs to another row, which could be added more than once. Start from that row's table, or say $name(all …) to add it every time.")
             }
             let kind: Type = if of is .Sum || arg.kind is .Float { arg.kind.clone() } else { .Decimal(.None) }
             (move arg, kind)
@@ -249,7 +249,7 @@ priv fn one_row(mut c: Checker, q: Asked, rows: hemolith.query.Rows, at: hemolit
 priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, move table: SmallTable, alias: Option<hemolith.query.Name>, filter: Option<hemolith.query.ExprId>, sorted: Option<view hemolith.query.SortedRows>) -> Found needs { std.sys.Clock } fails { Stop } {
     if !(ask.work is .List) && sorted is .Some(s) {
         if s.order.len() > 0 || s.limit.is_some() || s.offset.is_some() {
-            fail refuse(mut c, .MisplacedOrder, at, "Only list takes order by, limit and offset. The order can't change what '${said(q, at)}' gives.")
+            fail refuse(mut c, .MisplacedOrder, at, "Only list takes order by, limit and offset. The order can't change what ${quoted(q, at)} gives.")
         }
     }
     let level = c.levels.len().to_u32()
@@ -294,7 +294,11 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
                 nodes.push(shown_node(mut c, args[i]))
             }
             if ask.distinct { selected_only(mut c, q, order, nodes)? }
-            (.List, .List(move items))
+            let kind: Type = .List(move items)
+            if lists_deep(kind) > MOST_LISTS {
+                fail refuse(mut c, .TooDeep, at, "Lists can only go $MOST_LISTS deep, one inside another, and this one goes deeper.")
+            }
+            (.List, kind)
         },
         .Total { of, repeats } => {
             let arg = args.pop() catch { NotFound => fail refuse(mut c, .Unsupported, at, "A total needs something to add up.") }
@@ -314,7 +318,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
     if source_target(table.source) is .Some(target) {
         inside.push(target)
         // After a change, the row that a reference leads to might be gone, and then it's refused.
-        can_fail = can_fail || (c.changed && !(c.plan.nodes[target.to_u64()].op is .Row(_)))
+        if could_miss(mut c, target) { can_fail = true }
     }
     for i in 0..nodes.len() { inside.push(nodes[i]) }
     for i in 0..order.len() { inside.push(order[i].value) }
@@ -325,7 +329,7 @@ priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, 
         reads_rows = reads_rows || reads_level(c.plan, inside[i], level)
     }
     if reads != NOTHING && reads >= level { reads = NOTHING }
-    let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(c.plan, order, nodes, limit.is_some(), c.changed)
+    let lazy = c.shortcuts && work is .List && !ask.distinct && can_be_lazy(mut c, order, nodes, limit.is_some())
     let can_stop = limit.is_some()
     for i in 0..nodes.len() { if c.plan.nodes[nodes[i].to_u64()].can_fail { can_stop = false } }
     let wanted = if work is .List { wanted_order(c.plan, order, [], level, can_stop, lazy) } else { any_order() }
@@ -378,7 +382,7 @@ priv fn sort_keys(mut c: Checker, q: Asked, order: hemolith.query.Order) -> Vec<
         let f = expression(mut c, q, keys[i].value)?
         sortable(mut c, q, f, "order by")?
         if is_constant(c.plan, f.node) {
-            fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't sort them. Use a field or a heading.")
+            fail refuse(mut c, .BadSort, f.at, "${quoted(q, f.at)} is the same for every row, so it can't sort them. Use a field or a heading.")
         }
         out.push(SortKey { value: f.node, descending: keys[i].descending })
     }
@@ -408,7 +412,7 @@ priv fn selected_only(mut c: Checker, q: Asked, order: [SortKey], columns: [u32]
         for j in 0..columns.len() { if same(c.plan, q.text, order[i].value, columns[j]) { found = true } }
         if !found {
             let at = c.plan.nodes[order[i].value.to_u64()].at
-            fail refuse(mut c, .DistinctOrder, at, "distinct has already dropped '${said(q, at)}'. Sort by something that's selected.")
+            fail refuse(mut c, .DistinctOrder, at, "distinct has already dropped ${quoted(q, at)}. Sort by something that's selected.")
         }
     }
 }

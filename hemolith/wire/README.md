@@ -24,7 +24,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | `/query` | `POST` | Any request. Its text can be up to 256 KB, and its body up to 8 MB. |
 | `/structure` | `POST` | The same, for text up to 8 MB that changes the structure, such as loading a whole one. The body can be up to 16 MB. One runs at a time, and the login has to be allowed to change the structure. |
 | `/manage` | `POST` | One change to users, roles or databases, or a list of them. See [managing](#managing-users-roles-and-databases). The body can be up to 1 MB. |
-| `/health` | `GET` | `{"status":"up"}` if the server is up. It needs no login. `HEAD` gets the same headers, and no body. |
+| `/health` | `GET` | `{"status":"up"}` if the server is up and every database can be used, as far as it knows. `{"status":"partly_up"}` if a database is still being opened, or something is wrong with a disk. The server's log usually says what. A disk that stops answering while a database is in use doesn't show here. Both have the HTTP status 200, because starting the server again wouldn't help. It needs no login. `HEAD` gets the same headers, and no body. |
 
 ## Headers
 
@@ -254,7 +254,7 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 | Action | Fields it needs | Fields it can have | What comes back | If you send it again |
 | --- | --- | --- | --- | --- |
 | `create_user` | `user` | `kind`, `roles`, `password` | `password`, unless you sent one | `name_taken` |
-| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. The last one works. For your own password, see [below](#your-own-password). |
+| `replace_password` | `user` | `password` | `password`, unless you sent one | Yours again, or another new one. If the first request can still arrive later, its password wins. For your own password, see [below](#your-own-password). |
 | `remove_user` | `user` | | `removed`: the user's name, and those of everyone a manager made, who go with it | `unknown_user` |
 | `give_role` | `user`, `role` | | | the same |
 | `take_role` | `user`, `role` | | | the same |
@@ -362,10 +362,11 @@ If you don't hear back:
 
 ## Error codes
 
-These come from the server itself and from reading the request, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
+These come from the server itself, from reading the request and from opening or saving a database, and a few are shared by all of Hemolith. Running a query has codes of its own, such as `unknown_field`.
 
 - **soon**: wait a second, or as long as `Retry-After` says, and send it again. Only these have that header.
 - **fix it**: the same request would be refused again.
+- **same ID**: nobody knows whether the write happened. If it had a `write_id`, send it again with the same one, and you'll find out. If it had none, look at the data first. All of these have `maybe_done`.
 - **look first**: the write may have happened, and sending it again won't tell you. Look at the data before you do anything. All of these have `maybe_done`, apart from `write_id_reused`: that request surely changed nothing, but the write that had the ID first may have happened.
 
 **The marks in the error always count for more than this table.** Any code can come as a 500 with `maybe_done`, if a failure struck while a write was being saved.
@@ -445,9 +446,14 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `answer_too_big` | The part of the answer that has to go out at once takes more memory than there is for all answers. Select less in each row. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
+| 500 | `maybe_saved` | The disk failed while the write was being saved. | same ID |
+| 500 | `database_stopped` | The database stopped because its disk failed, and an earlier try of this write may have been saved before that. | same ID |
+| 500 | `not_kept` | The write was refused, and the refusal couldn't be saved. An earlier try may have worked. | same ID |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
 | 500 | `saved_without_answer` | **The write happened,** but the server couldn't write its answer. That's a mistake in Hemolith. | look first |
 | 501 | `not_supported` | The server doesn't know the method or the transfer encoding. | fix it |
+| 503 | `database_unavailable` | The database is being opened. If there's no `Retry-After`, it can't be opened until someone looks at the server. | soon |
+| 503 | `lost_request` | The server lost track of the request. That's a mistake in Hemolith. | fix it |
 | 503 | `broken_answer` | The server couldn't write the answer. That's a mistake in Hemolith. | fix it |
 | 503 | `too_many_connections` | Every connection is in use. | soon |
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |
@@ -457,13 +463,13 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `too_busy` | Too many requests are running, or this database has as many as one database may have. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
-| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. This request changed nothing. | fix it |
+| 503 | `not_saved` | The server's disk failed, or still hasn't recovered from an earlier failure. Or it's a kind of disk where the server doesn't make databases, and then the words say so. This request changed nothing. | fix it |
 | 503 | `ids_run_out` | The server has used every number it has for users and roles. | fix it |
 | 503 | `random_failed` | The server's machine gave no random numbers to make a password from. | fix it |
 | 503 | `no_users` | The server couldn't get at its users. That's a mistake in Hemolith. | fix it |
 | 503 | `stopping` | The server is stopping. | soon |
 | 505 | `http_version` | It isn't HTTP/1.1. | fix it |
-| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. | fix it |
+| 507 | `disk_full` | The server's disk is full. Someone has to make room on it first. Deleting rows still works, and so does dropping a table or an index, in a request that doesn't add anything. | fix it |
 
 The limits here are what the server starts with. Its settings can change most of them.
 
@@ -481,6 +487,13 @@ curl -u 'ann:PASSWORD' -H 'Content-Type: application/json' \
 - `blockers` has an entry for each field that points at a row that would go. `count` is how many rows do, and `first` has the IDs of a few.
 - `hidden_blockers` is `true` if there are more, in tables that this login can't read.
 - `blockers_left_out` is only there when the list is too long to send. It's how many entries are missing.
+
+**A change to the structure that saved rows don't fit** says which ones in the detail `misfits`:
+
+- `table` is the table they're in, and `count` is how many there are.
+- `first` has the IDs of up to 10 of them, lowest first.
+- For a new unique rule there's `pairs` instead. Each one is two rows with the same values: the one with the lowest ID, then one that repeats it. `count` is how many rows repeat another.
+- A login that can't read the table gets neither `first` nor `pairs`.
 
 ## What's still going to change
 

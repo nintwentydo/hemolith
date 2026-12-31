@@ -62,7 +62,7 @@ test "a row keeps its choice when choices are renamed around a change of type" {
 
 test "a choice with no match is refused, not guessed" {
     assert statuses_after([.SetDefault { table: "Order", field: "status", default: .None }, status_to(.Choices(["paid"]))])? == "refused, paid, starts as nothing"
-    assert statuses_after([status_to(.Choices(["paid"]))])? == "unknown_choice"
+    assert statuses_after([status_to(.Choices(["paid"]))])? == "choice_in_use"
     // A choice that went and came back is another choice.
     let came_back: [Change; 4] = [
         .SetDefault { table: "Order", field: "status", default: .None },
@@ -97,7 +97,7 @@ test "a default that doesn't fit the new type is refused by name" {
     let said = refusal([start, to("cost", .Int)])?
     assert said.starts_with("bad_default 1: The default for Shipment.cost doesn't fit.")
     // The new order means the field has to move, and 'small' has nowhere to go.
-    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "unknown_choice 0: 'small' isn't one of the choices for Shipment.size."
+    assert refusal([to("size", .Choices(["tiny", "large"]))])? == "choice_in_use 0: 'small' can't be dropped from Shipment.size, because it's the default for Shipment.size. Change that first."
 }
 
 test "a rewrite says which choice becomes which, by number" {
@@ -166,7 +166,7 @@ test "work says which change it's for" {
     let s = apply(shop()?, [several, table("Bin", [field("a", .Int)])], 0)?.schema
     let fewer = apply(s, [.SetOptional { table: "Warehouse", field: "notes", optional: false }, to("about", .Reference(["Warehouse", "Bin"])), to("about", .Reference(["Bin", "Warehouse"]))], 0)?
     assert fewer.steps.len() == 2 && fewer.steps[0].change == 0 && fewer.steps[1].change == 1
-    assert fewer.steps[1].work == .CheckRows
+    assert fewer.steps[1].work == .CheckRows { why: .Target { slot: 6, table: s.tables[1].number } }
     // Going back to the same tables leaves nothing to check.
     assert apply(s, [to("about", .Reference(["Warehouse", "Bin"])), to("about", .Reference(["Shipment", "Warehouse"]))], 0)?.steps.is_empty()
 }
@@ -202,7 +202,7 @@ test "a field can be made required before its type changes" {
     let s = apply(shop()?, [.AddField { table: "Warehouse", field: optional("opened", .Int) }], 0)?.schema
     let applied = apply(s, changes, 0)?
     let of: Vec<(u64, bool)> = []
-    for step in applied.steps { of.push((step.change, step.work is .CheckRows)) }
+    for step in applied.steps { of.push((step.change, step.work is .CheckRows { .. })) }
     assert of == [(1, true), (2, false)]
 }
 
@@ -211,7 +211,7 @@ test "a target that's lost twice is checked once, for the change that lost it la
     let s = apply(shop()?, [several, table("Bin", [field("a", .Int)])], 0)?.schema
     let without = to("about", .Reference(["Warehouse", "Bin"]))
     let applied = apply(s, [without.clone(), to("about", .Reference(["Warehouse", "Shipment"])), without], 0)?
-    assert applied.steps.len() == 1 && applied.steps[0].change == 2 && applied.steps[0].work == .CheckRows
+    assert applied.steps.len() == 1 && applied.steps[0].change == 2 && applied.steps[0].work == .CheckRows { why: .Target { slot: 6, table: s.tables[1].number } }
     // Two different targets are lost by two changes, and each one can be to blame.
     let four = apply(s, [table("Crate", [field("a", .Int)]), .AddField { table: "Shipment", field: optional("in", .Reference(["Warehouse", "Shipment", "Bin", "Crate"])) }], 0)?.schema
     let both = apply(four, [to("in", .Reference(["Shipment", "Bin", "Crate"])), to("in", .Reference(["Bin", "Crate"]))], 0)?
@@ -222,12 +222,146 @@ test "a check is done again when the field it mentions changes type" {
     // The choices are in the order they're listed, so a new order means something else is smaller.
     let s = apply(shop()?, [.AddCheck { table: "Shipment", check: check("size <= 'small'") }, .AddCheck { table: "Shipment", check: check("cost < 9") }], 0)?.schema
     let turned = apply(s, [to("size", .Choices(["large", "small"]))], 0)?
-    assert turned.steps.len() == 2 && turned.steps[0].work is .Rewrite { .. } && turned.steps[1].work is .CheckRows
+    assert turned.steps.len() == 2 && turned.steps[0].work is .Rewrite { .. } && turned.steps[1].work == .CheckRows { why: .Rules }
     // No check mentions this one.
     let other = apply(s, [to("number", .Decimal(2))], 0)?
-    for step in other.steps { assert step.work != .CheckRows }
+    for step in other.steps { assert !(step.work is .CheckRows { .. }) }
     // A check that's new has a step of its own, and a row that breaks it isn't the first change's fault.
     let first: Change = .DropRule { table: "Shipment", rule: .Check("size <= 'small'") }
     let both = apply(s, [first, to("size", .Choices(["large", "small"])), .AddCheck { table: "Shipment", check: check("size <> 'large'") }], 0)?
     assert both.steps.len() == 2 && both.steps[0].work is .Rewrite { .. } && both.steps[1].change == 2
+}
+
+/// What each step of a change asks of saved rows, by change, field and what's asked.
+priv fn demands_for(s: Schema, changes: [Change]) -> str fails { Error } {
+    let applied = apply(s, changes, 0)?
+    let out: str = ""
+    for step in applied.steps {
+        let .CheckRows { why } = step.work else { out.push("${step.change} other; "); continue }
+        let .Some(t) = applied.schema.table(step.table) else { return "no such table" }
+        let name = if why.slot() is .Some(slot) { if t.field(slot) is .Some(f) { f.name.clone() } else { "no such field" } } else { "" }
+        out.push(match why {
+            .Required { .. } => "${step.change} $name required; ",
+            .Choice { choice, .. } => "${step.change} $name loses choice $choice; ",
+            .Target { table, .. } => "${step.change} $name loses table $table; ",
+            .Rules => "${step.change} rules; ",
+        })
+    }
+    out
+}
+
+priv fn without(choice: str) -> Change { .DropChoice { of: .Named("S"), choice: choice.clone() } }
+
+priv fn must(field: str) -> Change { .SetOptional { table: "T", field: field.clone(), optional: false } }
+
+test "a step says what to look for, and which field was made first decides between two for one change" {
+    let start: [Change; 2] = [
+        .CreateType { name: "S", choices: ["a", "b", "c"] },
+        table("T", [optional("x", .Enum("S")), optional("y", .Enum("S")), optional("n", .Int)]),
+    ]
+    let s = apply(Schema.new(), start, 0)?.schema
+    // `x` is written again twice, so its slot comes after `y`. It's still the field that was made first.
+    s = apply(s, [.SetType { table: "T", field: "x", kind: .Choices(["b", "a", "c"]) }], 0)?.schema
+    s = apply(s, [.SetType { table: "T", field: "x", kind: .Enum("S") }], 0)?.schema
+    assert s.tables[0].fields[0].name == "x" && s.tables[0].fields[0].slot > s.tables[0].fields[1].slot
+    assert demands_for(s, [without("a")])? == "0 x loses choice 0; 0 y loses choice 0; "
+    // Each choice is for the change that took it away, and the requirement is a step of its own.
+    assert demands_for(s, [must("n"), without("a"), must("y"), without("c")])?
+        == "0 n required; 1 x loses choice 0; 1 y loses choice 0; 2 y required; 3 x loses choice 2; 3 y loses choice 2; "
+    // Its rows are asked about once, for the last change that said so.
+    assert demands_for(s, [must("n"), .SetOptional { table: "T", field: "n", optional: true }, must("n")])? == "2 n required; "
+    // A check that goes again leaves nothing, and one that comes later is only for its own change.
+    let rule: Change = .AddCheck { table: "T", check: check("n > 0") }
+    assert demands_for(s, [rule.clone(), must("n"), .DropRule { table: "T", rule: .Check("n > 0") }])? == "1 n required; "
+    assert demands_for(s, [.SetType { table: "T", field: "n", kind: .Decimal(1) }, rule.clone()])? == "0 other; 1 rules; "
+}
+
+test "one change can take several choices or tables away, and each has a step" {
+    let s = apply(Schema.new(), [
+        table("A", [field("n", .Int)]), table("B", [field("n", .Int)]),
+        table("T", [optional("c", .Choices(["a", "b", "c", "d"])), optional("to", .Reference(["A", "B", "T"]))]),
+        table("C", [field("n", .Int)]),
+    ], 0)?.schema
+    let (a, t) = (s.tables[0].number, s.tables[2].number)
+    let fewer: Change = .SetType { table: "T", field: "c", kind: .Choices(["b", "d"]) }
+    let other: Change = .SetType { table: "T", field: "to", kind: .Reference(["B", "C"]) }
+    assert demands_for(s, [other, fewer])? == "0 to loses table $a; 0 to loses table $t; 1 c loses choice 0; 1 c loses choice 2; "
+}
+
+test "what another change took from a field isn't the fault of its new type" {
+    let s = apply(Schema.new(), [
+        .CreateType { name: "S", choices: ["a", "b", "c", "x"] },
+        .CreateType { name: "R", choices: ["c", "b", "a"] },
+        table("A", [field("n", .Int)]), table("B", [field("n", .Int)]), table("C", [field("n", .Int)]), table("D", [field("n", .Int)]),
+        table("T", [optional("s", .Enum("S")), optional("to", .Reference(["A", "B", "C", "D"]))]),
+    ], 0)?.schema
+    let (a, b, d) = (s.tables[0].number, s.tables[1].number, s.tables[3].number)
+    let new: Change = .SetType { table: "T", field: "s", kind: .Enum("R") }
+    let less: Vec<Change> = [.DropChoice { of: .Named("R"), choice: choice.clone() } for choice in ["a", "b", "c"]]
+    // The new type has no 'x', and that's the only thing it's to blame for. "other" is the step that writes the field again.
+    assert demands_for(s, [new.clone()])? == "0 other; "
+    assert demands_for(s, [without("a"), new.clone()])? == "0 s loses choice 0; 1 other; "
+    // Afterwards it goes from the new type, where 'a' has another number. Saved rows still have the old one.
+    assert demands_for(s, [new.clone(), less[0].clone()])? == "0 other; 1 s loses choice 0; "
+    assert demands_for(s, [without("b"), new.clone(), less[2].clone(), less[0].clone()])? == "0 s loses choice 1; 1 other; 2 s loses choice 2; 3 s loses choice 0; "
+    // Nothing that the old type loses once the field has left it matters, or that the new type lost before the field got there.
+    assert demands_for(s, [new.clone(), without("a")])? == "0 other; "
+    assert demands_for(s, [less[0].clone(), new.clone()])? == "1 other; "
+    // One that goes and comes back is another choice.
+    assert demands_for(s, [without("a"), .AddChoice { of: .Named("S"), choice: "a" }, new.clone()])? == "0 s loses choice 0; 2 other; "
+
+    // A reference gets another step for its index, which is made again in its new slot.
+    let (three, two, one): (Change, Change, Change) = (to_these(["B", "C", "D"]), to_these(["C", "D"]), to_these(["C"]))
+    assert demands_for(s, [one.clone()])? == "0 other; 0 other; "
+    assert demands_for(s, [three.clone(), one.clone()])? == "0 to loses table $a; 1 other; 1 other; "
+    assert demands_for(s, [three.clone(), two.clone(), one.clone()])? == "0 to loses table $a; 1 to loses table $b; 2 other; 2 other; "
+    // A came back in between, so the new type takes it, like B. D goes in the second change.
+    assert demands_for(s, [three.clone(), to_these(["A", "B", "C"]), one.clone()])? == "1 to loses table $d; 2 other; 2 other; "
+    assert demands_for(s, [three.clone(), to_these(["A", "B", "C", "D"]), three.clone(), one.clone()])? == "2 to loses table $a; 3 other; 3 other; "
+    // And one that the new type can point at after all isn't lost.
+    assert demands_for(s, [three.clone(), to_these(["A"])])? == "1 other; 1 other; "
+
+    // When two fields lose a choice to one change, the field made first has its step first, whichever of them got a new type.
+    let t = apply(s, [.AddField { table: "T", field: optional("other", .Enum("R")) }, .AddField { table: "T", field: optional("last", .Enum("S")) }], 0)?.schema
+    assert demands_for(t, [.SetType { table: "T", field: "last", kind: .Enum("R") }, less[0].clone()])? == "0 other; 1 other loses choice 2; 1 last loses choice 0; "
+    assert demands_for(t, [new.clone(), less[0].clone()])? == "0 other; 1 s loses choice 0; 1 other loses choice 2; "
+}
+
+test "the links to a table are lost when it's dropped, not when the field gets another type" {
+    let s = apply(Schema.new(), [
+        table("A", [field("n", .Int)]), table("B", [field("n", .Int)]), table("C", [field("n", .Int)]),
+        table("T", [optional("to", .Reference(["A", "B", "C"])), optional("one", .Reference(["A"]))]),
+    ], 0)?.schema
+    let (a, b) = (s.tables[0].number, s.tables[1].number)
+    let one: Change = .SetType { table: "T", field: "one", kind: .Reference(["C"]) }
+    let gone: Change = .DropField { table: "T", field: "one" }
+    let (drop_a, drop_b): (Change, Change) = (.DropTable("A"), .DropTable("B"))
+    // The first "other" is for the rows of A itself.
+    assert demands_for(s, [drop_a.clone(), gone.clone(), to_these(["B", "C"])])? == "0 other; 0 to loses table $a; 1 other; "
+    // The field is written again here, and B is the new type's own fault. The other two are for that and the index.
+    assert demands_for(s, [drop_a.clone(), gone.clone(), to_these(["C"])])? == "0 other; 0 to loses table $a; 1 other; 2 other; 2 other; "
+    assert demands_for(s, [drop_b.clone(), drop_a.clone(), gone.clone(), to_these(["C"])])?
+        == "0 other; 0 to loses table $b; 1 other; 1 to loses table $a; 2 other; 3 other; 3 other; "
+    // Both fields lose A in one change, and the one that was made first has its step first.
+    assert demands_for(s, [drop_a.clone(), one, to_these(["B", "C"])])?
+        == "0 other; 0 to loses table $a; 0 one loses table $a; 1 other; 1 other; "
+    // Another table with the name isn't A.
+    assert demands_for(s, [drop_a.clone(), gone.clone(), table("A", [field("n", .Int)]), to_these(["A", "B", "C"])])?
+        == "0 other; 0 to loses table $a; 1 other; "
+    // A field that had left A by then lost nothing when A was dropped, and one that had come back did. B went
+    // and came back in the last one, so nothing took it.
+    assert demands_for(s, [to_these(["B", "C"]), gone.clone(), drop_a.clone()])? == "0 to loses table $a; 1 other; 2 other; "
+    assert demands_for(s, [to_these(["B", "C"]), to_these(["A", "C"]), gone.clone(), drop_a.clone(), to_these(["B", "C"])])?
+        == "2 other; 3 other; 3 to loses table $a; "
+}
+
+priv fn to_these(tables: Vec<str>) -> Change { .SetType { table: "T", field: "to", kind: .Reference(tables.clone()) } }
+
+test "a field is found from anywhere in its table's list" {
+    // Fields never change places today. If they ever do, the steps still have to be about the right ones.
+    let t = apply(Schema.new(), [table("T", [field(name, .Int) for name in ["a", "b", "c"]])], 0)?.schema.tables[0].clone()
+    for start in 0..=t.fields.len() {
+        for i in 0..t.fields.len() { assert place_from(t, start, t.fields[i].slot) == i }
+        assert place_from(t, start, 99) == t.fields.len()
+    }
 }

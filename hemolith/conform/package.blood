@@ -1,12 +1,16 @@
 Package {
     name: "hemolith.conform"
     entry: "hemolith.conform.main"
-    caps: [.Stdio, .Env, .Clock, .Random]
+    caps: [.Stdio, .Env, .Clock, .Random, .Fs, .Scheduler]
+    ffi: Ffi {}
     deps: [
         Dep { name: "hemolith.value", caps: [] },
         Dep { name: "hemolith.schema", caps: [] },
         Dep { name: "hemolith.query", caps: [] },
         Dep { name: "hemolith.run", caps: [.Clock] },
+        Dep { name: "hemolith.direct", caps: [.Fs], allow_ffi: true },
+        Dep { name: "hemolith.store", caps: [.Fs, .Scheduler], allow_ffi: true },
+        Dep { name: "hemolith.tables", caps: [.Fs, .Clock, .Random, .Scheduler], allow_ffi: true },
         Dep { name: "decimal", source: .Blood, caps: [] },
     ]
 }

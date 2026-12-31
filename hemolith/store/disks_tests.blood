@@ -1,0 +1,110 @@
+/// What the store does on a file system where nobody has tested it.
+namespace hemolith.store
+
+priv const BTRFS: u64 = 0x9123_683E
+
+/// A pretend disk that's another kind of file system. Linux says that it reads straight from the disk if `says`, and `can` is whether that
+/// works at all.
+///
+/// It gives nothing away sooner than Linux does. Linux can't say anything about a file that isn't there. It never refuses to read an empty
+/// one. And ext4 can keep a tiny one where it keeps the names, so it says that it can't read that one straight from the disk.
+priv layer Kind(kind: u64, says: Option<bool>, can: bool): hemolith.direct.Disk needs { hemolith.direct.Disk, std.sys.Fs } {
+    fn read(path: str, at: u64, len: u64) -> Vec<u8> fails { std.sys.IoError } {
+        if !std.sys.Fs.exists(path)? { fail std.sys.io(.NotFound, path) }
+        if !can && size_of(path)? > 0 { fail std.sys.io(.Invalid, path) }
+        hemolith.direct.Disk.read(path, at, len)?
+    }
+    fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } {
+        if !std.sys.Fs.exists(folder)? { fail std.sys.io(.NotFound, folder) }
+        if !std.sys.Fs.exists("$folder/$name")? { return hemolith.direct.About { kind, reads_directly: .None } }
+        let size = size_of("$folder/$name")?
+        hemolith.direct.About { kind, reads_directly: if says is .Some(_) && size > 0 && size < TINY { .Some(false) } else { says } }
+    }
+}
+
+priv const TINY: u64 = 60
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move file)
+    std.sys.Fs.size(file)?
+}
+
+priv fn warned(kind: u64, reads_directly: bool) -> str {
+    let what = if reads_directly { "where Hemolith hasn't been tested" } else { "which doesn't read straight from the disk when it's asked to" }
+    "is on ${hemolith.direct.name_of(kind)}, $what. If the disk fails to save something, everything in it could be lost the next time it's opened, and the server does that by itself. Keep backups."
+}
+
+test "disks: a database is only made where that was tested, or if somebody says so" {
+    let (yes, no, unknown) = (Option<bool>.Some(true), Option<bool>.Some(false), Option<bool>.None)
+    let (ext4, xfs) = (hemolith.direct.EXT4, hemolith.direct.XFS)
+    // The last two say that they can, or nothing, and then every such read fails. A disk with large blocks does that.
+    for (kind, says, can, fine) in [(ext4, yes, true, true), (xfs, yes, true, true), (xfs, unknown, true, true), (BTRFS, yes, true, false), (0u64, unknown, true, false), (ext4, no, false, false), (xfs, yes, false, false), (ext4, unknown, false, false)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Kind(kind, says, can) } {
+            let made = try create("/new/db", small())
+            assert made == (if fine { Result<(), Error>.Ok(()) } else { .Err(Error.UnprovenDisk { kind, reads_directly: can }) })
+            // Linux only says that it can't read from the disk once there's a file, so then the folder is there.
+            assert !std.sys.Fs.exists("/new/db/data")? && !std.sys.Fs.exists("/new/db/data.new")? || fine
+            if !fine && can { assert !std.sys.Fs.exists("/new")? }
+            if !fine { create("/new/db", Options { allow_unproven_disk: true, ..small() })? }
+            // Once it's there, it always opens. Whoever opens it hears about it each time.
+            for i in 0u64..3 {
+                let db = open<Error>("/new/db", small(), again)?
+                defer db.close()
+                assert db.warning() == (if fine { Option<str>.None } else { .Some(warned(kind, can)) })
+                let s = db.open_session()?
+                defer s.close()
+                for n in 0u64..i { assert value_of(s, 1, "$n")? == .Some("saved") }
+                save(s, 1, "$i", "saved")?
+                s.tidy()?
+            }
+            // It's no reason to say that this one can't be used.
+            assert (try create("/new/db", small())) == .Err(Error.AlreadyThere)
+        }
+    }
+}
+
+/// Linux can only be asked about a folder that's there.
+priv layer Silent: hemolith.direct.Disk needs { hemolith.direct.Disk } {
+    fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } { let _ = name; fail std.sys.io(.Denied, folder) }
+    ..
+}
+
+test "disks: one that nobody can say anything about wasn't tested either" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, Silent } {
+        assert (try create("/db", small())) == .Err(Error.UnprovenDisk { kind: 0, reads_directly: true })
+        create("/db", Options { allow_unproven_disk: true, ..small() })?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        assert db.warning().is_some()
+    }
+}
+
+/// Two disks. What's in `/far` is on another kind of file system.
+priv layer TwoDisks: hemolith.direct.Disk needs { hemolith.direct.Disk } {
+    fn about(folder: str, name: str) -> hemolith.direct.About fails { std.sys.IoError } {
+        let _ = name
+        hemolith.direct.About { kind: if folder == "/far" { BTRFS } else { hemolith.direct.XFS }, reads_directly: .None }
+    }
+    ..
+}
+
+/// People move part of a database to another disk, and leave a link.
+test "disks: a data file that's a link is on the disk that the link leads to" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, TwoDisks } {
+        create("/db", small())?
+        std.sys.Fs.make_dir_all("/far")?
+        for (name, warns) in [("log0", false), ("data", true)] {
+            std.sys.Fs.rename("/db/$name", "/far/$name")?
+            std.sys.Fs.symlink("/far/$name", "/db/$name")?
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            assert db.warning() == (if warns { .Some(warned(BTRFS, true)) } else { Option<str>.None })
+        }
+    }
+}
+
+test "disks: the words say which file system it is and what to do" {
+    let words = "${Error.UnprovenDisk { kind: BTRFS, reads_directly: true }}"
+    assert words.contains("btrfs") && words.contains("allow_unproven_disk")
+}

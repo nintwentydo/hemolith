@@ -77,20 +77,21 @@ priv fn check_table(s: Schema, t: Table) fails { Error } {
     if t.fields.is_empty() { fail about(.NoFields, t.name, "") }
     if t.next_slot.to_u64() > MAX_SLOTS { fail about(.SlotsRanOut, t.name, "") }
     let names: std.Map<str, u64> = std.Map.new()
-    let used: Vec<bool> = Vec.filled(t.next_slot.to_u64(), false)
+    // Where the field in each slot is. A table can have thousands of rules, and each of them can be about thousands of fields.
+    let places: Vec<Option<u64>> = Vec.filled(t.next_slot.to_u64(), .None)
     for i in 0..t.fields.len() {
         let slot = t.fields[i].slot.to_u64()
-        if slot >= used.len() { fail impossible("a field's slot") }
-        if used[slot] { fail impossible("two fields in one slot") }
-        used[slot] = true
+        if slot >= places.len() { fail impossible("a field's slot") }
+        if places[slot].is_some() { fail impossible("two fields in one slot") }
+        places[slot] = .Some(i)
         check_name(t.fields[i].name)?
         if t.fields[i].name == ROW_ID || names.contains_str(t.fields[i].name) { fail about(.FieldTaken, t.name, t.fields[i].name) }
         names.insert(t.fields[i].name.clone(), i)
         check_field(s, t, t.fields[i])?
     }
     if t.ends is .Some(ends) { check_ends(t, ends)? }
-    check_table_rules(t)?
-    check_indexes(t)?
+    check_table_rules(t, places)?
+    check_indexes(t, places)?
     if t.named_by is .Some(slot) { if t.field(slot).is_none() { fail impossible("the field a row goes by") } }
 }
 
@@ -138,7 +139,7 @@ priv fn check_field(s: Schema, t: Table, f: Field) fails { Error } {
 
 /// Whether a constant is already exactly in the field's type.
 priv fn check_constant(s: Schema, t: Table, f: Field, v: hemolith.value.Value) fails { Error } {
-    let fitted = hemolith.value.fit(v, f.kind) catch { e => fail about(.BadDefault(e.kind), t.name, f.name) }
+    let fitted = hemolith.value.fit(v, f.kind) catch { e => fail bad_default(e.kind, f.kind, t.name, f.name) }
     if !fitted.is_same(v) { fail impossible("a constant that isn't in its field's type") }
     check_default(t.name, f.name, v)?
 }
@@ -197,13 +198,13 @@ priv fn both_ends(ends: Ends) -> (u16, u16) {
     }
 }
 
-priv fn check_table_rules(t: Table) fails { Error } {
+priv fn check_table_rules(t: Table, places: Vec<Option<u64>>) fails { Error } {
     let names: std.Map<str, bool> = std.Map.new()
     let seen: std.Map<str, bool> = std.Map.new()
     for i in 0..t.uniques.len() {
         let unique = t.uniques[i]
         claim(mut names, unique.name, .RuleTaken, t.name)?
-        check_key_fields(t, unique.fields)?
+        check_key_fields(t, places, unique.fields)?
         // The order of the fields doesn't change what the rule means.
         let slots = unique.fields.clone()
         slots.sort()
@@ -233,7 +234,7 @@ priv fn check_one_end(t: Table, unique: Unique) fails { Error } {
     fail about(.OneEndUnique, t.name, f.name)
 }
 
-priv fn check_indexes(t: Table) fails { Error } {
+priv fn check_indexes(t: Table, places: Vec<Option<u64>>) fails { Error } {
     let seen: std.Map<str, bool> = std.Map.new()
     for i in 0..t.indexes.len() {
         let index = t.indexes[i]
@@ -244,17 +245,18 @@ priv fn check_indexes(t: Table) fails { Error } {
             std.text.push_u64(mut same, index.fields[j].slot.to_u64())
             same.push(if index.fields[j].descending { "v" } else { "^" })
         }
-        check_key_fields(t, slots)?
+        check_key_fields(t, places, slots)?
         if seen.contains_str(same) { fail about(.IndexTwice, t.name, index_text(t, index)) }
         seen.insert(same, true)
     }
 }
 
-priv fn check_key_fields(t: Table, slots: Vec<u16>) fails { Error } {
+priv fn check_key_fields(t: Table, places: Vec<Option<u64>>, slots: Vec<u16>) fails { Error } {
     if slots.is_empty() { fail about(.NoFields, "A rule or an index on ${t.name}", "") }
     let seen: std.Map<u32, bool> = std.Map.new()
     for i in 0..slots.len() {
-        let .Some(f) = t.field(slots[i]) else { fail impossible("a rule on no field") }
+        let .Some(place) = places.get(slots[i].to_u64()) ?? .None else { fail impossible("a rule on no field") }
+        let f: view Field = t.fields[place]
         if seen.contains(slots[i].to_u32()) { fail about(.FieldTwice, t.name, f.name) }
         seen.insert(slots[i].to_u32(), true)
         if f.kind is .Json { fail about(.NotComparable, t.name, f.name) }

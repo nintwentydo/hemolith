@@ -17,7 +17,7 @@ namespace hemolith.tables_check
 /// The longest line it takes.
 priv const MAX_LINE_BYTES: u64 = 268_435_456
 
-pub fn main() -> u8 {
+pub fn main() -> u8 needs { hemolith.direct.Disk } {
     provide { std.sys.Host } {
         let args = std.os.args()
         let seed: u64 = 1
@@ -30,7 +30,7 @@ pub fn main() -> u8 {
     }
 }
 
-priv fn serve_with(c: Cuts, layer_name: str, seed: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs } { provide { StillClock(c), SeededRandom(seed) } { serve(c, layer_name) } }
+priv fn serve_with(c: Cuts, layer_name: str, seed: u64) -> u8 needs { std.sys.Stdio, std.sys.Fs, hemolith.direct.Disk } { provide { StillClock(c), SeededRandom(seed) } { serve(c, layer_name) } }
 
 /// The time in milliseconds since 1970, for the driver to set.
 priv shareable service SetClock { fn set(ms: i64) }

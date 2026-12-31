@@ -117,7 +117,7 @@ pub fn write_id_too_old(message: str) -> Error { Error.new(.Conflict, "write_id_
 /// The time inside a write ID is more than a day ahead of the server's clock.
 pub fn write_id_too_new(message: str) -> Error { Error.new(.BadRequest, "write_id_too_new", message) }
 
-/// This ID came before with something else: a different text, parameters, database or login.
+/// This ID came before with something else: a different text, parameters, database, login, address, `row_limit` or `read_only`.
 ///
 /// **What it came with then may have happened**, and an app that changed its login partway could be the one
 /// asking. So the message says that, and never that nothing happened. It doesn't say which of them differs,
@@ -126,7 +126,7 @@ pub fn write_id_too_new(message: str) -> Error { Error.new(.BadRequest, "write_i
 /// It isn't `maybe_done`, because this request surely changed nothing.
 pub fn write_id_reused() -> Error {
     Error.new(.Conflict, "write_id_reused",
-        "This write_id came before with a different query, parameters, database or login, and what it came with then may have happened. Look at the data before you send this again with a new write_id.")
+        "This write_id came before on a request with a different query, parameters, database, login or option, such as row_limit. What it came with then may have happened, even if its changes aren't there now. To find out, send that request again, exactly as it was. If you can't, look at the data before you send this one with a new write_id.")
 }
 
 /// Other people's changes to the structure kept getting in the way of this request.
@@ -202,11 +202,62 @@ priv fn push_blocker(mut out: std.bytes.Bytes, b: Blocker) {
     push_int(mut out, std.num.min(b.count, std.i64.MAX.to_u64()).to_i64())
     out.push_str(",\"first\":[")
     for i in 0..b.first.len() {
-        out.push_str(if i > 0 { ",\"" } else { "\"" })
-        push_uuid(mut out, b.first[i])
-        out.push_byte('"')
+        if i > 0 { out.push_byte(',') }
+        push_id(mut out, b.first[i])
     }
     out.push_str("]}")
+}
+
+priv fn push_id(mut out: std.bytes.Bytes, id: std.Uuid) {
+    out.push_byte('"')
+    push_uuid(mut out, id)
+    out.push_byte('"')
+}
+
+/// Saved rows that a change to the structure can't keep, all for the reason that the error gives.
+@derive(Eq, Show)
+pub struct Misfits {
+    pub table: str,
+    /// How many there are. For a new unique rule, it's how many repeat what another row has.
+    pub count: u64,
+    /// The first few, lowest ID first. It's empty for a new unique rule, and if the login can't read that table.
+    pub first: Vec<std.Uuid> = [],
+    /// For a new unique rule: the first few rows that repeat another one, each after the one it repeats. It's empty if the login can't read
+    /// that table.
+    pub pairs: Vec<(std.Uuid, std.Uuid)> = [],
+}
+
+/// Adds the detail `misfits` to an error: `{"table", "count", "first"}`, or `{"table", "count", "pairs"}` for a new unique rule. A login
+/// that can't read the table gets neither list.
+pub fn Error.with_misfits(move e: Error, m: Misfits) -> Error {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_str("{\"table\":")
+    std.json.push_str(mut out, m.table)
+    out.push_str(",\"count\":")
+    push_int(mut out, std.num.min(m.count, std.i64.MAX.to_u64()).to_i64())
+    if !m.first.is_empty() {
+        out.push_str(",\"first\":[")
+        for i in 0..m.first.len() {
+            if i > 0 { out.push_byte(',') }
+            push_id(mut out, m.first[i])
+        }
+        out.push_byte(']')
+    }
+    if !m.pairs.is_empty() {
+        out.push_str(",\"pairs\":[")
+        for i in 0..m.pairs.len() {
+            out.push_str(if i > 0 { ",[" } else { "[" })
+            push_id(mut out, m.pairs[i].0)
+            out.push_byte(',')
+            push_id(mut out, m.pairs[i].1)
+            out.push_byte(']')
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+    // This is JSON that was just written, so it can always be read.
+    e.details.push(Detail { name: "misfits", value: hemolith.value.read_json(std.text.from_utf8_lossy(out.view_of())) ?? .Missing })
+    e
 }
 
 /// Writes an answer that's only an error: `{"error":{…}}`.
