@@ -9,7 +9,13 @@ priv fn refusal(status: u16, kind: hemolith.wire.Error.Kind, code: str, message:
 }
 
 /// What a request is for, once its head has passed.
-priv enum Asked { Health { with_body: bool }, Query { kind: RequestKind, name: str, password: str } }
+priv enum Asked { Health { with_body: bool }, Work { path: Path, name: str, password: str } }
+
+/// Where a request with a body goes.
+@derive(Copy, Eq, Show)
+priv enum Path { Query, Structure, Manage }
+
+priv fn path_text(p: Path) -> str { match p { .Query => "/query", .Structure => "/structure", .Manage => "/manage" } }
 
 /// The headers these checks look at, as pieces of the request. Each may be there once.
 priv struct Headers {
@@ -28,7 +34,7 @@ priv struct Headers {
 /// Longer passwords are refused before they're hashed, since hashing costs more for each byte.
 priv const MAX_PASSWORD_BYTES: u64 = 1_024
 
-priv const ONLY_QUERY: str = "This server answers POST /query, POST /structure and GET /health."
+priv const KNOWN_PATHS: str = "This server answers POST /query, POST /structure, POST /manage and GET /health."
 
 /// The longest a client's own name for a request can be.
 priv const MAX_REQUEST_ID_BYTES: u64 = 64
@@ -73,9 +79,9 @@ priv fn check_head(rx: [u8], head: http.RequestHead, h: Headers, settings: Setti
         if !(head.method is .Get) && !(head.method is .Head) { fail Refusal { allow: "GET, HEAD", ..refusal(405, .BadRequest, "wrong_method", "/health only takes GET.") } }
         return .Health { with_body: head.chunked || head.content_length > 0 }
     }
-    let kind: RequestKind = if target == b"/structure" { .Structure } else { .Query }
-    if kind == .Query && target != b"/query" { fail refusal(404, .NotFound, "unknown_path", ONLY_QUERY) }
-    if !(head.method is .Post) { fail Refusal { allow: "POST", ..refusal(405, .BadRequest, "wrong_method", "/query and /structure only take POST.") } }
+    let path: Path = if target == b"/query" { .Query } else if target == b"/structure" { .Structure } else if target == b"/manage" { .Manage }
+        else { fail refusal(404, .NotFound, "unknown_path", KNOWN_PATHS) }
+    if !(head.method is .Post) { fail Refusal { allow: "POST", ..refusal(405, .BadRequest, "wrong_method", "${path_text(path)} only takes POST.") } }
     if !is_json(h.content_type ?? b"") {
         fail refusal(415, .BadRequest, "wrong_content_type", "Send the request as JSON, with the header Content-Type: application/json.")
     }
@@ -85,13 +91,13 @@ priv fn check_head(rx: [u8], head: http.RequestHead, h: Headers, settings: Setti
     let .Some(login) = h.login else {
         fail refusal(401, .NotAllowed, "not_logged_in", "Send a user name and password with HTTP Basic, as curl -u does.")
     }
-    if head.content_length > body_limit(settings, kind) { fail body_too_big(kind, settings) }
+    if head.content_length > body_limit(settings, path) { fail body_too_big(path, settings) }
     let (name, password) = read_login(login)?
-    .Query { kind, name, password }
+    .Work { path, name, password }
 }
 
-priv fn body_too_big(kind: RequestKind, s: Settings) -> Refusal {
-    refusal(413, .Limit, "body_too_big", "A request to ${match kind { .Query => "/query", .Structure => "/structure" }} can have up to ${body_limit(s, kind)} bytes.")
+priv fn body_too_big(path: Path, s: Settings) -> Refusal {
+    refusal(413, .Limit, "body_too_big", "A request to ${path_text(path)} can have up to ${body_limit(s, path)} bytes.")
 }
 
 /// Part of `bytes`, or as much of it as there is.

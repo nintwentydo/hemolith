@@ -1,0 +1,439 @@
+// Checking functions: totals, and everything that works on a small table.
+namespace hemolith.run
+
+priv fn call(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    // A heading is a finished column, so nothing inside a function can use one.
+    let headings = c.sees_headings
+    c.sees_headings = false
+    let found = call_inside(mut c, q, id)?
+    c.sees_headings = headings
+    found
+}
+
+priv fn call_inside(mut c: Checker, q: Asked, id: hemolith.query.ExprId) -> Found fails { Stop } {
+    let at = q.request.span(id)
+    if c.in_rule {
+        let name: str = match q.request.expr(id) {
+            .Exists(_) => "exists",
+            .One { .. } => "one",
+            .List { .. } => "list",
+            .Total { of, .. } => total_word(of),
+            _ => "count",
+        }
+        fail not_in_rule(mut c, name, at)
+    }
+    match q.request.expr(id) {
+        .Exists(rows) => {
+            let table = small_source(mut c, q, rows.path)?
+            small(mut c, q, at, SmallAsk { work: .Exists, distinct: false, values: [] }, move table, rows.alias, rows.filter, .None)?
+        },
+        .One { rows, path: rest } => {
+            let one = one_row(mut c, q, rows, at)?
+            let names = q.request.path(rest)
+            let found = follow(mut c, q, .Value(move one), names, 0)?
+            one_value(mut c, q, move found, .None)?
+        },
+        .CountAll => {
+            total_allowed(mut c, q, at)?
+            add_total(mut c, at, .CountRows, false, NOTHING, .Int, .Int)
+        },
+        .CountRows { distinct, from } => {
+            let table = small_source(mut c, q, from.view().rows.path)?
+            small(mut c, q, at, SmallAsk { work: .CountRows, distinct, values: [] }, move table, from.view().rows.alias, from.view().rows.filter, .Some(from.view()))?
+        },
+        .List { distinct, values, from } => {
+            let table = small_source(mut c, q, from.view().rows.path)?
+            small(mut c, q, at, SmallAsk { work: .List, distinct, values: q.request.list(values) }, move table, from.view().rows.alias, from.view().rows.filter, .Some(from.view()))?
+        },
+        .Total { of, repeats, value, from } => {
+            if repeats is .All && of is .Count | .Min | .Max { fail refuse(mut c, .Unsupported, at, "${total_word(of)} doesn't take all. Leave it out.") }
+            if repeats is .Distinct && of is .Min | .Max { fail refuse(mut c, .Unsupported, at, "${total_word(of)} doesn't take distinct, because repeats make no difference to it. Leave it out.") }
+            if repeats is .Distinct && of is .Sum | .Avg {
+                fail refuse(mut c, .DistinctTotal, at, "${total_word(of)}(distinct ...) would count two equal amounts once. Start from the table whose rows you're adding up, or use ${total_word(of)}(all ...) if you want repeats.")
+            }
+            if from is .Some(sorted) {
+                let table = small_source(mut c, q, sorted.view().rows.path)?
+                return small(mut c, q, at, SmallAsk { work: .Total { of, repeats }, distinct: repeats is .Distinct, values: [value] }, move table, sorted.view().rows.alias, sorted.view().rows.filter, .Some(sorted.view()))?
+            }
+            total(mut c, q, at, of, repeats, value)?
+        },
+        _ => fail refuse(mut c, .Unsupported, at, "That can't be used here."),
+    }
+}
+
+priv fn total_word(of: hemolith.query.TotalKind) -> str {
+    match of {
+        .Count => "count",
+        .Sum => "sum",
+        .Min => "min",
+        .Max => "max",
+        .Avg => "avg",
+    }
+}
+
+priv fn aggregate(of: hemolith.query.TotalKind) -> hemolith.value.Aggregate {
+    match of {
+        .Count => .Count,
+        .Sum => .Sum,
+        .Min => .Min,
+        .Max => .Max,
+        .Avg => .Average,
+    }
+}
+
+// --- Totals over the statement's rows ---
+
+priv fn total_allowed(mut c: Checker, q: Asked, at: hemolith.query.Span) fails { Stop } {
+    let why: str = match c.totals {
+        .Fine => return,
+        .InWhere => "Rows are chosen before they're added up. Use having to filter a total.",
+        .InGroup => "Groups are made before anything is added up.",
+        .InTotal => "A total can't go inside another one. Use sum(field from rows) for the inner one.",
+        .InSmall => "A total can't stand inside a small table's function. Use sum(field from rows) for the inner one.",
+        .InChange => "Use sum(field from rows) to add up a small table.",
+    }
+    fail refuse(mut c, .MisplacedTotal, at, "'${said(q, at)}' has no rows to add up here. $why")
+}
+
+priv fn total(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemolith.query.TotalKind, repeats: hemolith.query.Repeats, value: hemolith.query.ExprId) -> Found fails { Stop } {
+    // `count(inspections)` counts a small table, and only the schema knows that it is one.
+    let early: Option<Found> = .None
+    if of is .Count {
+        let named: Option<Named> = match q.request.expr(value) {
+            .Field(p) => rows_or_value(mut c, q, p)?,
+            .One { rows, path: rest } => {
+                let one = one_row(mut c, q, rows, q.request.span(value))?
+                .Some(follow(mut c, q, .Value(move one), q.request.path(rest), 0)?)
+            },
+            _ => .None,
+        }
+        match move named {
+            .Some(.Rows(table)) => {
+                return small(mut c, q, at, SmallAsk { work: .CountRows, distinct: repeats is .Distinct, values: [] }, move table, .None, .None, .None)?
+            },
+            .Some(.Value(f)) => early = .Some(move f),
+            .None => {},
+        }
+    }
+    total_allowed(mut c, q, at)?
+    let before = c.totals
+    c.totals = .InTotal
+    let inside = if move early is .Some(f) { move f } else { expression(mut c, q, value)? }
+    c.totals = before
+    let level = c.levels.len().to_u32() - 1
+    let (arg, kind) = total_type(mut c, q, at, of, repeats, move inside, level)?
+    add_total(mut c, at, aggregate(of), repeats is .Distinct, arg.node, arg.kind, kind)
+}
+
+priv fn add_total(mut c: Checker, at: hemolith.query.Span, what: hemolith.value.Aggregate, distinct: bool, value: u32, from: Type, kind: Type) -> Found {
+    let id = c.plan.totals.len().to_u32()
+    c.plan.totals.push(PlanTotal { what, distinct, value, kind: kind_of(from), places: places_of(kind) })
+    let inside_fails = value != NOTHING && c.plan.nodes[value.to_u64()].can_fail
+    let node = add_node(mut c, .Total(id), at, 0, inside_fails || what is .Sum | .Average)
+    Found { node, kind: kind.clone(), is_route: false, soft: .No, at }
+}
+
+/// Checks what a total adds up. Gives that back, and the type of the answer.
+priv fn total_type(mut c: Checker, q: Asked, at: hemolith.query.Span, of: hemolith.query.TotalKind, repeats: hemolith.query.Repeats, move f: Found, level: u32) -> (Found, Type) fails { Stop } {
+    let name = total_word(of)
+    match of {
+        .Count => {
+            if repeats is .Distinct {
+                if f.kind is .List(_) | .Json {
+                    fail refuse(mut c, .TypeMismatch, f.at, "'${said(q, f.at)}' is ${a_type(q, f)}, and distinct can't compare one.")
+                }
+            } else if f.kind is .Row(_) {
+                fail refuse(mut c, .CountRow, at, "The same row can turn up twice. Use count(distinct ${said(q, f.at)}) for different rows, or count(*) for every match.")
+            }
+            if f.is_route { fail refuse(mut c, .WholeRow, f.at, "Every route is different. Use count(*).") }
+            (move f, .Int)
+        },
+        .Min | .Max => {
+            sortable(mut c, q, f, name)?
+            let kind = f.kind.clone()
+            (move f, kind)
+        },
+        .Sum | .Avg => {
+            let arg = number(mut c, q, move f, name)?
+            if arg.kind is .Null {
+                fail refuse(mut c, .TypeMismatch, arg.at, "$name needs a number, and '${said(q, arg.at)}' is always missing.")
+            }
+            if repeats is .Any && dotted(c.plan, arg.node, level) {
+                fail refuse(mut c, .Repeats, at, "'${said(q, arg.at)}' belongs to another row, which could be added more than once. Start from that row's table, or say $name(all …) to add it every time.")
+            }
+            let kind: Type = if of is .Sum || arg.kind is .Float { arg.kind.clone() } else { .Decimal(.None) }
+            (move arg, kind)
+        },
+    }
+}
+
+/// Whether a value was read through a dot, so the same row's value could turn up twice.
+priv fn dotted(p: Plan, id: u32, level: u32) -> bool {
+    match p.nodes[id.to_u64()].op {
+        .Own { level: l, .. } => return l != level,
+        .OwnId(l) => return l != level,
+        .Part { level: l, .. } => return l != level,
+        .Through { .. } | .ThroughId(_) => return true,
+        .Small(s) => {
+            let small: view Small = p.smalls[s.to_u64()]
+            let body: view Loop = p.loops[small.body.to_u64()]
+            if small.work is .Total { what: .Min | .Max, .. } {
+                for i in 0..small.args.len() { if dotted(p, small.args[i], body.level) { return true } }
+            }
+            return match body.source {
+                .Back { target, .. } => !(p.nodes[target.to_u64()].op == .Row(level)),
+                .Pair { target, .. } => !(p.nodes[target.to_u64()].op == .Row(level)),
+                .Edges { level: l, .. } => l != level,
+                .Nodes { level: l, .. } => l != level,
+                .Table(_) | .Routes(_) => false,
+            }
+        },
+        _ => {},
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { if dotted(p, inside[i], level) { return true } }
+    false
+}
+
+// --- Small tables ---
+
+/// What a path means where a small table would do. A table's own name works too, if nothing nearer has
+/// it. `.None` means nothing does.
+priv fn rows_or_value(mut c: Checker, q: Asked, p: hemolith.query.Path) -> Option<Named> fails { Stop } {
+    let names = q.request.path(p)
+    if names.is_empty() { return .None }
+    let first = find_name(mut c, q, names[0])?
+    if first is .None {
+        if names.len() > 1 { fail lost(mut c, q, names[0]) }
+        if seen_table_named(q, names[0].text) is .Some(t) {
+            need(mut c, .Read, t.number)
+            return .Some(.Rows(SmallTable { source: .Table(t.number), tables: [t.number], at: names[0].span }))
+        }
+        return .None
+    }
+    let .Some(found) = move first else { return .None }
+    .Some(follow(mut c, q, move found, names, 1)?)
+}
+
+priv fn small_source(mut c: Checker, q: Asked, p: hemolith.query.Path) -> SmallTable fails { Stop } {
+    let names = q.request.path(p)
+    match move rows_or_value(mut c, q, p)? {
+        .Some(.Rows(table)) => move table,
+        .Some(.Value(f)) => {
+            let words = said(q, f.at)
+            let hint = if f.kind is .Row(_) { " Test it with $words is not null." } else { "" }
+            fail refuse(mut c, .TypeMismatch, f.at, "'$words' is ${a_type(q, f)}, not a small table.$hint")
+        },
+        .None => {
+            let choices = level_names(c, q, c.levels.len() - 1)
+            choices.append_move(move seen_tables(q))
+            fail refuse(mut c, .UnknownTable, names[0].span, "There's no table or way back called '${names[0].text}'. ${suggest(names[0].text, choices)}")
+        },
+    }
+}
+
+/// What a function does with a small table.
+@derive(Copy)
+priv struct SmallAsk { priv work: AskWork, priv distinct: bool, priv values: [hemolith.query.ExprId] }
+
+@derive(Copy)
+priv enum AskWork { Exists, One, List, CountRows, Total { of: hemolith.query.TotalKind, repeats: hemolith.query.Repeats } }
+
+priv fn one_row(mut c: Checker, q: Asked, rows: hemolith.query.Rows, at: hemolith.query.Span) -> Found fails { Stop } {
+    let table = small_source(mut c, q, rows.path)?
+    small(mut c, q, at, SmallAsk { work: .One, distinct: false, values: [] }, move table, rows.alias, rows.filter, .None)?
+}
+
+/// Checks a function over a small table. Bare names inside it belong to that table.
+priv fn small(mut c: Checker, q: Asked, at: hemolith.query.Span, ask: SmallAsk, move table: SmallTable, alias: Option<hemolith.query.Name>, filter: Option<hemolith.query.ExprId>, sorted: Option<view hemolith.query.SortedRows>) -> Found fails { Stop } {
+    if !(ask.work is .List) && sorted is .Some(s) {
+        if s.order.len() > 0 || s.limit.is_some() || s.offset.is_some() {
+            fail refuse(mut c, .MisplacedOrder, at, "Only list takes order by, limit and offset. The order can't change what '${said(q, at)}' gives.")
+        }
+    }
+    let level = c.levels.len().to_u32()
+    let totals = c.totals
+    c.totals = .InSmall
+    c.levels.push(Level { row: .Row(table.tables.clone()), alias: .None })
+    if alias is .Some(name) { add_alias(mut c, q, name)? }
+    let filters: Vec<u32> = []
+    if filter is .Some(where) {
+        let node = condition(mut c, q, where)?
+        split(c.plan, node, mut filters)
+    }
+    let args: Vec<Found> = []
+    for i in 0..ask.values.len() { args.push(expression(mut c, q, ask.values[i])?) }
+    let order: Vec<SortKey> = []
+    let limit: Option<u64> = .None
+    let offset: u64 = 0
+    let (limit_at, offset_at) = (NOWHERE, NOWHERE)
+    if sorted is .Some(s) {
+        order = sort_keys(mut c, q, s.order)?
+        let (most, skip) = page(mut c, q, s.limit, s.offset)?
+        limit = most
+        offset = skip
+        limit_at = sent_at(s.limit)
+        offset_at = sent_at(s.offset)
+    }
+    let nodes: Vec<u32> = []
+    let fails_itself = false
+    let (work, kind): (SmallWork, Type) = match ask.work {
+        .Exists => (.Exists, .Bool),
+        .CountRows => (.CountRows, .Int),
+        .One => {
+            fails_itself = true
+            (.One, .Row(table.tables.clone()))
+        },
+        .List => {
+            let items: Vec<Type> = []
+            for i in 0..args.len() {
+                plain(mut c, q, args[i], "a list")?
+                if ask.distinct { sortable(mut c, q, args[i], "distinct")? }
+                items.push(args[i].kind.clone())
+                nodes.push(args[i].node)
+            }
+            if ask.distinct { selected_only(mut c, q, order, nodes)? }
+            (.List, .List(move items))
+        },
+        .Total { of, repeats } => {
+            let arg = args.pop() catch { NotFound => fail refuse(mut c, .Unsupported, at, "A total needs something to add up.") }
+            let (value, result) = total_type(mut c, q, at, of, repeats, move arg, level)?
+            fails_itself = of is .Sum | .Avg
+            nodes.push(value.node)
+            (.Total { what: aggregate(of), kind: kind_of(value.kind), places: places_of(result) }, result)
+        },
+    }
+    c.levels.truncate(level.to_u64())
+    c.totals = totals
+
+    let reads = source_level(table.source)
+    let can_fail = fails_itself
+    let reads_rows = work is .One || ask.distinct
+    let inside: Vec<u32> = filters.clone()
+    if source_target(table.source) is .Some(target) {
+        inside.push(target)
+        // After a change, the row that a reference leads to might be gone, and then it's refused.
+        can_fail = can_fail || (c.changed && !(c.plan.nodes[target.to_u64()].op is .Row(_)))
+    }
+    for i in 0..nodes.len() { inside.push(nodes[i]) }
+    for i in 0..order.len() { inside.push(order[i].value) }
+    for i in 0..inside.len() {
+        let node = c.plan.nodes[inside[i].to_u64()]
+        if node.reads < level { reads = std.num.min(reads, node.reads) }
+        can_fail = can_fail || node.can_fail
+        reads_rows = reads_rows || reads_level(c.plan, inside[i], level)
+    }
+    if reads != NOTHING && reads >= level { reads = NOTHING }
+    let wanted = if work is .List { wanted_order(c.plan, order, [], level, limit.is_some()) } else { any_order() }
+    let body = add_loop(mut c, q, level, move table.source, move filters, wanted, reads_rows)
+    let number = c.plan.smalls.len().to_u32()
+    let words = if work is .One { said(q, at) } else { "" }
+    c.plan.smalls.push(Small { work, distinct: ask.distinct, body, args: nodes, order, limit, offset, limit_at, offset_at, words })
+    let depth: u32 = 0
+    for i in 0..inside.len() { depth = std.num.max(depth, c.plan.nodes[inside[i].to_u64()].depth) }
+    let node = add_deep(mut c, Node { op: .Small(number), at, reads, can_fail, depth: depth + 1 })
+    Found { node, kind, is_route: false, soft: .No, at }
+}
+
+/// The level that a source hangs off by itself, without an expression.
+priv fn source_level(s: Source) -> u32 {
+    match s {
+        .Edges { level, .. } => level,
+        .Nodes { level, .. } => level,
+        .Table(_) | .Back { .. } | .Pair { .. } | .Routes(_) => NOTHING,
+    }
+}
+
+/// Splits conditions joined by `and`, keeping their order.
+priv fn split(p: Plan, id: u32, mut out: Vec<u32>) {
+    match p.nodes[id.to_u64()].op {
+        .Every { first, count } => for i in first..first + count { split(p, p.lists[i.to_u64()], mut out) },
+        _ => out.push(id),
+    }
+}
+
+priv fn add_alias(mut c: Checker, q: Asked, alias: hemolith.query.Name) fails { Stop } {
+    let top = c.levels.len() - 1
+    for i in 0..top {
+        if c.levels[i].alias is .Some(used) {
+            if used == alias.text { fail refuse(mut c, .DuplicateName, alias.span, "A row further out is already called '${alias.text}'.") }
+        }
+    }
+    if has_name(c, q, top, alias.text) {
+        fail refuse(mut c, .DuplicateName, alias.span, "${owner(c, q, top)} already has something called '${alias.text}'. Pick another name after as.")
+    }
+    c.levels[top].alias = .Some(alias.text.clone())
+}
+
+// --- Order, limit and offset ---
+
+priv fn sort_keys(mut c: Checker, q: Asked, order: hemolith.query.Order) -> Vec<SortKey> fails { Stop } {
+    let keys = q.request.order(order)
+    let out: Vec<SortKey> = Vec.with_capacity(keys.len())
+    for i in 0..keys.len() {
+        let f = expression(mut c, q, keys[i].value)?
+        sortable(mut c, q, f, "order by")?
+        if is_constant(c.plan, f.node) {
+            fail refuse(mut c, .BadSort, f.at, "'${said(q, f.at)}' is the same for every row, so it can't sort them. Use a field or a heading.")
+        }
+        out.push(SortKey { value: f.node, descending: keys[i].descending })
+    }
+    out
+}
+
+/// Whether an expression is made of nothing but constants.
+priv fn is_constant(p: Plan, id: u32) -> bool {
+    match p.nodes[id.to_u64()].op {
+        .Constant(_) => return true,
+        .Negate(_) | .Math { .. } | .Compare { .. } | .IsNull { .. } | .Not(_) | .Every { .. } | .Either { .. } => {},
+        .ToDecimal { .. } | .ToFloat(_) => {},
+        _ => return false,
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { if !is_constant(p, inside[i]) { return false } }
+    true
+}
+
+/// `distinct` leaves only what's selected, so that's all there is to sort by.
+priv fn selected_only(mut c: Checker, q: Asked, order: [SortKey], columns: [u32]) fails { Stop } {
+    for i in 0..order.len() {
+        if c.plan.nodes[order[i].value.to_u64()].op is .Heading(_) { continue }
+        take_effort(mut c, columns.len(), c.plan.nodes[order[i].value.to_u64()].at)?
+        let found = false
+        for j in 0..columns.len() { if same(c.plan, q.text, order[i].value, columns[j]) { found = true } }
+        if !found {
+            let at = c.plan.nodes[order[i].value.to_u64()].at
+            fail refuse(mut c, .DistinctOrder, at, "distinct has already dropped '${said(q, at)}'. Sort by something that's selected.")
+        }
+    }
+}
+
+priv fn page(mut c: Checker, q: Asked, limit: Option<hemolith.query.Whole>, offset: Option<hemolith.query.Whole>) -> (Option<u64>, u64) fails { Stop } {
+    let most: Option<u64> = if limit is .Some(w) { .Some(whole(mut c, q, w, "limit", 0)?) } else { .None }
+    let skip: u64 = if offset is .Some(w) { whole(mut c, q, w, "offset", 0)? } else { 0 }
+    (most, skip)
+}
+
+/// The parameter that a whole number came from, or nowhere.
+priv fn sent_at(w: Option<hemolith.query.Whole>) -> hemolith.query.Span { if w is .Some(.Parameter(name)) { name.span } else { NOWHERE } }
+
+/// A whole number that was written out or sent.
+priv fn whole(mut c: Checker, q: Asked, w: hemolith.query.Whole, what: str, least: u64) -> u64 fails { Stop } {
+    let (found, at): (Option<i64>, hemolith.query.Span) = match w {
+        .Number(n) => (if n <= std.i64.MAX.to_u64() { .Some(n.to_i64()) } else { .None }, NOWHERE),
+        .Parameter(name) => {
+            let sent = find_param(q.params, name.text)
+            if sent is .None { fail refuse(mut c, .UnknownParam, name.span, "There's no value for $$${name.text}. ${suggest(name.text, q.params.names)}") }
+            let n: Option<i64> = match sent {
+                .Some(.Int(x)) => .Some(x),
+                .Some(.Text(text)) => (try hemolith.value.read_int(text)).ok(),
+                _ => .None,
+            }
+            (n, name.span)
+        },
+    }
+    if found is .Some(n) { if n >= 0 && n.to_u64() >= least { return n.to_u64() } }
+    fail refuse(mut c, .BadCount, at, "$what needs a whole number, $least or more.")
+}

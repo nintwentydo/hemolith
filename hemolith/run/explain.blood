@@ -1,0 +1,243 @@
+// Saying how a request will run, in words.
+namespace hemolith.run
+
+/// What the steps are told from.
+@derive(Copy)
+priv struct Telling {
+    priv text: [u8],
+    /// The structure the request ends with, then the one it starts with, for the names of tables.
+    priv schema: view hemolith.schema.Schema,
+    priv before: view hemolith.schema.Schema,
+}
+
+/// The steps a request will take, one to a line. `text` is what was parsed.
+///
+/// ```text
+/// Read Shipment: the rows with origin = $w, in order, from the index on (origin, number).
+///   Keep the ones where cost > 5.
+///   Stop after 10 rows.
+/// ```
+///
+/// It's for people and for tests. Programs shouldn't read it, because the words can change.
+pub fn Ready.explain(r: Ready, text: [u8]) -> str {
+    let out: Vec<u8> = []
+    let t = Telling { text, schema: r.schema(), before: r.known.schema }
+    for i in 0..r.steps.len() { tell_step(r.plan, t, mut out, r.steps[i]) }
+    std.text.from_utf8_lossy(out)
+}
+
+priv fn tell_step(p: Plan, t: Telling, mut out: Vec<u8>, step: Step) {
+    match step {
+        .Read(s) => {
+            tell_ones(p, t, mut out, s.ones)
+            tell_loop(p, t, mut out, s.body, 0, "Read")
+            let inside: Vec<u32> = s.group.clone()
+            for i in s.first_total.to_u64()..s.end_total.to_u64() { if p.totals[i].value != NOTHING { inside.push(p.totals[i].value) } }
+            if s.having is .Some(wish) { inside.push(wish) }
+            for i in 0..s.columns.len() { inside.push(s.columns[i]) }
+            for i in 0..s.order.len() { inside.push(s.order[i].value) }
+            tell_smalls(p, t, mut out, inside, 1)
+            if !s.group.is_empty() { line(mut out, 1, "Gather the rows into groups.") } else if s.gathers { line(mut out, 1, "Add up the rows.") }
+            if s.having is .Some(wish) { line(mut out, 1, "Keep the groups where ${words(t, p, wish)}.") }
+            if s.distinct { line(mut out, 1, "Drop repeats.") }
+            tell_end(mut out, 1, s.order.len(), s.limit, s.offset, s.stops_early, already_sorted(p, s.body))
+        },
+        .Insert(s) => {
+            tell_ones(p, t, mut out, s.ones)
+            line(mut out, 0, "Add a row to ${p.tables[s.table.to_u64()].name}.")
+            tell_smalls(p, t, mut out, wanted_values(s.values), 1)
+        },
+        .Update(s) => {
+            tell_ones(p, t, mut out, s.ones)
+            tell_loop(p, t, mut out, s.body, 0, "Find rows to change in")
+            tell_smalls(p, t, mut out, wanted_values(s.values), 1)
+        },
+        .Delete(s) => {
+            tell_ones(p, t, mut out, s.ones)
+            tell_loop(p, t, mut out, s.body, 0, "Find rows to delete in")
+        },
+        .Structure(s) => {
+            line(mut out, 0, "Change the structure.")
+            for i in 0..s.again.len() { line(mut out, 1, "Check every row of ${p.tables[s.again[i].to_u64()].name} again.") }
+        },
+    }
+}
+
+priv fn wanted_values(values: Vec<u32>) -> Vec<u32> { [v for v in values if v != NOTHING] }
+
+priv fn tell_ones(p: Plan, t: Telling, mut out: Vec<u8>, ones: Vec<u32>) {
+    for i in 0..ones.len() { tell_small(p, t, mut out, ones[i], 0, "First look up") }
+}
+
+/// Says how a loop finds its rows and what it does with each. `verb` is what comes before the table.
+priv fn tell_loop(p: Plan, t: Telling, mut out: Vec<u8>, number: u32, depth: u64, verb: str) {
+    let body: view Loop = p.loops[number.to_u64()]
+    line(mut out, depth, "$verb ${tell_source(p, t, body)}")
+    if body.source is .Routes(r) {
+        if r.starts != NOTHING { tell_loop(p, t, mut out, r.starts, depth + 1, "Start from") }
+        if r.ends != NOTHING { tell_loop(p, t, mut out, r.ends, depth + 1, "End at") }
+    }
+    for i in 0..body.filters.len() {
+        // A small table that's looked at in a filter comes just after it.
+        line(mut out, depth + 1, "Keep the ones where ${words(t, p, body.filters[i])}.")
+        tell_smalls(p, t, mut out, [body.filters[i]], depth + 2)
+    }
+}
+
+priv fn tell_source(p: Plan, t: Telling, body: Loop) -> str {
+    match body.source {
+        .Table(table) => "${name_of(t, table)}: ${tell_way(p, t, table, body.way)}",
+        .Back { table, field, .. } => {
+            let found = if body.way is .ByIndex(_) { tell_way(p, t, table, body.way) } else { "the rows whose ${told_field(p, t, field)} points here." }
+            "${name_of(t, table)}: $found"
+        },
+        .Pair { table, .. } => "${name_of(t, table)}: the links from here, whichever way they were saved.",
+        .Edges { table, .. } => "${name_of(t, table)}: the links of the route.",
+        .Nodes { table, .. } => "${name_of(t, table)}: the rows the route goes through.",
+        .Routes(r) => {
+            let what: str = match r.ask {
+                .Paths { steps } => if steps == 1 { "every route of 1 step" } else { "every route of $steps steps" },
+                .Reachable => "each pair of rows that a route joins",
+                .Shortest => "the routes with the fewest steps",
+                .Cheapest => "the routes with the lowest total ${told_field(p, t, r.cost)}",
+            }
+            "${name_of(t, r.table)}: $what${if r.both_ways { ", either way along each link" } else { "" }}."
+        },
+    }
+}
+
+priv fn tell_way(p: Plan, t: Telling, table: u32, way: Way) -> str {
+    match way {
+        .All => "every row.",
+        .ById(value) => "the row with ID ${words(t, p, value)}.",
+        .ByLink { index, target } => "the rows with ${link_words(t, table, index)} = ${words(t, p, target)}, from that reference's links.",
+        .ByIndex(w) => {
+            let parts: Vec<str> = []
+            for i in 0..w.equal.len() { parts.push("${told_field(p, t, w.equal[i].field)} = ${words(t, p, w.equal[i].value)}") }
+            if w.above is .Some(edge) { parts.push("${told_field(p, t, w.next)} ${if edge.included { ">=" } else { ">" }} ${words(t, p, edge.value)}") }
+            if w.below is .Some(edge) { parts.push("${told_field(p, t, w.next)} ${if edge.included { "<=" } else { "<" }} ${words(t, p, edge.value)}") }
+            let found = if parts.is_empty() { "every row" } else { "the rows with ${std.text.join(parts, " and ")}" }
+            let order: str = if !w.sorted { "" } else if w.backwards { ", in order, read backwards" } else { ", in order" }
+            "$found$order, from ${index_words(t, table, w.index)}."
+        },
+    }
+}
+
+/// The small tables in some expressions, each with its own steps.
+priv fn tell_smalls(p: Plan, t: Telling, mut out: Vec<u8>, inside: [u32], depth: u64) {
+    let found: Vec<u32> = []
+    for id in inside { find_smalls(p, id, mut found) }
+    let repeats = repeated(p, t, found)
+    for i in 0..found.len() {
+        if repeats[i] { continue }
+        // These were looked up before anything else.
+        let node = p.nodes[found[i].to_u64()]
+        if node.reads == NOTHING { if node.op is .Small(s) { if p.smalls[s.to_u64()].work is .One { continue } } }
+        tell_small(p, t, mut out, found[i], depth, if node.reads == NOTHING { "Once, read" } else { "For each, read" })
+    }
+}
+
+/// The small tables that aren't inside another one.
+priv fn find_smalls(p: Plan, id: u32, mut found: Vec<u32>) {
+    if p.nodes[id.to_u64()].op is .Small(_) {
+        found.push(id)
+        return
+    }
+    let inside: Vec<u32> = []
+    parts(p, id, mut inside)
+    for i in 0..inside.len() { find_smalls(p, inside[i], mut found) }
+}
+
+/// Which of some small tables are in the same words as an earlier one, and so mean the same thing. It
+/// sorts them, because a request can have thousands and comparing each with every other takes minutes.
+priv fn repeated(p: Plan, t: Telling, found: Vec<u32>) -> Vec<bool> {
+    let order: Vec<u64> = [i for i in 0..found.len()]
+    order.sort_by { a, b =>
+        let by_words = std.bytes.cmp(all_words(t, p, found[a]), all_words(t, p, found[b]))
+        if by_words is .Equal { a.cmp(b) } else { by_words }
+    }
+    let out = Vec.filled(found.len(), false)
+    for i in 1..order.len() { out[order[i]] = all_words(t, p, found[order[i]]) == all_words(t, p, found[order[i - 1]]) }
+    out
+}
+
+priv fn tell_small(p: Plan, t: Telling, mut out: Vec<u8>, id: u32, depth: u64, verb: str) {
+    let .Small(number) = p.nodes[id.to_u64()].op else { return }
+    let small: view Small = p.smalls[number.to_u64()]
+    tell_loop(p, t, mut out, small.body, depth, verb)
+    let inside: Vec<u32> = small.args.clone()
+    for i in 0..small.order.len() { inside.push(small.order[i].value) }
+    tell_smalls(p, t, mut out, inside, depth + 1)
+    if small.distinct { line(mut out, depth + 1, "Drop repeats.") }
+    if small.work is .Exists { line(mut out, depth + 1, "Stop at the first one.") }
+    tell_end(mut out, depth + 1, small.order.len(), small.limit, small.offset, small.order.is_empty() && small.limit is .Some(_), already_sorted(p, small.body))
+}
+
+priv fn already_sorted(p: Plan, body: u32) -> bool {
+    if p.loops[body.to_u64()].way is .ByIndex(w) { w.sorted } else { false }
+}
+
+/// Sorting, skipping and stopping.
+priv fn tell_end(mut out: Vec<u8>, depth: u64, keys: u64, limit: Option<u64>, offset: u64, stops: bool, sorted: bool) {
+    let sorts = keys > 0 && !sorted
+    if limit is .Some(most) {
+        let what: str = if stops { "Stop after" } else if sorts { "Sort, and keep the first" } else { "Keep the first" }
+        count_line(mut out, depth, what, most.saturating_add(offset))
+    } else if sorts { line(mut out, depth, "Sort.") }
+    if offset > 0 { count_line(mut out, depth, "Skip the first", offset) }
+}
+
+priv fn count_line(mut out: Vec<u8>, depth: u64, what: str, n: u64) {
+    let word: str = if n == 1 { "row" } else { "rows" }
+    line(mut out, depth, "$what $n $word.")
+}
+
+priv fn line(mut out: Vec<u8>, depth: u64, words: str) {
+    for _ in 0..depth { out.push_str("  ") }
+    out.push_str(words)
+    out.push('\n')
+}
+
+/// The request's own words for something, on one line.
+priv fn words(t: Telling, p: Plan, id: u32) -> str { shorten(std.text.from_utf8_lossy(all_words(t, p, id))) }
+
+priv fn all_words(t: Telling, p: Plan, id: u32) -> [u8] from { t } {
+    let at = p.nodes[id.to_u64()].at
+    let start = std.num.min(at.start.to_u64(), t.text.len())
+    let end = std.num.clamp(at.end.to_u64(), start, t.text.len())
+    t.text[start..end]
+}
+
+priv fn table_of(t: Telling, number: u32) -> Option<view hemolith.schema.Table> from { t } {
+    if t.schema.table(number) is .Some(found) { return .Some(found) }
+    t.before.table(number)
+}
+
+priv fn name_of(t: Telling, number: u32) -> str { if table_of(t, number) is .Some(found) { found.name.clone() } else { "table $number" } }
+
+priv fn slot_words(found: hemolith.schema.Table, slot: u16) -> str { if found.field(slot) is .Some(f) { f.name.clone() } else { "field $slot" } }
+
+priv fn told_field(p: Plan, t: Telling, field: u32) -> str {
+    let f: view PlanField = p.fields[field.to_u64()]
+    if table_of(t, f.table) is .Some(found) { slot_words(found, f.slot) } else { "field ${f.slot}" }
+}
+
+/// The reference that an index of links belongs to.
+priv fn link_words(t: Telling, table: u32, index: u32) -> str {
+    if table_of(t, table) is .Some(found) {
+        for i in 0..found.fields.len() { if found.fields[i].index is .Some(n) { if n == index { return found.fields[i].name.clone() } } }
+    }
+    "index $index"
+}
+
+priv fn index_words(t: Telling, table: u32, index: u32) -> str {
+    if table_of(t, table) is .Some(found) {
+        for i in 0..found.uniques.len() {
+            if found.uniques[i].number == index { return "the unique rule on (${std.text.join([slot_words(found, s) for s in found.uniques[i].fields], ", ")})" }
+        }
+        for i in 0..found.indexes.len() {
+            if found.indexes[i].number == index { return "the index on (${std.text.join([slot_words(found, f.slot) for f in found.indexes[i].fields], ", ")})" }
+        }
+    }
+    "index $index"
+}

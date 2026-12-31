@@ -1,0 +1,182 @@
+// Functions over small tables: `exists`, `one`, `count`, `list`, `sum` and the rest.
+namespace hemolith.run
+
+priv fn small_answer(p: Plan, mut r: Runner, number: u32, node: Node) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    // It's the same for every row, so once is enough.
+    let fixed = node.reads == NOTHING
+    if fixed { if r.known[number.to_u64()] is .Some(cell) { return cell } }
+    let s: view Small = p.smalls[number.to_u64()]
+    let found = match s.work {
+        .Exists => exists_answer(p, mut r, s)?,
+        .One => one_answer(p, mut r, s, node.at)?,
+        .CountRows => count_answer(p, mut r, s)?,
+        .List => list_answer(p, mut r, s)?,
+        .Total { what, kind, places } => added_answer(p, mut r, s, what, kind, places, node.at)?,
+    }
+    if fixed {
+        let kept = keep(p, mut r, found, .Known)?
+        r.known[number.to_u64()] = .Some(kept)
+        return kept
+    }
+    found
+}
+
+priv fn exists_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let safe = p.loops[s.body.to_u64()].all_safe
+    start(p, mut r, s.body)?
+    if safe { expect(p, mut r, s.body, 1) }
+    let found = false
+    while next(p, mut r, s.body)? {
+        found = true
+        // If a filter can be refused, the rest of the rows have to be asked too.
+        if safe { break }
+    }
+    .Bool(found)
+}
+
+priv fn one_answer(p: Plan, mut r: Runner, s: Small, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let l: view Loop = p.loops[s.body.to_u64()]
+    start(p, mut r, s.body)?
+    if l.all_safe { expect(p, mut r, s.body, 2) }
+    let first = EMPTY_SPOT
+    let count: u64 = 0
+    while next(p, mut r, s.body)? {
+        count += 1
+        if count == 1 {
+            first = r.spots[l.level.to_u64()]
+            keep_followed(mut r, first)?
+        } else if l.all_safe { break }
+    }
+    if count != 1 {
+        let many = if count == 0 { "none" } else { "more than one" }
+        fail stop(mut r, .NotOne, at, "${s.words} has to find exactly one row, and it found $many.")
+    }
+    .Ref(hemolith.value.RowRef { table: first.table, id: first.id })
+}
+
+priv fn copy_row(mut to: RowBatch, spot: Spot, from_batch: RowBatch) { to.add(spot.number, spot.id, from_batch.row(spot.item.to_u64())) }
+
+/// Keeps a loop's row for whoever follows the answer, so it isn't read twice.
+priv fn keep_followed(mut r: Runner, spot: Spot) fails { Stop } {
+    if spot.buffer == NOTHING || spot.buffer == FOLLOWED { return }
+    if find_followed(r.followed, hemolith.value.RowRef { table: spot.table, id: spot.id }) is .Some(_) { return }
+    copy_row(mut r.followed.batch, spot, r.states[spot.buffer.to_u64()].batch)
+    let _ = note_followed(mut r.followed, spot.table)
+    check_memory(mut r)?
+}
+
+priv fn count_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let level = p.loops[s.body.to_u64()].level.to_u64()
+    start(p, mut r, s.body)?
+    let count: u64 = 0
+    if !s.distinct {
+        while next(p, mut r, s.body)? { count += 1 }
+        return .Int(count.to_i64())
+    }
+    let seen = new_seen()
+    while next(p, mut r, s.body)? {
+        let spot = r.spots[level]
+        let _ = place_cells(p, mut r, mut seen, [.Ref(hemolith.value.RowRef { table: spot.table, id: spot.id })])?
+    }
+    let_go(mut r, seen_weight(seen))
+    .Int(seen.ends.len().to_i64())
+}
+
+priv fn added_answer(p: Plan, mut r: Runner, s: Small, what: hemolith.value.Aggregate, kind: hemolith.value.Kind, places: Places, at: hemolith.query.Span) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let a = new_adder(mut r, what, s.distinct, kind, places)?
+    start(p, mut r, s.body)?
+    while next(p, mut r, s.body)? { add_value(mut a, p, mut r, s.args[0])? }
+    let_go(mut r, adder_weight(a))
+    small_total(mut r, a, places, at)?
+}
+
+/// Works out a total's value for the current row and adds it. If that's refused, the total is spoilt,
+/// and says so when it's read.
+priv fn add_value(mut a: Adder, p: Plan, mut r: Runner, value: u32) needs { Rows, std.sys.Clock } fails { Stop } {
+    if a.failed.is_some() { return }
+    if value == NOTHING {
+        a.rows += 1
+        return
+    }
+    let before = mark(r)
+    let found = try eval(p, mut r, value)
+    match found {
+        .Ok(cell) => add_cell(mut a, p, mut r, cell)?,
+        .Err(_) => a.failed = .Some(hold_back(mut r, before)?),
+    }
+    release(mut r, before)
+}
+
+// --- Lists ---
+
+/// Which of the steps after the filters have been refused. The rows that are left only go through the
+/// steps before that one, in case one of those is refused as well.
+@derive(Copy, Eq)
+priv enum Phase { Values, Order, Neither }
+
+priv fn list_answer(p: Plan, mut r: Runner, s: Small) -> Cell needs { Rows, std.sys.Clock } fails { Stop } {
+    let l: view Loop = p.loops[s.body.to_u64()]
+    let from = mark(r)
+    let sorted = l.way is .ByIndex(IndexWay { sorted: true, .. })
+    let order: [SortKey] = if sorted { s.order[0..0] } else { s.order }
+    let safe = l.all_safe
+    for i in 0..s.args.len() { if p.nodes[s.args[i].to_u64()].can_fail { safe = false } }
+    let k = new_keeper(s.args.len(), order.len(), s.limit, s.offset)
+    let seen = new_seen()
+    let refused: Phase = .Neither
+    let why: Option<Error> = .None
+    let row: Vec<Cell> = []
+    start(p, mut r, s.body)?
+    if safe && order.is_empty() && s.limit.is_some() { expect(p, mut r, s.body, k.most) }
+    while !(safe && order.is_empty() && k.count >= k.most) {
+        if !next(p, mut r, s.body)? { break }
+        if refused is .Values { continue }
+        let before = mark(r)
+        row.clear()
+        if (try eval_all(p, mut r, s.args, mut row)) is .Err(_) {
+            why = .Some(hold_back(mut r, before)?)
+            refused = .Values
+            continue
+        }
+        if s.distinct {
+            let (_, is_new) = place_cells(p, mut r, mut seen, row)?
+            if !is_new {
+                release(mut r, before)
+                continue
+            }
+        }
+        if refused is .Neither {
+            let sorting = mark(r)
+            if (try eval_keys(p, mut r, order, mut row)) is .Err(_) {
+                why = .Some(hold_back(mut r, sorting)?)
+                refused = .Order
+            } else if is_wanted(k, p, mut r, order, row)? {
+                keep_row(mut k, p, mut r, order, row, .Short, from)?
+                continue
+            }
+        }
+        release(mut r, before)
+    }
+    raise(mut r, move why)?
+    let_go(mut r, seen_weight(seen))
+    let rows = sorted_rows(k, p, mut r, order)?
+    let first = r.short.items.len()
+    let end = std.num.min(rows.len(), k.most)
+    let count: u64 = 0
+    for i in std.num.min(s.offset, end)..end {
+        let at = rows[i].to_u64() * k.stride
+        for j in 0..k.width { r.short.items.push(k.cells[at + j]) }
+        count += 1
+    }
+    let_go(mut r, keeper_weight(k))
+    check_memory(mut r)?
+    .List(ListPlace { first, count, width: k.width, buffer: SHORT_LIVED })
+}
+
+priv fn eval_all(p: Plan, mut r: Runner, nodes: [u32], mut out: Vec<Cell>) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..nodes.len() { out.push(eval(p, mut r, nodes[i])?) }
+}
+
+priv fn eval_keys(p: Plan, mut r: Runner, order: [SortKey], mut out: Vec<Cell>) needs { Rows, std.sys.Clock } fails { Stop } {
+    for i in 0..order.len() { out.push(eval(p, mut r, order[i].value)?) }
+}

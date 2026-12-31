@@ -89,7 +89,10 @@ priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Li
             grow_layer(mut e.near, mut kit, plan.way)?
         } else {
             if !has_far {
-                for row in far.rows { let _ = add_to_layer(mut e.far, row, mut kit.meter)? }
+                for row in far.rows {
+                    keep_going(mut kit)?
+                    let _ = add_to_layer(mut e.far, row, mut kit.meter)?
+                }
                 has_far = true
             }
             grow_layer(mut e.far, mut kit, reversed(plan.way))?
@@ -100,10 +103,11 @@ priv fn start_exact(mut e: Exact, mut kit: Kit, plan: Plan, far: Far) needs { Li
 }
 
 /// Joins the last layers of both sides, and gets ready to list the routes from the anchor.
-priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: bool) fails { Stop } {
+priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: bool) needs { Links } fails { Stop } {
     clear_places(mut e.places, e.near.nodes.rows.len(), mut kit.meter)?
     e.queue.clear()
     for node in e.near.from..e.near.nodes.rows.len() {
+        keep_going(mut kit)?
         spend(mut kit.meter, 1)?
         let row = e.near.nodes.rows[node]
         let place = NONE
@@ -118,14 +122,14 @@ priv fn join_layers(mut e: Exact, mut kit: Kit, plan: Plan, far: Far, has_far: b
         e.queue.push(node.to_u32())
     }
     let goals = if has_far { far.rows.len() } else { e.far.nodes.rows.len() }
-    turn_round(mut e.far.nodes, e.near.nodes, mut e.places, mut e.queue, mut kit.meter)?
+    turn_round(mut e.far.nodes, e.near.nodes, mut e.places, mut e.queue, mut kit)?
     let start = e.places[0]
     if start == NONE { return }
     start_unwind(mut e.unwind, mut e.far.nodes, start, .Exact, goals.to_u32(), plan.from_end, mut kit)?
 }
 
 /// Finds the next route. Returns false when there are no more from this anchor.
-priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool fails { Stop } {
+priv fn next_exact(mut e: Exact, mut kit: Kit, plan: Plan) -> bool needs { Links } fails { Stop } {
     if !next_route(mut e.unwind, mut e.far.nodes, mut kit)? { return false }
     kit.found = Found { near: plan.anchor, far: last_row(kit.route), hops: e.steps, cost: .None, has_route: true }
     true

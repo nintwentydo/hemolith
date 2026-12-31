@@ -117,6 +117,14 @@ answers can be wrong, but the walk still stops at its limits and doesn't crash.
 
 If a source can't read, it fails with a `SourceError`. It can't raise a walk's errors.
 
+A source can end a walk early by failing, for example because someone has stopped
+the request. A walk can also be busy for a long time with what it has read already.
+So after 1,024 steps without a read, it calls the source's `keep_going`. That does
+nothing unless the source has its own version, and most sources don't need one.
+Three things are done in one go without that call: clearing or growing a table,
+copying a list, and sorting the pinned rows before a walk begins. The memory limit
+keeps the first two short.
+
 A source can also say what its highest row number is. If row numbers are close
 together, a walk that meets a good share of them then runs faster. A wrong number
 doesn't change the answers.

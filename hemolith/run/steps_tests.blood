@@ -1,0 +1,538 @@
+/// Which steps a request takes: how it finds its rows, what it reads, and what a login has to be allowed.
+namespace hemolith.run
+
+priv const STEPS_SETUP: str = "
+    create table Customer (name text, email text unique);
+    create table Item (label text, price int);
+    create table Purchase (customer references Customer inverse purchases on delete cascade, placed int, state enum('open', 'paid') default 'open', note text optional);
+    create table Line (purchase references Purchase inverse lines on delete cascade, item references Item inverse sold, count int);
+    create table Follows (a references Customer inverse following, b references Customer inverse followers, weight int check (weight >= 0), from a to b);
+    create table Review (item references Item on delete set null optional, author references Customer on delete restrict);
+    create index on Purchase (customer, placed desc);
+    create index on Purchase (state, placed);
+    create index on Purchase (note)"
+
+/// How one request will run, against an empty database.
+priv fn steps_of(text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.query.Error } {
+    let store = store_with(STEPS_SETUP)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let request = hemolith.query.parse(text)?
+    let params = Params.new()
+    params.set("id", .Text(uid(1).text()))
+    params.set("n", .Int(1))
+    let ready = check(request, text, known, params, 0, anything) catch { e => return error_text(e) }
+    ready.explain(text)
+}
+
+test "a request says how it will find its rows" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, steps) in [
+            ("select name from Customer where id = $$id", "Read Customer: the row with ID $$id.\n  Keep the ones where id = $$id.\n"),
+            ("select name from Customer where email = 'a'", "Read Customer: the rows with email = 'a', from the unique rule on (email).\n  Keep the ones where email = 'a'.\n"),
+            ("select name from Customer where name = 'a'", "Read Customer: every row.\n  Keep the ones where name = 'a'.\n"),
+            ("select placed from Purchase where customer = $$id order by placed desc limit 10", "Read Purchase: the rows with customer = $$id, in order, from the index on (customer, placed).\n  Keep the ones where customer = $$id.\n  Stop after 10 rows.\n"),
+            ("select placed from Purchase where state = 'open' and placed >= 5 and placed < 9 order by placed desc", "Read Purchase: the rows with state = 'open' and placed >= 5 and placed < 9, in order, read backwards, from the index on (state, placed).\n  Keep the ones where state = 'open'.\n  Keep the ones where placed >= 5.\n  Keep the ones where placed < 9.\n"),
+            // Missing notes come last either way, and the index only has them last going forwards.
+            ("select note from Purchase order by note desc limit 3", "Read Purchase: every row.\n  Sort, and keep the first 3 rows.\n"),
+            ("select note from Purchase order by note limit 3 offset 2", "Read Purchase: every row, in order, from the index on (note).\n  Stop after 5 rows.\n  Skip the first 2 rows.\n"),
+            ("select count from Line where item = $$id", "Read Line: the rows with item = $$id, from that reference's links.\n  Keep the ones where item = $$id.\n"),
+            ("select name, count(purchases where placed > 5) as n from Customer", "Read Customer: every row.\n  For each, read Purchase: the rows with customer = purchases and placed > 5, from the index on (customer, placed).\n    Keep the ones where placed > 5.\n"),
+            // Dividing can fail, so a row can't be skipped before it.
+            ("select name from Customer where 1 / $$n > 0 and id = $$id", "Read Customer: every row.\n  Keep the ones where 1 / $$n > 0.\n  Keep the ones where id = $$id.\n"),
+            ("select end.name from reachable(Follows) where start = $$id", "Read Follows: each pair of rows that a route joins.\n  Start from Customer: the row with ID $$id.\n    Keep the ones where start = $$id.\n  Keep the ones where start = $$id.\n"),
+            // Every route from another row would be dropped before the sum, so none of them has to be followed.
+            ("select hops from paths(Follows, 1) where start.name = 'a' and 1 / hops > 0", "Read Follows: every route of 1 step.\n  Start from Customer: every row.\n    Keep the ones where start.name = 'a'.\n  Keep the ones where start.name = 'a'.\n  Keep the ones where 1 / hops > 0.\n"),
+            ("select count(purchases) as n, count(purchases) + 1 as m from Customer", "Read Customer: every row.\n  For each, read Purchase: the rows whose customer points here.\n"),
+            ("delete from Customer where email = 'a'", "Find rows to delete in Customer: the rows with email = 'a', from the unique rule on (email).\n  Keep the ones where email = 'a'.\n"),
+            ("select state, count(*) from Purchase group by state", "Read Purchase: every row.\n  Gather the rows into groups.\n"),
+        ] {
+            let found = steps_of(text)?
+            if found != steps { dbg("$text\n$found") }
+            assert found == steps
+        }
+    }
+}
+
+priv fn need_words(n: Need, s: hemolith.schema.Schema) -> str {
+    match n.action {
+        .Read => "Read ${table_name(s, n.table)}",
+        .Add => "Add ${table_name(s, n.table)}",
+        .Change => "Change ${table_name(s, n.table)}",
+        .Delete => "Delete ${table_name(s, n.table)}",
+        .Structure => "Structure",
+    }
+}
+
+/// What a login needs for a request, in words.
+priv fn needs_of(text: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError, hemolith.query.Error } {
+    let store = store_with(STEPS_SETUP)?
+    defer MemoryStore.release(move store)
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } { Rows.structure(mut known)? }
+    let request = hemolith.query.parse(text)?
+    let params = Params.new()
+    params.set("id", .Text(uid(1).text()))
+    let ready = check(request, text, known, params, 0, anything) catch { e => return error_text(e) }
+    let words: Vec<str> = [need_words(n, known.schema) for n in ready.needs()]
+    words.sort()
+    std.text.join(words, ", ")
+}
+
+test "a request lists every table it touches and what it does there" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (text, wanted) in [
+            ("select name from Customer", "Read Customer"),
+            // Through a path, whether or not it has any rows.
+            ("select purchase.customer.name from Line", "Read Customer, Read Line, Read Purchase"),
+            // The ID is saved in the row itself.
+            ("select purchase.id, purchase is null as gone from Line", "Read Line"),
+            ("select label from Item order by count(sold where purchase.placed > 1)", "Read Item, Read Line, Read Purchase"),
+            ("select end.name from reachable(Follows)", "Read Customer, Read Follows"),
+            ("insert into Line set purchase = $$id, item = one(Item where label = 'a'), count = 1", "Add Line, Read Item"),
+            ("update Line set count = 1 where purchase.placed = 1", "Change Line, Read Line, Read Purchase"),
+            // Everything a delete can reach, however far. Reviews by a customer only stand in the way.
+            ("delete from Customer where name = 'a'", "Delete Customer, Delete Line, Delete Purchase, Read Customer"),
+            ("delete from Item where label = 'a'", "Change Review, Delete Item, Read Item"),
+            ("create table Extra (n int); select name from Customer", "Read Customer, Structure"),
+        ] {
+            let found = needs_of(text)?
+            if found != wanted { dbg("$text\n$found") }
+            assert found == wanted
+        }
+    }
+}
+
+test "a request reads no more rows than it has to" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with(STEPS_SETUP)?
+        defer MemoryStore.release(move store)
+        let fill: Vec<str> = []
+        for i in 0..20u64 { fill.push("insert into Customer set name = 'c$i', email = 'e$i'") }
+        for i in 0..200u64 { fill.push("insert into Purchase set customer = one(Customer where email = 'e${i % 20}'), placed = $i") }
+        for i in 0..19u64 { fill.push("insert into Follows set a = one(Customer where email = 'e$i'), b = one(Customer where email = 'e${i + 1}'), weight = 1") }
+        assert say(store, std.text.join(fill, "; "), Params.new(), anything) == "changed 239 "
+        let watch = new_watch()
+        defer end_watch(move watch)
+        for (text, answer, most) in [
+            ("select name from Customer where email = 'e7'", "name | 'c7'", 1u64),
+            ("select placed from Purchase where customer = one(Customer where email = 'e3') order by placed desc limit 2", "placed | 183 | 163", 3),
+            ("select name, count(purchases) as n from Customer where email = 'e3'", "name, n | 'c3', 10", 1),
+            // A route from one row only looks at the links it follows.
+            ("select end.name from paths(Follows, 2) where start.email = 'e3'", "name | 'c5'", 6),
+            ("select exists(Purchase where placed > 100) as any from Customer where email = 'e3'", "any | true", 257),
+        ] {
+            reset_watch(watch)
+            let done = send_watched(store, watch, text, PLENTY, anything)?
+            assert if done.answer is .Some(a) { answer_text(a) } else { "" } == answer
+            let rows = rows_of(watch, .Scan) + rows_of(watch, .Get) + rows_of(watch, .Find)
+            if rows > most { dbg("$text read $rows rows") }
+            assert rows <= most
+        }
+    }
+}
+
+/// An answer with its rows sorted, and the items of each list.
+priv fn in_any_order(said: str) -> str {
+    let rows: Vec<str> = []
+    for row in said.split(" | ") {
+        let items = row.replace("[", "").replace("]", "").split(", ")
+        items.sort()
+        rows.push(std.text.join(items, ", "))
+    }
+    rows.sort()
+    std.text.join(rows, " | ")
+}
+
+test "shortcuts never change what comes back" (seed: u64) {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "${seen_part("")}$PAYROLL create index on Person (age); create index on Person (shop, age desc); create index on Shop (kind, size);$SEEN_ROWS$PAYROLL_ROWS"
+        let with = store_with(setup)?
+        defer MemoryStore.release(move with)
+        let without = store_with(setup)?
+        defer MemoryStore.release(move without)
+        let params = Params.new()
+        params.set("n", .Int(1))
+        params.set("gone", .Text(uid(999).text()))
+        let d = PlainDice { state: seed * 31 }
+        let tables: Vec<str> = ["Shop", "Person", "Trip", "Payroll", "Knows"]
+        for _ in 0..300 {
+            let text = any_statement(mut d)
+            if text.starts_with("create") || text.starts_with("drop") || text.starts_with("insert") { continue }
+            let request = hemolith.query.parse(text) catch { hemolith.query.Error { .. } => continue }
+            let one = say(with, text, params, anything)
+            let two = say_plainly(without, request, text, params)
+            // Rows come in any order if the request doesn't ask for one, and an index has an order of its own.
+            let same = one == two || !text.contains("order by") && !text.contains("limit") && in_any_order(one) == in_any_order(two)
+            if !same { dbg("$text\n$one\n$two") }
+            assert same
+            assert saved_rows(with, tables)? == saved_rows(without, tables)?
+        }
+    }
+}
+
+/// [[say]] with every shortcut turned off.
+priv fn say_plainly(store: MemoryStore, request: hemolith.query.Request, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
+    let known = Structure.unknown()
+    provide { Tables.InMemory(store) } {
+        Rows.structure(mut known) catch { e => return error_text(storage_error(e)) }
+        let ready = check_plainly(request, text, known, params, 1_798_675_200_000_000, anything) catch { e => return error_text(e) }
+        if ready.changes() {
+            match (try change(ready, PLENTY) { move done => .Some(move done) }) {
+                .Ok(done) => "changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}",
+                .Err(e) => error_text(e),
+            }
+        } else {
+            match (try read(ready, PLENTY)) {
+                .Ok(a) => "changed 0 ${answer_text(a)}",
+                .Err(e) => error_text(e),
+            }
+        }
+    }
+}
+
+/// The same as [[both_say]], for a request that changes something: each side gets a database of its own.
+priv fn both_say_afresh(setup: str, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let one = store_with(setup)?
+    defer MemoryStore.release(move one)
+    let plain = say_plainly(one, request, text, params)
+    let two = store_with(setup)?
+    defer MemoryStore.release(move two)
+    let fast = say(two, text, params, anything)
+    if fast != plain { dbg("$text\n$fast\n$plain") }
+    assert fast == plain
+    fast
+}
+
+/// What a request says, which has to be the same with every shortcut turned off.
+priv fn both_say(store: MemoryStore, text: str, params: Params) -> str needs { std.sys.Clock, std.sys.Random } {
+    let request = hemolith.query.parse(text) catch { e => return "not read: ${e.message}" }
+    let plain = say_plainly(store, request, text, params)
+    let fast = say(store, text, params, anything)
+    if fast != plain { dbg("$text\n$fast\n$plain") }
+    assert fast == plain
+    fast
+}
+
+test "a shortcut doesn't hide a row that has to refuse the request" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // The second row of T has no `c`, so nothing drops it before the sum that can't be worked out.
+        let store = store_with("create table T (c int optional, d int, x int); create table Three (x int);
+            insert into Three set x = 2; insert into Three set x = 5; insert into Three set x = 0;
+            create table Kid (of references T inverse kids, x int);
+            create table Way (a references T, b references T, from a to b);
+            create index on T (c); create index on T (d);
+            insert into T set c = 1, d = 1, x = 2; insert into T set d = 2, x = 0;
+            insert into Kid set of = one(T where d = 1), x = 2; insert into Kid set of = one(T where d = 2), x = 0;
+            insert into T set d = 3, x = 5; insert into Kid set of = one(T where d = 3), x = 2; insert into Kid set of = one(T where d = 3), x = 0;
+            insert into Way set a = one(T where d = 1), b = one(T where d = 1); insert into Way set a = one(T where d = 2), b = one(T where d = 2)")?
+        defer MemoryStore.release(move store)
+        for (text, wanted) in [
+            ("select x from T where c = 1 and 10 / x > 1", "divide_by_zero"),
+            ("select x from T where c > 0 and 10 / x > 1", "divide_by_zero"),
+            // The first of these is false for that row, and that's the end of it.
+            ("select x from T where d = 1 and 10 / x > 1", "changed 0 x | 2"),
+            ("select x from T where 10 / x > 1 and d = 1", "divide_by_zero"),
+            // The same with the sum inside a small table.
+            ("select x from T where max(10 / x from kids) > 1 and d = 1", "divide_by_zero"),
+            ("select x from T where d = 1 and max(10 / x from kids) > 1", "changed 0 x | 2"),
+            ("select max(10 / x from kids) as m from T order by d limit 1", "divide_by_zero"),
+            ("select x from T where exists(kids where 10 / x > 1) limit 1", "divide_by_zero"),
+            // The first row it finds is enough, but the next one still can't be worked out.
+            ("select x from T where d = 3 and exists(kids where 10 / x > 1)", "divide_by_zero"),
+            ("select one(kids where 10 / x > 1).x as x from T where d = 3", "divide_by_zero"),
+            // And with a route's other end.
+            ("select start.d as d from paths(Way, 1) where 10 / end.x > 1 and start.d = 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start.d = 1 and 10 / end.x > 1", "changed 0 d | 1"),
+            ("select start.d as d from paths(Way, 1) where start.c = 1 and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where end.c > 0 and 10 / start.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where not (start.c = 1) and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start.c is null and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start.c is not null and 10 / end.x > 1", "changed 0 d | 1"),
+            // Nothing can equal a missing value, but nothing's ruled out by it either.
+            ("select start.d as d from paths(Way, 1) where start.d = $$nothing and 10 / end.x > 1", "divide_by_zero"),
+            ("select start.d as d from paths(Way, 1) where start = $$nothing and 10 / end.x > 1", "divide_by_zero"),
+            ("select x from T where id = $$nothing and 10 / x > 1", "divide_by_zero"),
+            ("select x from T where d = $$nothing and 10 / x > 1", "divide_by_zero"),
+            ("select x from Kid where of = $$nothing and 10 / x > 1", "divide_by_zero"),
+            // The first two rows are one too many already, but the third can't be worked out.
+            ("select one(Three where 10 / x > 1).x as x from T limit 1", "divide_by_zero"),
+            ("select one(Three where 10 / x > 1 and x > 0).x as x from T limit 1", "divide_by_zero"),
+            ("select one(Three where x > 0 and 10 / x > 1).x as x from T limit 1", "not_one"),
+        ] {
+            let params = Params.new()
+            params.set("nothing", .Missing)
+            let said = both_say(store, text, params)
+            if !said.starts_with(wanted) { dbg("$text: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+test "a range has the right ends, whichever way its index goes" {
+    for way in ["", " desc"] {
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+            let store = store_with("create table T (k int, c int optional); create index on T (k, c$way); insert into T set k = 1;
+                insert into T set k = 1, c = 1; insert into T set k = 1, c = 2; insert into T set k = 1, c = 3; insert into T set k = 2, c = 2; insert into T set k = 0, c = 2")?
+            defer MemoryStore.release(move store)
+            for (test_text, wanted) in [("c <= 2", "1, 2"), ("c < 2", "1"), ("c >= 2", "2, 3"), ("c > 2", "3"), ("c > 1 and c < 3", "2"), ("c >= 1 and c <= 3", "1, 2, 3"), ("c > 3", ""), ("c < 1", ""), ("c = 2", "2")] {
+                let said = both_say(store, "select list(c from T where k = 1 and $test_text order by c) as cs from T limit 1", Params.new())
+                if said != "changed 0 cs | [$wanted]" { dbg("$test_text$way: $said") }
+                assert said == "changed 0 cs | [$wanted]"
+            }
+        }
+    }
+}
+
+test "a row that has gone can still be pointed at until the request ends" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for second in ["delete from Person where shop = $$shop", "delete from Person where shop = $$shop and age > 0"] {
+            let store = store_with("create table Shop (name text); create table Person (age int, shop references Shop inverse staff on delete restrict);
+                insert into Shop set id = '${uid(7).text()}', name = 'North'; insert into Shop set name = 'South';
+                insert into Person set age = 1, shop = one(Shop where name = 'North'); insert into Person set age = 2, shop = one(Shop where name = 'North'); insert into Person set age = 3, shop = one(Shop where name = 'South')")?
+            defer MemoryStore.release(move store)
+            let params = Params.new()
+            params.set("shop", .Text(uid(7).text()))
+            assert say(store, "delete from Shop where name = 'North'; $second; select list(age from Person) as ages from Shop", params, anything) == "changed 3 ages | [3]"
+        }
+    }
+}
+
+test "a route never goes through a row that has gone" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // Three rows in a line, A to B to C, then forty links from A to rows that go, and one more to C.
+        let store = store_with("create table Spot (name text); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b);
+            insert into Spot set name = 'A'; insert into Spot set name = 'B'; insert into Spot set name = 'C';
+            insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'B'), cost = 1; insert into Way set a = one(Spot where name = 'B'), b = one(Spot where name = 'C'), cost = 1")?
+        defer MemoryStore.release(move store)
+        let more: Vec<str> = []
+        for i in 0..40u64 { more.push("insert into Spot set name = 'x$i'; insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'x$i'), cost = 0") }
+        more.push("insert into Way set a = one(Spot where name = 'A'), b = one(Spot where name = 'C'), cost = 7")
+        assert say(store, std.text.join(more, "; "), Params.new(), anything).starts_with("changed 81")
+        let before = saved_rows(store, ["Spot", "Way"])?
+        for (source, filter) in [("paths(Way, 1)", "true"), ("paths(Way, 1)", "end.name = 'C'"), ("reachable(Way)", "start.name = 'A'"), ("shortest(Way)", "true"), ("cheapest(Way, cost)", "true"), ("cheapest(Way, cost)", "start.name = 'A' and end.name = 'C'")] {
+            let look = "delete from Spot where name != 'A' and name != 'C'; select 1 / (count(*) - 1) as n from $source where $filter"
+            // Only the link from A to C is left to follow, so this divides by zero if that's all it finds.
+            let said = both_say(store, look, Params.new())
+            if !said.starts_with("divide_by_zero") { dbg("$source where $filter: $said") }
+            assert said.starts_with("divide_by_zero")
+            // Without the sum the links are still in the way at the end, and the request says so.
+            assert both_say(store, "delete from Spot where name != 'A' and name != 'C'; select end.name as n from $source where $filter", Params.new()).starts_with("delete_blocked")
+            assert saved_rows(store, ["Spot", "Way"])? == before
+        }
+    }
+}
+
+test "a link that has lost an end leads nowhere, and still counts as a row of its own table" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Person (name text, n int, seen int optional, known boolean optional); create table Knows (a references Person, b references Person, between a and b inverse friends);
+            insert into Person set id = '${uid(7).text()}', name = 'Al', n = 1; insert into Person set name = 'Bo', n = 2; insert into Person set name = 'Cy', n = 3;
+            insert into Knows set a = one(Person where name = 'Bo'), b = one(Person where name = 'Al'); insert into Knows set a = one(Person where name = 'Cy'), b = one(Person where name = 'Bo')"
+        let params = Params.new()
+        params.set("al", .Text(uid(7).text()))
+        // Bo knew Al and Cy. Cy only knows Bo.
+        for (set, wanted) in [
+            ("seen = count(friends)", "1, null | 1, null"),
+            ("seen = count(friends where name != 'x')", "1, null | 1, null"),
+            ("seen = count(friends where id != $$al)", "1, null | 1, null"),
+            ("seen = count(distinct id from friends)", "1, null | 1, null"),
+            ("seen = min(n from friends)", "3, null | 2, null"),
+            ("seen = count(Knows)", "2, null | 2, null"),
+            ("known = exists(friends where id = $$al)", "null, false | null, false"),
+            ("known = exists(friends as f where f = $$al)", "null, false | null, false"),
+        ] {
+            // Only the last answer is shown, and by then the links have to be gone.
+            let said = both_say_afresh(setup, "delete one from Person where name = 'Al'; update Person set $set where true; delete from Knows where true; select seen, known from Person order by name", params)?
+            if !said.ends_with("seen, known | $wanted") { dbg("$set: $said") }
+            assert said.ends_with("seen, known | $wanted")
+        }
+        assert both_say_afresh(setup, "delete one from Person where name = 'Al'; select count(friends) as n from Person", params)?.starts_with("delete_blocked")
+    }
+}
+
+test "the way back from a row that has gone is refused, however it's asked for" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Post (t text); create table Pal (a references Post, b references Post, between a and b inverse pals); create table Note (post references Post optional inverse notes, n int, seen int optional);
+            insert into Post set t = 'x'; insert into Post set t = 'y'; insert into Note set post = one(Post where t = 'x'), n = 1; insert into Note set post = one(Post where t = 'y'), n = 2; insert into Note set n = 3"
+        for (what, wanted) in [
+            ("update Note set seen = count(post.notes) where true", "missing_row"),
+            ("update Note set seen = count(post.notes where n = 1) where true", "missing_row"),
+            ("update Note set seen = count(post.pals) where true", "missing_row"),
+            ("update Note set seen = min(n from post.notes) where n = 1", "missing_row"),
+            ("update Note set seen = 7 where exists(post.notes)", "missing_row"),
+            ("select list(n from post.notes) as ns from Note", "missing_row"),
+            // The order that conditions were written in decides whether it's asked for at all.
+            ("update Note set seen = 7 where count(post.notes) > 5 and n = 3", "missing_row"),
+            ("update Note set seen = 7 where count(post.pals) > 5 and n = 3", "missing_row"),
+            ("update Note set seen = 7 where n = 2 and count(post.notes) = 1", "changed"),
+            ("update Note set seen = 7 where n = 2 and count(post.pals) = 0", "changed"),
+            // A missing reference leads to no rows, and a reference can still be compared.
+            ("update Note set seen = count(post.notes) where n > 1", "changed"),
+            ("update Note set seen = 7 where post = one(Post)", "changed"),
+        ] {
+            let said = both_say_afresh(setup, "delete one from Post where t = 'x'; $what; delete from Note where n = 1; select seen from Note order by n", Params.new())?
+            if !said.starts_with(wanted) { dbg("$what: $said") }
+            assert said.starts_with(wanted)
+        }
+    }
+}
+
+test "many long rows come in several lots, each row once" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (name text); create table Kid (n int, words text, of references T inverse kids); create table Pal (a references Kid, b references Kid, between a and b inverse pals);
+            create index on Kid (n); insert into T set name = 'only'; insert into Kid set n = -1, words = '', of = one(T)")?
+        defer MemoryStore.release(move store)
+        let long = "word".repeat(2_000)
+        let numbers: Vec<str> = []
+        for i in 0..60u64 {
+            let params = Params.new()
+            params.set("words", .Text(long.clone()))
+            assert say(store, "insert into Kid set n = $i, words = $$words, of = one(T); insert into Pal set a = one(Kid where n = -1), b = one(Kid where n = $i)", params, anything).starts_with("changed 2")
+            numbers.push("$i")
+        }
+        let all = std.text.join(numbers, ", ")
+        for text in [
+            "select list(n from kids where words != '') as ns from T",
+            "select list(n from pals where words != '') as ns from Kid where n = -1",
+            "select list(n from Kid where n >= 0 and words != '' order by n) as ns from T",
+            "select list(n from Kid where words != '') as ns from T",
+        ] {
+            let said = both_say(store, text, Params.new())
+            if said != "changed 0 ns | [$all]" { dbg("$text: $said") }
+            assert said == "changed 0 ns | [$all]"
+        }
+    }
+}
+
+test "costs of many long links go to the right links" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table Place (n int); create table Road (a references Place, b references Place, words text, cost int check (cost >= 0), from a to b); insert into Place set n = -1")?
+        defer MemoryStore.release(move store)
+        let long = "word".repeat(2_000)
+        let wanted: Vec<str> = []
+        for i in 0..60u64 {
+            let params = Params.new()
+            params.set("words", .Text(long.clone()))
+            assert say(store, "insert into Place set n = $i; insert into Road set a = one(Place where n = -1), b = one(Place where n = $i), words = $$words, cost = ${i * 7 % 60}", params, anything).starts_with("changed 2")
+            wanted.push("$i, ${i * 7 % 60}")
+        }
+        let text = "select end.n as n, sum(cost from edges) as cost from cheapest(Road, cost) where start.n = -1 and end.n >= 0 order by n"
+        assert both_say(store, text, Params.new()) == "changed 0 n, cost | ${std.text.join(wanted, " | ")}"
+        // A dearer second link to the last place, so a cost on the wrong link would change the route.
+        assert say(store, "insert into Road set a = one(Place where n = 0), b = one(Place where n = 59), words = '', cost = 50", Params.new(), anything).starts_with("changed 1")
+        assert both_say(store, "select hops from cheapest(Road, cost) where start.n = -1 and end.n = 59", Params.new()) == "changed 0 hops | 2"
+    }
+}
+
+/// Rows that a reference led to are kept for later, but not past a change.
+test "a request sees its own changes through a reference it has followed before" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        for (between, column, wanted) in [
+            ("update Shop set size = 9 where true", "shop.size", "9"),
+            ("alter table Shop alter column size type float", "shop.size", "4.0"),
+            ("alter table Shop add column more int default 7", "shop.more", "7"),
+            ("insert into Shop set name = 'South', size = 1; update Person set shop = one(Shop where name = 'South') where true", "shop.size", "1"),
+        ] {
+            let store = store_with("create table Shop (name text, size int); create table Person (age int, shop references Shop); insert into Shop set name = 'North', size = 4; insert into Person set age = 1, shop = one(Shop where name = 'North')")?
+            defer MemoryStore.release(move store)
+            let said = say(store, "update Person set age = shop.size where true; $between; select age, $column as now from Person", Params.new(), anything)
+            if !said.ends_with("age, now | 4, $wanted") { dbg("$between: $said") }
+            assert said.ends_with("age, now | 4, $wanted")
+        }
+    }
+}
+
+/// How many rows a `select` finds part way through a request, whose answer nobody sees. Dividing by zero
+/// tells. Any other refusal comes back as its code.
+priv fn count_between(setup: str, before: str, rows: str, after: str) -> str needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
+    for n in 0..6u64 {
+        let said = both_say_afresh(setup, "$before; select 0 / (count(*) - $n) as x from $rows; $after", Params.new())?
+        if said.starts_with("divide_by_zero") { return "$n" }
+        if !said.starts_with("changed") { return said }
+    }
+    "more"
+}
+
+test "a link that's moved to a row that comes later leads nowhere until then" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let later = uid(50).text()
+        let setup = "create table Spot (n int); create table Way (a references Spot, b references Spot, from a to b); insert into Spot set n = 0; insert into Spot set n = 1; insert into Way set a = one(Spot where n = 0), b = one(Spot where n = 1)"
+        for rows in ["reachable(Way)", "paths(Way, 1)", "shortest(Way) where start.n = 0"] {
+            let move_it = "update Way set b = '$later' where true"
+            let there = "insert into Spot set id = '$later', n = 5"
+            assert count_between(setup, "update Spot set n = n where true", rows, there)? == "1"
+            let said = count_between(setup, move_it, rows, there)?
+            if said != "0" { dbg("$rows: $said") }
+            assert said == "0"
+        }
+    }
+}
+
+test "a link counts as a row before and after its ends are there, and leads nowhere" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let new = uid(50).text()
+        let setup = "create table Place (name text); create table Road (a references Place inverse roads, b references Place inverse coming, cost int check (cost >= 0), from a to b);
+            create table Knows (x references Place, y references Place, cost int check (cost >= 0), between x and y inverse friends);
+            insert into Place set name = 'A'; insert into Place set name = 'B'; insert into Place set name = 'C';
+            insert into Road set a = one(Place where name = 'A'), b = one(Place where name = 'B'), cost = 1; insert into Road set a = one(Place where name = 'B'), b = one(Place where name = 'C'), cost = 1;
+            insert into Knows set x = one(Place where name = 'A'), y = one(Place where name = 'B'), cost = 1; insert into Knows set x = one(Place where name = 'C'), y = one(Place where name = 'B'), cost = 1"
+        let gone = "delete one from Place where name = 'B'"
+        let tidy = "delete from Road where true; delete from Knows where true"
+        // One end of each new link comes later. The first is the end that a walk goes to, and the second is where it starts.
+        let to_new = "insert into Road set a = one(Place where name = 'C'), b = uuid '$new', cost = 1; insert into Knows set x = one(Place where name = 'C'), y = uuid '$new', cost = 1"
+        let from_new = "insert into Road set a = uuid '$new', b = one(Place where name = 'A'), cost = 1; insert into Knows set x = uuid '$new', y = one(Place where name = 'A'), cost = 1"
+        let add = "insert into Place set id = '$new', name = 'N'"
+        for (before, rows, after, wanted) in [
+            (gone.clone(), "Road", tidy.clone(), "2"), (gone.clone(), "Knows", tidy.clone(), "2"),
+            (gone.clone(), "Place where count(roads) = 1", tidy.clone(), "1"), (gone.clone(), "Place where count(coming) = 1", tidy.clone(), "1"),
+            (gone.clone(), "Place where count(roads where cost = 1) = 1", tidy.clone(), "1"),
+            (gone.clone(), "Place where exists(friends)", tidy.clone(), "0"),
+            (gone.clone(), "paths(Road, 1)", tidy.clone(), "0"), (gone.clone(), "paths(Knows, 1)", tidy.clone(), "0"),
+            (to_new.clone(), "Road", add.clone(), "3"), (to_new.clone(), "Knows", add.clone(), "3"),
+            (to_new.clone(), "Place where count(roads) = 1", add.clone(), "3"), (from_new.clone(), "Place where count(coming) = 1", add.clone(), "3"),
+            (to_new.clone(), "Place where count(friends) = 1", add.clone(), "2"), (from_new.clone(), "Place where count(friends) = 1", add.clone(), "2"),
+            (to_new.clone(), "Place where count(friends where name != 'x') = 2", add.clone(), "1"), (from_new.clone(), "Place where count(friends where name != 'x') = 2", add.clone(), "1"),
+            (to_new.clone(), "paths(Road, 1)", add.clone(), "2"), (from_new.clone(), "paths(Road, 1)", add.clone(), "2"),
+            (to_new.clone(), "paths(Knows, 1)", add.clone(), "4"), (from_new.clone(), "paths(Knows, 1)", add.clone(), "4"),
+            (to_new.clone(), "reachable(Road)", add.clone(), "3"), (from_new.clone(), "reachable(Road)", add.clone(), "3"),
+            (to_new.clone(), "shortest(Road)", add.clone(), "3"), (from_new.clone(), "cheapest(Road, cost)", add.clone(), "3"),
+        ] {
+            let said = count_between(setup, before, rows, after)?
+            if said != wanted { dbg("$rows after $before: $said, not $wanted") }
+            assert said == wanted
+        }
+        // Once the row is there, they lead to it.
+        assert count_between(setup, "$to_new; $add", "paths(Road, 1)", "delete from Road where false")? == "3"
+        assert count_between(setup, "$from_new; $add", "Place where count(friends) = 2", "delete from Road where false")? == "2"
+    }
+}
+
+test "an ID that's only compared with nothing is still read" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Post (t text); create table Note (post references Post optional, n int); insert into Post set t = 'x'; insert into Note set post = one(Post), n = 1; insert into Note set n = 2"
+        for (rows, wanted) in [
+            ("Note where post.id is null", "missing_row"), ("Note where post.id is not null", "missing_row"), ("Note where n = 2 and post.id is null", "1"), ("Note where post.id is null and n = 2", "missing_row"),
+            ("Note where post is null", "1"), ("Note where post is not null", "1"), ("Post where id is null", "0"),
+        ] {
+            let said = count_between(setup, "delete one from Post where t = 'x'", rows, "delete from Note where true")?
+            assert said == wanted || said.starts_with("$wanted ")
+        }
+    }
+}
+
+test "a link can name a table that the next structure command makes, but not one that comes after anything else" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let new = uid(50).text()
+        let setup = "create table Place (name text); insert into Place set name = 'A'"
+        let link = "create table Road (a references Place, b references City, from a to b)"
+        let city = "create table City (name text)"
+        let fill = "insert into Road set a = one(Place), b = uuid '$new'; insert into City set id = '$new', name = 'N'; select end.name as name from paths(Road, 1)"
+        assert both_say_afresh(setup, "$link; $city; $fill", Params.new())? == "changed 2 name | 'N'"
+        // It's refused before anything runs, and nothing's left of it.
+        for between in ["select count(*) as n from paths(Road, 1)", "insert into Place set name = 'B'", "select count(*) as n from Road where b.id is null"] {
+            assert both_say_afresh(setup, "$link; $between; $city; $fill", Params.new())?.starts_with("unknown_table")
+        }
+    }
+}

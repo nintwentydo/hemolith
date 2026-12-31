@@ -83,29 +83,34 @@ priv fn restart_backs(mut n: Nodes, node: u32, link: u64, toward: u32, mut meter
 
 /// The first link back from `node`, once they're in ascending order. Sorts them the first time.
 @inline
-priv fn first_back(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut meter: Meter) -> u32 fails { Stop } {
+priv fn first_back(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut kit: Kit) -> u32 needs { Links } fails { Stop } {
     let head = n.heads[node.to_u64()]
-    if (head & FLAG) == 0 { sort_backs(mut n, node, mut scratch, mut meter)? }
+    if (head & FLAG) == 0 { sort_backs(mut n, node, mut scratch, mut kit)? }
     head & NONE
 }
 
 /// Puts a node's links back in ascending order, keeping them in the same places in `backs`.
-priv fn sort_backs(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut meter: Meter) fails { Stop } {
+priv fn sort_backs(mut n: Nodes, node: u32, mut scratch: Vec<Back>, mut kit: Kit) needs { Links } fails { Stop } {
     let head = n.heads[node.to_u64()]
     n.heads[node.to_u64()] = head | FLAG
     if head == NONE || n.backs[head.to_u64()].next == NONE { return }
     scratch.clear()
     let at = head
     while at != NONE {
+        keep_going(mut kit)?
         let back = n.backs[at.to_u64()]
-        make_room(mut meter, mut scratch, 1)?
+        make_room(mut kit.meter, mut scratch, 1)?
         scratch.push(back)
         at = back.next
     }
-    spend(mut meter, scratch.len())?
-    scratch.sort_unstable_by { a, b => a.link.cmp(b.link) }
+    spend(mut kit.meter, scratch.len())?
+    scratch.sort_unstable_by { a, b =>
+        keep_going(mut kit)?
+        a.link.cmp(b.link)
+    }?
     at = head
     for i in 0..scratch.len() {
+        keep_going(mut kit)?
         n.backs[at.to_u64()].link = scratch[i].link
         n.backs[at.to_u64()].toward = scratch[i].toward
         at = n.backs[at.to_u64()].next
@@ -148,7 +153,7 @@ priv fn has_other(f: Firsts, link: u64) -> bool {
 /// Before the call, `places[i]` is the node in `main` for each met node `i` of `other`, and `NONE`
 /// for the rest, and `queue` holds the met nodes. After it, `places` has a node for every row on
 /// a route.
-priv fn turn_round(mut main: Nodes, other: Nodes, mut places: Vec<u32>, mut queue: Vec<u32>, mut meter: Meter) fails { Stop } {
+priv fn turn_round(mut main: Nodes, other: Nodes, mut places: Vec<u32>, mut queue: Vec<u32>, mut kit: Kit) needs { Links } fails { Stop } {
     let next: u64 = 0
     while next < queue.len() {
         let from = queue[next]
@@ -156,16 +161,17 @@ priv fn turn_round(mut main: Nodes, other: Nodes, mut places: Vec<u32>, mut queu
         let at = other.heads[from.to_u64()] & NONE
         while at != NONE {
             let back = other.backs[at.to_u64()]
-            spend(mut meter, 1)?
+            keep_going(mut kit)?
+            spend(mut kit.meter, 1)?
             let toward = back.toward & NONE
             if places[toward.to_u64()] == NONE {
-                let node = add_node(mut main, other.rows[toward.to_u64()], mut meter)?
+                let node = add_node(mut main, other.rows[toward.to_u64()], mut kit.meter)?
                 places[toward.to_u64()] = node
-                make_room(mut meter, mut queue, 1)?
+                make_room(mut kit.meter, mut queue, 1)?
                 queue.push(toward)
             }
             let turned = places[from.to_u64()] | (back.toward & FLAG)
-            add_back(mut main, places[toward.to_u64()], back.link, turned, mut meter)?
+            add_back(mut main, places[toward.to_u64()], back.link, turned, mut kit.meter)?
             at = back.next
         }
     }

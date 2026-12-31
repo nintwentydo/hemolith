@@ -53,6 +53,7 @@ priv fn next_path(mut p: Paths, mut kit: Kit, plan: Plan) -> bool needs { Links 
         p.answered = false
     }
     while p.frames.len() > 0 {
+        keep_going(mut kit)?
         let depth = p.frames.len()
         let frame = p.frames[depth - 1]
         if frame.next < kit.batch.links.len() {
