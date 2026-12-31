@@ -135,6 +135,9 @@ def main():
             count = re.search(r"^(\d+) requests, ", ran.stdout, re.M)
             asked += int(count[1]) if count else 0
             wrong += ran.returncode != 0
+            if ran.returncode:
+                first = re.search(r"^# (.*)", ran.stdout, re.M)
+                print(f"PROBLEM  seed {seed}: {first[1] if first else 'it broke'}", flush=True)
     print(f"{asked} requests from {given.seeds} seeds" + (f", and {wrong} seeds found something" if wrong else ", and no difference"))
     return 1 if wrong or not asked else 0
 
