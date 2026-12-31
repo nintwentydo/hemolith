@@ -184,6 +184,8 @@ Every error has an `ending`. Look at that first.
 
 The library already tries again when that could help: up to 6 times, for up to a minute. So don't put a loop of your own around it. A change to users, roles or databases is only tried again if it surely did nothing.
 
+**If `e.happened` is true, the write surely happened, and only its answer is missing.** It still ends as `.Unknown`. Don't send it again as a new write. The codes are `saved_without_answer` and `unknown_column_type`, but go by `e.happened`: a broken reply can have the same codes and prove nothing.
+
 **A write that meets a full server on every try ends as `.Unknown`, and not as `.Refused`.** The code is `too_many_connections`. A server with no free connection answers before it has read which request it's answering, and an old answer from a proxy would look the same. So the library waits longer between those tries, half a minute or more in all. A change to users, roles or databases ends the same way on the first try.
 
 ```blood
@@ -192,7 +194,7 @@ if ended is .Err(e) {
     match e.ending {
         .Refused => print("Nothing changed: ${e.code}"),
         .NoAnswer => print("Nothing changed. Try later."),
-        .Unknown => print("Nobody knows yet"),
+        .Unknown => print(if e.happened { "It happened. Only its answer is missing." } else { "Nobody knows yet" }),
     }
 }
 ```
@@ -229,7 +231,7 @@ if ended is .Err(e) && e.can_ask_again() {
 | `bad_answer` | What came back wasn't from Hemolith. It's often a proxy's own error page. |
 | `unknown_column_type` | The answer has a type of column that this version doesn't know. A newer one may. |
 | `wrong_reply` | The reply was to another request, or didn't say which one it was to. For a write, even a refusal like that isn't believed. |
-| `answer_too_big` | The answer is over `most_answer_bytes`. Use `read_each`. |
+| `over_most_answer_bytes` | The answer is over `most_answer_bytes`. Use `read_each`. |
 | `no_database` | Neither the settings nor the request named a database. Nothing was sent. |
 | `unknown_refusal` | The server refused a change with a code that this version doesn't know. A newer one may. |
 | `not_a_read` | `read` got something that doesn't only read. Nothing was sent. |

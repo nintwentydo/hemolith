@@ -156,9 +156,14 @@ class Disks:
             self.memory = mmap.mmap(f.fileno(), 0)
         self.all = Fields(self.memory, 0, self.CONTROL)
         self.disks = [Fields(self.memory, 8 * (len(self.CONTROL) + i * len(self.DISK)), self.DISK) for i in range(3)]
-        self.paths = SPLITS[split]["paths"]
         self.broke = [NONE] * 3  # the last fault that each was given, even if it's mended since
-        for d, names in enumerate(self.paths):
+        self.put(SPLITS[split]["paths"])
+
+    def put(self, paths):
+        """What's on each disk. Only before the server starts."""
+        self.paths, texts = paths, 8 * (len(self.CONTROL) + 3 * len(self.DISK))
+        self.memory[texts:] = bytes(3 * 16 * 240)
+        for d, names in enumerate(paths):
             for i, name in enumerate(names):
                 struct.pack_into("240s", self.memory, texts + (d * 16 + i) * 240, name.encode())
 
@@ -631,7 +636,8 @@ class Case:
         template, passwords, self.roles = kit.templates["young" if grows and split == "users | databases" else split]
         copy_files(template, self.root)
         self.disks = Disks(self.folder / "control", split)
-        self.server = Real(kit.program, there=(self.root, passwords), cache_mb=8, log_mb=log_mb)
+        # A tidy-up also comes when memory fills up. So for a log to grow, there has to be as much memory as that log can take.
+        self.server = Real(kit.program, there=(self.root, passwords), cache_mb=max(8, log_mb), log_mb=log_mb)
         self.is_young = len(self.roles) == 200
         self.server.env = kit.env(self.folder)
         self.server.folder = self.folder  # for what it says, which isn't on any of the disks
@@ -1617,8 +1623,12 @@ def linked(kit):
 
 def known_kills(kit, number, data, log, what):
     """Whether being killed again and again at one moment of opening makes a database refuse and blame the disk, though nothing failed. It's
-    after a new root is safe, and before the first block of the log says so."""
+    after a new root is safe, and before the first block of the log says so.
+
+    The server opens its databases side by side, so `other` could be at that same moment each time, and then it refuses too. So its disk
+    hangs until the last of these kills. Then it's only this one that can refuse."""
     with ready(kit, "log | data", "known", number, random.Random(1)) as c:
+        c.disks.put(((), (os.path.dirname(data), os.path.dirname(log)), ("data/databases/2",)))
         c.start()
         c.kill()
         # Opening after a kill takes other steps than after a clean stop, so the second time says where that moment is.
@@ -1629,15 +1639,20 @@ def known_kills(kit, number, data, log, what):
         client.close()
         c.kill()
         with open(c.journal, "rb") as f:
-            seen = [(n - before, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
+            seen = [(n, kind, os.path.relpath(path, c.root), offset) for _, kind, path, offset, _, _, n in plug.records(f) if n > before]
+        # Only the steps on its own disk count, because nobody knows how far everyone else is by then.
+        own = sorted({n for n, _, path, _ in seen if c.disks.of(path) == 1})
+        seen = [(own.index(n) + 1, kind, path, offset) for n, kind, path, offset in seen if n in own]
         root = next(n for n, kind, path, offset in seen if kind in WRITES and path == data and offset < 9 * 8192)
         step = next(n for n, kind, path, _ in seen if n > root and kind in WRITES and path.startswith(log))
         kills = 0
+        c.disks.break_it(2, HANG, hangs=HANG_WRITE | HANG_FLUSH | HANG_OPEN)
         try:
-            while kills < 8 and c.start_and_stop_at(step):
+            while kills < 8 and c.start_and_stop_at(step, 1):
                 kills += 1
         except Bad as e:
             need("it ended by itself with 1:" in str(e) and data.startswith("data/users"), f"killed {kills} times at step {step} of opening: {e}")
+        c.disks.mend()
         try:
             need(c.look() == "all there", "it isn't all there")
         except Bad as e:

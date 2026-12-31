@@ -36,14 +36,14 @@ pub struct Once { pub id: std.Uuid, pub fingerprint: [u8; 32] }
 /// could fill the disk.
 ///
 /// The body can take 30 seconds to arrive, and an admin could have replaced a stolen password since the login was checked.
-priv fn look_up_rights(login: hemolith.access.Login, kind: RequestKind, request: hemolith.wire.Request) -> hemolith.access.Allowed
-    needs { Database, Management } fails { Stopped } {
+priv fn look_up_rights(login: hemolith.access.Login, kind: RequestKind, request: hemolith.wire.Request, p: Progress) -> hemolith.access.Allowed
+    needs { Database, Management, std.sys.Clock } fails { Stopped } {
     let name = short_name(request.database)
     // The login could have lost its permission since it sent this the first time.
     let earlier = if request.write_id.is_some() { " If this write was sent before, it may have happened then." } else { "" }
-    let found = Database.allowed(login, request.database)
+    let found = inside(p, IN_ALLOWED) { Database.allowed(login, request.database) }
     // Before anything about the database. Otherwise an old password could still find out which ones there are.
-    let works = match found { .Some(a) => a.login_still_works(), .None => still_works(login) }
+    let works = match found { .Some(a) => a.login_still_works(), .None => inside(p, IN_USERS) { still_works(login) } }
     if !works { fail .Refused(bad_login()) }
     let usable = match found { .Some(a) => a.has_any(), .None => false }
     // One refusal for both, so nobody can find out which databases there are.

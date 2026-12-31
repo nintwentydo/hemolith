@@ -207,8 +207,8 @@ priv fn take(free: std.sync.Semaphore, n: u64, until: u64, mut waited: bool, sha
 
 priv fn busy(code: str, why: str) -> hemolith.wire.Error { hemolith.wire.Error.new(.Busy, code, "$why This request did nothing. Try again soon.") }
 
-/// One line with what's held now. All of it but the connections is 0 when no request is running.
-priv fn held_line(shared: Shared) -> str {
+/// One line with what's held now, and what has gone wrong. From `stuck` on, all of it is 0 when no request is running.
+priv fn held_line(shared: Shared) -> str needs { std.sys.Clock } {
     let s = shared.settings
-    "Held: connections=${shared.open.load(.Acquire)} answers=${s.max_answers_bytes - shared.free.answers.available_permits()} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${shared.free.turns.taken()}"
+    "Held: connections=${shared.open.load(.Acquire)} helped=${shared.helped.load(.Relaxed)} asleep=${shared.asleep.load(.Relaxed)} unsure=${shared.unsure.load(.Relaxed)} stuck=${count_stuck(shared.progress, std.sys.Clock.now())} answers=${s.max_answers_bytes - shared.free.answers.available_permits()} bodies=${s.max_bodies_bytes - shared.free.bodies.available_permits()} structures=${s.structures_running - shared.free.structures.available_permits()} reading=${s.max_reading_bytes - shared.free.reading.available_permits()} running=${shared.free.turns.taken()}"
 }
