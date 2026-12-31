@@ -1052,8 +1052,10 @@ test "a long value in many columns is refused before it's copied" {
         // Just for a key of 640 KB, there has to be room for two.
         let ten = "select distinct ${std.text.join(["$$p as c$i" for i in 0..10u64], ", ")} from T offset 1"
         let .Ok(shorter) = try hemolith.query.parse(ten) else { assert false; return }
-        for (memory, wanted) in [(1_000_000u64, "memory_limit"), (2_000_000, "changed 0")] { assert refused_code(try send(store, shorter, ten, params, Limits { memory, ..PLENTY }, anything)) == wanted }
-        // Making the key takes more work than 1,000, so the first one shows that memory is looked at before that.
+        // Making the key takes more work than 1,000, so the first one of each shows that memory is looked at before that.
+        for (memory, work, wanted) in [(1_000_000u64, 1_000u64, "memory_limit"), (2_000_000, 1_000, "work_limit"), (2_000_000, 1_000_000, "changed 0")] {
+            assert refused_code(try send(store, shorter, ten, params, Limits { memory, work, ..PLENTY }, anything)) == wanted
+        }
         for (memory, work, wanted) in [(1_000_000u64, 1_000u64, "memory_limit"), (100_000_000, 1_000, "work_limit"), (100_000_000, 1_000_000, "changed 0")] {
             assert refused_code(try send(store, request, text, params, Limits { memory, work, ..PLENTY }, anything)) == wanted
         }
