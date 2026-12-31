@@ -97,7 +97,7 @@ priv fn within_reason(o: Options) -> Options {
 }
 
 /// How much memory this program can have, if the system says. A container can have less than the computer does.
-priv fn memory_here() -> Option<u64> needs { std.sys.Fs } {
+pub fn memory_here() -> Option<u64> needs { std.sys.Fs } {
     let computer = number_in("/proc/meminfo", "MemTotal:")
     let container = number_in("/sys/fs/cgroup/memory.max", "")
     match (computer, container) {

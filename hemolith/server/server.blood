@@ -145,6 +145,7 @@ pub shareable service Database {
     ///
     /// **When it fails, the server logs the message and calls it again.** The same failure is logged once a minute
     /// at most. People who may not see the data can read the log, so never quote any data in the message.
+    /// With `is_warning` nothing failed, and the server only logs the message.
     fn upkeep() fails { UpkeepError }
 }
 
