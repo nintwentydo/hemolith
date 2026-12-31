@@ -45,6 +45,7 @@ pub struct Refusal {
     /// | `row_too_long` | the row is too long to save |
     /// | `rows_changed` | the rows aren't the ones whose IDs came first |
     /// | `bad_write_id` | a write ID isn't a UUIDv7, or doesn't come after the last one |
+    /// | `no_text_indexes` | the structure has a text index, which nothing here can keep in step with its rows yet |
     pub code: str,
     /// The number of its table, or 0.
     pub table: u32 = 0,
@@ -128,6 +129,7 @@ priv fn sort_failure(e: hemolith.sort.Error) -> LoadError {
 /// bytes to sort in memory at once.
 pub fn NewDatabase.start(n: NewDatabase, move schema: hemolith.schema.Schema, past: Past, memory: u64) -> Loading from { n } needs { std.sys.Fs } fails { LoadError } {
     check_past(past)?
+    for t in schema.tables() { if !t.text_indexes.is_empty() { fail load_refusal(Refusal { code: "no_text_indexes", table: t.number }) } }
     let plan = Plan.of(1, schema)
     let sort_file = n.sort_file.clone()
     let sorter = Vec.new_linear<hemolith.sort.Sorter>()

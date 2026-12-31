@@ -41,6 +41,12 @@ def structure(words):
 OPENING = ("blood", "test", "hemolith/engine", "-k", "opening:")
 TELLING = ("blood", "test", "hemolith/engine", "-k", "telling:")
 FOLDERS = ("blood", "test", "hemolith/engine", "-k", "folders:")
+
+
+def exporting(words):
+    return ("blood", "test", "hemolith/export", "-k", words)
+
+
 HAD_NAME = "        let has_had_name = is_whole || is_there(\"$folder/${removing_mark(d.id)}\")?\n"
 USERS = ("users.py", "--only", "answers", "--at-once", "2", "--seconds", "40", "--seed", "1")
 
@@ -107,6 +113,16 @@ MISTAKES = [
     ("someone's file called sort goes after a load that never finished", E + "folders.blood",
      "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n        delete_file(\"$folder/sort\")?\n", FOLDERS),
     ("the file that a load sorts in is never cleared up", E + "folders.blood", "        delete_file(\"$folder/${sort_name(d.id)}\")?\n", "", FOLDERS),
+    ("a load takes a structure with a text index, and builds none", "hemolith/tables/load.blood",
+     "if !t.text_indexes.is_empty() { fail", "if false { fail", exporting("hostile:")),
+    ("a text index that's lost on the way isn't noticed", "hemolith/export/same.blood", "        for x in t.text_indexes { all.push(", "        for x in t.text_indexes { if true { continue }; all.push(", exporting("same:")),
+    ("a vector that's compared in another way isn't noticed", "hemolith/export/same.blood",
+     "other => \"$other\" }", ".Vector { length, .. } => \"vector $length\", other => \"$other\" }", exporting("same:")),
+    ("an export has a vector's numbers as 64-bit floats", "hemolith/export/lines.blood", "        .Float(_) | .Vector(_) => ",
+     "        .Vector(x) => { let first = true; for n in x { out.push(if first { '[' } else { ',' }); first = false; hemolith.value.push_float(mut out, n.to_f64()) catch { _ => {} } }; out.push(']') },\n        .Float(_) => ", exporting("lines:")),
+    ("a vector is text in an export", "hemolith/export/lines.blood",
+     ("        .Float(_) | .Vector(_) => ", "        .Decimal(_) | .Date(_)"), ("        .Float(_) => ", "        .Vector(_) | .Decimal(_) | .Date(_)"), exporting("lines:")),
+    ("export.json doesn't say how a vector is compared", "hemolith/export/manifest.blood", "\"vector($length, ${measure.name()})\"", "\"vector($length)\"", ("exports.py", "--only", "files", "--rows", "50")),
     ("links are deleted as if the server had made them", E + "folders.blood", "    there.kind == .File\n", "    there.kind != .Dir\n", ("old_list.py", "--only", "mixed up")),
     ("a folder that's a mix of two databases is used and deleted", E + "folders.blood",
      "        if found.is_some() || !is_plain_file(", "        if !is_plain_file(", ("old_list.py", "--only", "mixed up")),

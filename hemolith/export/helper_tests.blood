@@ -17,6 +17,7 @@ create table Kinds (
   s Size, s2 Size optional, o enum ('a', 'b') optional default 'b', n int, n2 int optional unique,
   d decimal(2), d0 decimal(0) optional, d28 decimal(28) optional, f float, f2 float optional,
   day date, day2 date optional, at time, at2 time optional, made timestamp default now(), made2 timestamp optional,
+  v vector(3), v2 vector(2, euclidean) optional, v3 vector(20, dot) optional,
   one references Person optional on delete cascade, any references Person | Place | Kinds optional on delete set null,
   check (n2 > 0), check (t != 'no' or b)
 );
@@ -133,6 +134,15 @@ priv fn any_float(mut d: Dice) -> f64 {
     if x.is_finite() { x } else { 0.5 }
 }
 
+/// Never all zeros, because cosine can't use that.
+priv fn any_vector(mut d: Dice, length: u32) -> Vec<f32> {
+    let all: [u32; 10] = [0, 0x3dcc_cccd, 0x7f7f_ffff, 0xff7f_ffff, 1, 0x8000_0001, 0x5000_0000, 0x15ae_43fd, 0x15ae_43fe, 0xbf80_0000]
+    let numbers = [std.f32.from_bits(if d.chance(50) { all[d.pick(10)] } else { d.pick(1 << 32).to_u32() }) for _ in 0..length]
+    for x in mut numbers { if !x.is_finite() || x == 0.0 { x = 0.0 } }
+    if numbers.all { x => x == 0.0 } { numbers[0] = 1.0 }
+    numbers
+}
+
 priv fn any_decimal(mut d: Dice, places: u8) -> hemolith.value.Value {
     let all: [str; 8] = ["0", "0.10", "-0.01", "99999999999999999999999999.99", "-79228162514264337593543950.33", "1", "12.5", "-7"]
     let kind = hemolith.value.FieldType.Decimal(places)
@@ -164,6 +174,7 @@ priv fn any_value(mut d: Dice, s: hemolith.schema.Schema, f: hemolith.schema.Fie
         .Int => if f.name == "n2" || f.name == "x" { .Int(n.to_i64() + 1) } else { .Int(any_int(mut d)) },
         .Decimal(places) => any_decimal(mut d, places),
         .Float => .Float(any_float(mut d)),
+        .Vector { length, .. } => .Vector(any_vector(mut d, length)),
         .Date => .Date(any_day(mut d)),
         .Time => .Time(any_time(mut d)),
         .Timestamp => .Timestamp(any_moment(mut d)),

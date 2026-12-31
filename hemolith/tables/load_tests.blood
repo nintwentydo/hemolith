@@ -224,6 +224,15 @@ priv fn made_by(key: u8, table: u32, ms: u64) -> std.Uuid {
     std.Uuid { hi: id.hi, lo: id.lo | tag_of(sip_key([key; 16]), table, id) }
 }
 
+test "load: a structure with a text index is refused, because nothing would keep it in step with its rows" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let good = good_source()?
+        assert refusal(good)? == "loaded"
+        let schema = hemolith.schema.apply(good.schema, [.CreateTextIndex { table: "One", name: .None, field: "t" }], 0)?.schema
+        assert refusal(Original { schema, ..good.clone() })? == "no_text_indexes ${number_of_table(good.schema, "One")} 0 0"
+    }
+}
+
 test "load: what's said about old IDs has to make sense" {
     provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let good = good_source()?
