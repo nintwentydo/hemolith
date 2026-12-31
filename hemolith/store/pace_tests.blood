@@ -331,6 +331,54 @@ test "pace: only a tidy-up that ends well starts the second again" {
     }
 }
 
+test "pace: once nobody came for a second, nobody waits for a second again" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let db = open<Error>("/db", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        // Somebody promises to look after it, and then never does.
+        s.upkeep()?
+        save(s, 1, "x", "x".repeat(150_000))?
+        let before = db.stats().tidied
+        // The first one has to find out. Then it does the tidy-up itself, and that worked.
+        assert save_within(s, "first", "x", std.time.millis(4000), .Ordinary)?
+        assert db.stats().tidied == before + 1 && db.core.with_desk { mut d => d.pace.idle } == 0
+        // While somebody else was busy with the file, others wrote so much that it's too far behind again.
+        db.core.file_turn.acquire(1)
+        save(s, 1, "more", "x".repeat(150_000))?
+        db.core.file_turn.release(1)
+        assert db.stats().tidied == before + 1
+        // Only a write that ends can start the next tidy-up, so this one mustn't wait at all.
+        assert save_within(s, "next", "x", std.time.millis(0), .Ordinary)?
+        assert db.stats().tidied == before + 2
+        // Until somebody looks after it again.
+        s.upkeep()?
+        assert !db.core.with_desk { mut d => d.pace.is_overdue }
+    }
+}
+
+test "pace: writes that do the tidy-ups themselves keep in step with them too" {
+    provide { std.sys.MemFs, DriveState, DiskFs } {
+        create("/db", small())?
+        let limit: u64 = 262_144
+        let db = open<Error>("/db", Options { log_limit: limit, ..small() }, again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        s.upkeep()?
+        // Nobody came for a second, so a write is at it now. It hasn't written any pages yet.
+        pretend(db, .Some(0))
+        db.core.with_desk { mut d => d.pace.idle = OVERDUE; d.pace.is_overdue = true }
+        let saves = save_until_held(db, "k")?
+        let used = db.stats().log_bytes
+        pretend(db, .None)
+        let _ = dbg("$saves saves, and the log had $used bytes")
+        assert saves > 3 && saves < 2000 && used >= limit / 2 && used < limit * 3 / 4
+    }
+}
+
 test "pace: a second is a second, however many writes wait for it" {
     provide { std.sys.MemFs, DriveState, DiskFs } {
         create("/db", small())?
