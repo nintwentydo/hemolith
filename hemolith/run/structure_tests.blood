@@ -745,7 +745,7 @@ test "a saved structure with a table that was never finished gives no answers" {
             }
         }
         let going = std.sync.Atomic.new(false)
-        assert write_stoppable(store, "insert into T set n = 2", test_key(1, 1), std.sync.Atomic.new(0u64), going, std.u64.MAX, std.u64.MAX) == "nobody knows: damaged"
+        assert write_stoppable(store, "insert into T set n = 2", test_key(1, 1), std.sync.Atomic.new(0u64), going, std.u64.MAX, std.u64.MAX) == "not this time: damaged"
     }
 }
 

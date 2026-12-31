@@ -92,8 +92,17 @@ test "starting again: a write ends at its time limit if the structure never stop
             let .Some(e) = refused else { assert false; return }
             if e.code != code || waits.len() != wanted { dbg("$limit ms: ${e.code} after ${waits.len()} waits") }
             assert e.code == code && waits.len() == wanted && rows == 0
+            assert !e.maybe_done() && !e.settled()
             // With an ID, an earlier copy of it could have been saved. Nothing has looked.
-            assert e.maybe_done() == has_id && !e.settled()
+            assert e.message.contains("If you sent this write before, that one may have worked, so send it again with the same ID") == has_id
         }
+    }
+}
+
+test "a refusal that can't be kept says what to do about an earlier copy" {
+    for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
+        let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))
+        assert e.code == code && e.maybe_done()
+        assert e.message.contains("with the same ID") == can_ask && e.message.contains("Look at the data before you try again.") != can_ask
     }
 }
