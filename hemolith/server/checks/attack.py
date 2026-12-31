@@ -1468,14 +1468,16 @@ def answers_give_room_back(server, ann):
     for how, text, more in (
         ("read", f"pad 0 {LONG}", {}), ("closed", f"pad 0 {LONG}", {}), ("reset", f"pad 0 {LONG}", {}), ("out of time once it's saved", f"pad 0 {LONG}", {"time_limit_ms": 1000}),
         ("out of time part way", "wide 40 7000000 1 0", {"time_limit_ms": 1000}), ("too many rows", "wide 5 7000000 1 0", {"row_limit": 3}),
-        ("an error after its ending", f"wide 2 7000000 5 0", {"row_limit": 1}),
+        # The stand-in only gives this error once the whole answer has its room. The error is short, so that room is free again at once.
+        ("an error after its ending", f"clash 1 {LONG}", {}),
     ):
         s = ask_and_leave_unread(server, ann, text, **more)
         if how != "an error after its ending":
             wait_until_held(server, "answers", 7 * MB)
-        if how in ("read", "too many rows"):
+        ending = {"read": b'"complete":true}', "too many rows": b'"too_many_rows"', "an error after its ending": b'"clash"'}.get(how)
+        if ending:
             got = read_now(s)
-            expect((b'"complete":true}' if how == "read" else b'"too_many_rows"') in got[-400:], f"{how}: it ended with {got[-300:]!r}")
+            expect(ending in got[-400:], f"{how}: it ended with {got[-300:]!r}")
         elif how.startswith("out of time"):
             # What's left of a whole answer gets 5 seconds, even when its time is up.
             time.sleep(6 if "saved" in how else 1.5)

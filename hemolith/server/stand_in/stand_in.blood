@@ -36,7 +36,7 @@
 /// | `add N` | adds N to a total, and gives the total. This and the next three need `add` on table 1. |
 /// | `fill N MOST` | the same, but it's refused if the total would go over MOST. It works this out before it looks for an earlier reply. |
 /// | `refuse` | always refused |
-/// | `clash N` | finishes its answer, then can't save it |
+/// | `clash N` or `clash N BYTES` | finishes its answer, with that much text if it says so, and then can't save it |
 /// | `flush N MS HOW` | adds N, as slowly as a disk that takes MS to save it. If HOW is `fails`, nobody knows whether it was saved. It was. |
 /// | `full` | finds that the disk is full |
 /// | `unsure` | says that it's busy, and that nobody knows whether anything was changed |
@@ -525,7 +525,7 @@ priv fn write(mut book: Book, work: hemolith.server.Work, database: u32, words: 
         return
     }
     if earlier_reply(book, work.once)? is .Some(saved) { answer.send_again(saved.view_of())?; return }
-    one_text(mut answer, "total", if first == "pad" { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
+    one_text(mut answer, "total", if first == "pad" || (first == "clash" && words.len() > 2) { std.text.repeat("x", number(words, 2)?) } else { "$total" })?
     answer.changed(more)
     let reply = finish(mut answer, work.once)?
     // An error from this isn't saved. The write wasn't refused, it was only stopped.
