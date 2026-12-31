@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Plants one mistake at a time in the server, and checks that long.py, hanging.py or starting.py notices it.
+"""Plants one mistake at a time in the server, and checks that long.py, hanging.py, starting.py, firstday.py or small.py notices it.
 
     python3 hemolith/program/checks/plant_hardening.py [--only WORDS] [--at-once 2] [--preload LIBRARY]
 
@@ -32,6 +32,10 @@ def hanging(only):
 
 def starting(only):
     return ("starting.py", "--only", only)
+
+
+def firstday(only):
+    return ("firstday.py", "--only", only)
 
 
 # What goes wrong, then each file with the code as it is and the broken version, the check, and the words that it has to say about it.
@@ -104,6 +108,31 @@ MISTAKES = [
     ("the logs are cleared for as long as it takes",
      [("hemolith/engine/keep.blood", "if now >= e.clear_until.load(.Acquire) { return .None }", "if e.clear_until.load(.Acquire) == 0 { return .None }")],
      starting("hurry"), "after more than 10 s, the logs of"),
+    ("nothing: a bad first day", [], firstday(""), None),
+    ("a file that's denied isn't named if the server can't start",
+     [("hemolith/program/program.blood", ".Some(path) => hemolith.engine.say_denied(path), .None => \"\"", ".Some(_) => \"\", .None => \"\"")], firstday("denied"), "it doesn't say '"),
+    ("a database's file that's denied isn't named",
+     [("hemolith/engine/keep.blood", "match path { .Some(p) => say_denied(p), .None => \"\" }", "match path { .Some(_) => \"\", .None => \"\" }")],
+     firstday("denied"), "the log doesn't name it"),
+    ("a folder that can be read but not entered isn't named",
+     [("hemolith/engine/denied.blood", " || (try std.sys.Fs.stat(\"$folder/.\")) is .Err(std.sys.IoError { kind: .Denied, .. })", "")],
+     firstday("denied"), "databases has the mode 600: the log doesn't name it"),
+    ("a write that's sent again is refused once the clock is two days early",
+     [("hemolith/tables/replies.blood", "    if time_of(write.id) > ms + MOST_AHEAD { fail .BadWriteId }\n", ""),
+      ("hemolith/tables/replies.blood", "    if !hemolith.value.is_v7(write.id) { fail .BadWriteId }\n",
+       "    if !hemolith.value.is_v7(write.id) || time_of(write.id) > clock_ms(now) + MOST_AHEAD { fail .BadWriteId }\n")],
+     firstday("clock"), "it's two days early, and a write got write_id_too_new rather than saved"),
+    ("two servers can open one database",
+     [("hemolith/store/open.blood", "    std.sys.Fs.lock(lock, .ExclusiveNonBlocking) catch { std.sys.IoError { kind: .WouldBlock, .. } => fail Error.InUse, e => fail disk_error(e) }\n", "")], firstday("twice"), "two servers opened the same database"),
+    ("a limit on a group around the server's own isn't seen",
+     [("hemolith/store/open.blood", "        let parent = group.rfind(\"/\") ?? { break }\n        group = group[0..parent].clone()\n", "        if group == \"\" { break }\n        group = \"\"\n")],
+     ("small.py", "--only", "seen"), "with a limit on the group around it, the log says"),
+    ("a limit on the server's own group isn't seen",
+     [("hemolith/store/open.blood", "    let group = group_here()\n", "    let group = if group_here() == \"/\" { group_here() } else { \"\" }\n")],
+     ("small.py", "--only", "seen"), "with a limit on its own group, the log says"),
+    ("nobody says that the caches may not fit until they've been opened",
+     [("hemolith/program/program.blood", "    if shared.with({ e => e.warning() }) is .Some(text) { hemolith.server.say_last(\"Warning: $text\") }\n", "")],
+     ("small.py", "--only", "seen"), "the log says"),
 ]
 
 
