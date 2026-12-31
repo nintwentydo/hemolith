@@ -29,6 +29,8 @@ priv fn turn_away(extra: std.sync.Channel<std.os.Fd>, shared: Shared) needs { st
     shared.started.fetch_add(1, .AcqRel)
     while true {
         let fd = extra.recv() catch { std.sync.ChannelClosed {} => return }
+        // Nobody waits for a goodbye once everything has to stop.
+        if phase(shared) >= STOPPING { std.sys.Net.close_quiet(move fd); continue }
         with_conn(move fd, shared) { fd, mut c =>
             wait_for_letter(fd, mut c, shared)
             // If nothing has come by now, nobody can know that a HEAD will.
