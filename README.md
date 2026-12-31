@@ -21,4 +21,6 @@ for everyday app reads and writes and for following links. Big analytical
 queries work, but it isn't tuned for them. [What it doesn't do](docs/differences.md)
 has the rest.
 
+To work on the code, start with [the map](hemolith/README.md).
+
 Hemolith is [MIT licensed](LICENSE).
