@@ -264,6 +264,18 @@ class HandWritten(unittest.TestCase):
                 s.unit({"read": {"lists": [12], "names": [7]}}, 3, 4, whole([[12, 0, 0, [], [], names]]))
                 self.expect(s, wanted)
 
+    def test_a_name_that_was_refused_and_then_nobody_has(self):
+        # It was refused because of a write that wasn't safe yet, and a kill took that away. Any number of claims can be unknown.
+        for unknown in (1, 2, 3):
+            for sent, wanted in ((6, "late"), (4.5, "yes")):  # It was refused at 5.
+                with self.subTest(unknown=unknown, sent=sent):
+                    s = Story()
+                    for n in range(unknown):
+                        s.claim(7, 100 + n, 1, None, None)
+                    s.claim(7, 110, 3, 5, refusal("unique_clash"))
+                    s.unit({"read": {"every_name": True}}, sent, 7, whole([]))
+                    self.expect(s, wanted)
+
     def test_inside_one_answer(self):
         for saw, kind in (({12: ([9], [])}, "a value that nobody sent"), ({12: ([[1, 1, 6]], [[1, 1, 5]])}, "a value isn't as it was sent"), ({13: ([1], [])}, "a value isn't as it was sent"),
                           ({12: ([1, 1], [1])}, "a write happened twice"), ({12: ([[1, 2, 5]], [1])}, "a list has a gap")):
@@ -308,9 +320,11 @@ class HandWritten(unittest.TestCase):
         self.expect(s, "no", "a list that was there isn't")
 
     def test_an_error_that_nobody_expected(self):
-        s = Story()
-        s.write(1, 12, 12, 1, 2, refusal("unknown_field"))
-        self.expect(s, "no", "nobody expected unknown_field")
+        for code in ("unknown_field", "database_unavailable", "out_of_time", "too_busy"):
+            with self.subTest(code=code):
+                s = Story()
+                s.write(1, 12, 12, 1, 2, refusal(code))
+                self.expect(s, "no", f"nobody expected {code}")
 
     def test_a_crash_of_the_checker_is_a_problem(self):
         s = Story()
@@ -486,7 +500,7 @@ class EveryOrder(unittest.TestCase):
     """Small histories where some transactions look at an old state. Trying every order says what the verdict has to be."""
 
     def small(self, rng):
-        story, states = Story(), [({12: [[], []], 13: [[], []]}, {})]
+        story, states, unknown = Story(), [({12: [[], []], 13: [[], []]}, {})], rng.choice((0, 0.1, 0.1, 0.5))
         clients, value = [0.0] * 3, itertools.count(1)
         times = []
         for _ in range(rng.randint(3, 6)):
@@ -506,9 +520,9 @@ class EveryOrder(unittest.TestCase):
             new = Pretend.copy(states[-1])
             is_done = not answer.startswith('{"error"') and not Pretend.run(new, wants).startswith('{"error"')
             fate = rng.random()
-            if is_done and fate > 0.05:
+            if is_done and fate > unknown / 2:
                 states.append(new)
-            is_known = 0.15 < fate
+            is_known = fate > unknown
             story.unit(wants, sent, answered if is_known else None, answer if is_known else None)
         return story
 
@@ -538,7 +552,7 @@ class EveryOrder(unittest.TestCase):
 
     def test_against_every_order(self):
         rng, said = random.Random(24), collections.Counter()
-        for number in range(3000):
+        for number in range(6000):
             story = self.small(rng)
             units = story.lines[1:]
             wanted = "yes" if self.fits(units, True) else "late" if self.fits(units, False) else "no"
@@ -547,6 +561,245 @@ class EveryOrder(unittest.TestCase):
             self.assertEqual(verdict(found), wanted, f"history {number}:\n" + "\n".join(map(json.dumps, units)) + f"\n{found.problems}")
         self.assertGreater(min(said[v] for v in ("yes", "late", "no")), 100, said)
         print(f"  every order: {dict(said)}")
+
+
+class NoPlace(Exception):
+    """This history has nowhere to do this kind of damage."""
+
+
+class Damage:
+    """One thing changed in a good history. Each kind looks for a place where it can't be harmless, and says there why that is."""
+
+    def __init__(self, lines, seed):
+        self.lines, self.random = list(lines), random.Random(seed)
+        tries = [(i, line) for i, line in enumerate(lines) if line["what"] == "try"]
+        self.tries = tries
+        self.count = collections.Counter(line["unit"] for _, line in tries)
+        self.whole = [(i, line) for i, line in tries if line["answer"] and line["answer"].endswith('"complete":true}')]
+        self.written = {}  # a value -> (when its write was first answered, the write's line)
+        for _, line in self.whole:
+            for value in self.values(line["wants"]):
+                if value not in self.written or line["answered"] < self.written[value][0]:
+                    self.written[value] = line["answered"], line
+
+    def values(self, wants):
+        return [link[0] for link in wants.get("links", ())] + (wants["claim"][1:] if wants.get("claim") else [])
+
+    def change(self, i, answer):
+        self.lines[i] = {**self.lines[i], "answer": json.dumps(answer, separators=(",", ":"))}
+
+    def pick(self, places, what):
+        """One of `places` where `what` gives something. They're tried in a random order."""
+        places = list(places)
+        for place in self.random.sample(places, len(places)):
+            got = what(*place)
+            if got is not None:
+                return got
+        raise NoPlace
+
+    # Workload 1.
+
+    def reads(self):
+        """Reads of lists that were sent once and wrote nothing, so that a change can't be hidden by a repeat."""
+        return [(i, line) for i, line in self.whole if set(line["wants"]) == {"read"} and "lists" in line["wants"]["read"] and self.count[line["unit"]] == 1]
+
+    @staticmethod
+    def set_side(row, at, entries):
+        """Puts these entries in a row's list, and makes its counter match, so that only another read can tell."""
+        row[at] = entries
+        if row[0] % 10 < 2:
+            row[at - 2] = len(entries)
+
+    def newest_entry_gone(self):
+        def drop(i, line):
+            # Its write was answered before this read was sent, so the read has to have it.
+            answer = json.loads(line["answer"])
+            sides = [(row, at) for row in answer["rows"] for at in (3, 4) if row[at] and self.written.get(row[at][-1][0], (float("inf"),))[0] < line["sent"]]
+            if sides:
+                row, at = self.random.choice(sides)
+                self.set_side(row, at, row[at][:-1])
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), drop)
+
+    def middle_entry_gone(self):
+        def drop(i, line):
+            answer = json.loads(line["answer"])
+            sides = [(row, at) for row in answer["rows"] for at in (3, 4) if len(row[at]) > 2]
+            if sides:
+                row, at = self.random.choice(sides)
+                gone = self.random.randrange(len(row[at]) - 1)
+                left = [e for n, e in enumerate(row[at]) if n != gone]
+                if self.random.random() < 0.5:  # As if nobody had ever put it there. The last look at everything knows better.
+                    left = [[value, place, cost] for place, (value, _, cost) in enumerate(left, 1)]
+                self.set_side(row, at, left)
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), drop)
+
+    def one_end_gone(self):
+        def drop(i, line):
+            answer = json.loads(line["answer"])
+            came = {e[0] for row in answer["rows"] for e in row[4]}
+            left = [row for row in answer["rows"] if row[3] and row[3][-1][0] in came]
+            if left:
+                row = self.random.choice(left)
+                self.set_side(row, 3, row[3][:-1])
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), drop)
+
+    def two_entries_swapped(self):
+        def swap(i, line):
+            answer = json.loads(line["answer"])
+            sides = [row[at] for row in answer["rows"] for at in (3, 4) if len(row[at]) > 1]
+            if sides:
+                side = self.random.choice(sides)
+                n = self.random.randrange(len(side) - 1)
+                a, b = side[n], side[n + 1]
+                side[n], side[n + 1] = [b[0], a[1], b[2]], [a[0], b[1], a[2]]
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), swap)
+
+    def total_changed(self):
+        def add(i, line):
+            read, answer = line["wants"].get("read", {}), json.loads(line["answer"])
+            if ("group" in read or "count" in read) and answer["rows"]:
+                at = -3 if "group" in read else self.random.randrange(2)
+                for row in answer["rows"]:
+                    row[at] += 1
+                self.change(i, answer)
+                return True
+
+        self.pick(self.whole, add)
+
+    def refused_value_seen(self):
+        never = [link for _, line in self.tries if (line["answer"] or "").startswith('{"error"') and '"unique_clash"' in line["answer"] for link in line["wants"].get("links", ())]
+
+        def add(i, line):
+            answer = json.loads(line["answer"])
+            could = [(row, link) for row in answer["rows"] for link in never if link[1] == row[0]]
+            if could:
+                row, (value, _, _, cost) = self.random.choice(could)
+                self.set_side(row, 3, [*row[3], [value, len(row[3]) + 1, cost]])
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), add)
+
+    def saved_write_vanished(self):
+        """Every read that was sent after the write was answered loses it, and each of them still agrees with itself."""
+        value, (when, first) = self.random.choice([(v, w) for v, w in self.written.items() if v in [link[0] for link in w[1]["wants"].get("links", ())]])
+        _, a, b, cost = next(link for link in first["wants"]["links"] if link[0] == value)
+        started = {}
+        for _, line in self.tries:
+            started[line["unit"]] = min(line["sent"], started.get(line["unit"], line["sent"]))
+        for i, line in self.whole:
+            if started[line["unit"]] <= when:
+                continue
+            answer, read = json.loads(line["answer"]), line["wants"].get("read", {})
+            rows = answer["rows"]
+            if "lists" in read:
+                for row in rows:
+                    self.take_out(row, value)
+            elif "group" in read and read["group"] == a // 10 and rows:
+                _, links, lists = rows[0][-3:]
+                at = {link[0]: link for link in links}.get(value)
+                if at:
+                    links = [[v, x, y, p - (x == a and p > at[3]), q - (y == b and q > at[4]), c] for v, x, y, p, q, c in links if v != value]
+                    for row in lists:
+                        self.take_out(row, value)
+                    beside = [sum(link[5] for link in links), links, lists]
+                    answer["rows"] = [[*row, *beside] for row in (history_lists.walk(links, read["from"], read["walk"]) if read["walk"] else [[]])]
+            elif "count" in read:
+                rows[0][0] -= 1
+                rows[0][1] -= cost
+            self.change(i, answer)
+
+    def take_out(self, row, value):
+        for at in (3, 4):
+            if any(e[0] == value for e in row[at]):
+                self.set_side(row, at, [[v, place, cost] for place, (v, _, cost) in enumerate((e for e in row[at] if e[0] != value), 1)])
+
+    def name_freed(self):
+        def free(i, line):
+            # Whoever has the name was answered before this was sent.
+            answer = json.loads(line["answer"])
+            names = answer["rows"][0][5] if line["wants"]["read"]["names"] and answer["rows"] else []
+            known = [name for name, value in names if self.written.get(value, (float("inf"),))[0] < line["sent"]]
+            if known:
+                name = self.random.choice(known)
+                for row in answer["rows"]:
+                    row[5] = [n for n in names if n[0] != name]
+                self.change(i, answer)
+                return True
+
+        self.pick(self.reads(), free)
+
+    # Both workloads.
+
+    def repeat_changed(self):
+        later = {}
+        for i, line in self.whole:
+            later.setdefault(line["unit"], []).append(i)
+        i = self.random.choice([i for those in later.values() for i in those[1:]])
+        answer = json.loads(self.lines[i]["answer"])
+        answer["changed"] = answer.get("changed", 0) + 1
+        self.change(i, answer)
+
+
+KINDS = {"lists": ("newest_entry_gone", "middle_entry_gone", "one_end_gone", "two_entries_swapped", "total_changed", "refused_value_seen", "saved_write_vanished", "name_freed", "repeat_changed")}
+
+
+def load(source):
+    """The lines of a history: a file, or (seed, workload) for a pretend one."""
+    if isinstance(source, tuple):
+        return pretend_history(source[0], workload=source[1]).lines
+    with open(source, encoding="utf-8") as file:
+        return list(map(json.loads, file))
+
+
+def damage_and_check(source, kind, seeds):
+    """For each seed, the verdict on a history with that damage. This runs in a process of its own."""
+    lines, said = load(source), []
+    if kind is None:
+        return [verdict(histories.judge(History(lines)))]
+    for seed in seeds:
+        damage = Damage(lines, seed)
+        try:
+            getattr(damage, kind)()
+        except (NoPlace, IndexError):
+            said.append("no place for it")
+            continue
+        found = histories.judge(History(damage.lines))
+        said.append(verdict(found) if found.problems else "yes")
+    return said
+
+
+class Damaged(unittest.TestCase):
+    def test_every_kind_is_noticed_every_time(self):
+        sources = [(seed, workload) for workload in KINDS for seed in (1, 2)] + [f for f in os.environ.get("HISTORY", "").split(":") if f]
+        with concurrent.futures.ProcessPoolExecutor(6) as pool:
+            jobs = {}
+            for source in sources:
+                workload = source[1] if isinstance(source, tuple) else load(source)[0]["workload"]
+                jobs[source, None] = [pool.submit(damage_and_check, source, None, ())]
+                for kind in KINDS[workload]:
+                    jobs[source, kind] = [pool.submit(damage_and_check, source, kind, range(n, n + 5)) for n in range(0, TRIES, 5)]
+            for (source, kind), parts in jobs.items():
+                with self.subTest(source=source, kind=kind):
+                    said = collections.Counter(v for part in parts for v in part.result())
+                    if kind is None:
+                        self.assertEqual(said, {"yes": 1}, "it isn't good before the damage")
+                    else:
+                        self.assertEqual(set(said) - {"no", "late"}, set(), f"{kind}: {dict(said)}")
+                        if not isinstance(source, tuple):
+                            print(f"  {os.path.basename(source)}, {kind}: {dict(said)}")
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ What's compared, for each answer and between them:
 """
 
 import collections
+import copy
 import json
 import threading
 
@@ -397,7 +398,7 @@ def check(history, units, found):
         reads.own_come_last(key, those)
         list_edges(reads, order, key, longest, those)
     name_edges(reads, order)
-    if reads.last_total:
+    if reads.last_total and not found.problems:  # Otherwise some lists have been left out already.
         unit, n, total = reads.last_total
         there = [value for (_, side), (longest, _) in good.items() if side == "gone" for value, _, _ in longest]
         if n != len(there) or total != sum(reads.sent[v][3] for v in there):
@@ -427,6 +428,14 @@ def holders_by_refusal(reads):
 
 def was_taken(unit):
     return unit.state == "refused" and bool(unit.error) and unit.error["code"] == "unique_clash"
+
+
+def someone_of(units, name):
+    """Stands for whichever of these unknown units got a name."""
+    someone = copy.copy(units[0])
+    someone.number, someone.client, someone.node, someone.tries = " or ".join(str(u.number) for u in units), "unknown", None, [t for u in units for t in u.tries]
+    someone.wants, someone.sent, someone.ended = {"claim": [name, "unknown"]}, min(u.sent for u in units), max(u.ended for u in units)
+    return someone
 
 
 def list_edges(reads, order, key, longest, those):
@@ -461,10 +470,14 @@ def name_edges(reads, order):
             reads.found.problem(NO_ORDER, "two writes got the same name", f"The name {name} is unique:\n         " + "\n         ".join(reads.history.about(u) for u in winners))
             continue
         if not winners:
-            # Someone unknown can have it, unless a read says that nobody does.
-            if refused and not any(unit.state == "unknown" for unit, _ in those):
+            unknown = [unit for unit, _ in those if unit.state == "unknown"]
+            if refused and not unknown:
                 reads.found.problem(NO_ORDER, "a name was refused, and nobody has it", f"The name {name}: {reads.told(refused[0])}")
-            continue
+            if not refused or not unknown:
+                continue
+            # One of these got it, or nobody would have been refused. Names never go away, so that one has a place in the order,
+            # whichever it is.
+            winners = [someone_of(unknown, name)]
         (winner,) = winners
         for unit in refused:
             order.before(winner, unit, SAW, ("{b} was refused the name {}, which {a} got", name))

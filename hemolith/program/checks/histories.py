@@ -4,6 +4,7 @@
     python3 hemolith/program/checks/histories.py [--program HEMOLITH] [--only lists|ledger] [--seconds 35] [--clients 16] [--seed N]
                                                  [--kills N] [--plug] [--rounds N] [--keep]
     python3 hemolith/program/checks/histories.py check FILE
+    python3 hemolith/program/checks/histories.py postgres [--level LEVEL] [--seconds 8]
 
 What has to be true is that transactions acted as if they ran one at a time, in an order that also fits real time: a write that was
 answered before a read was sent is in that read. There are two verdicts, "no order fits" and "an order fits, but not in real time".
@@ -13,7 +14,8 @@ About half the writes have a write ID. Some of those are sent twice at the same 
 after a restart, or have their ID used for something else. Meanwhile the server is killed with SIGKILL, also while it's starting, and
 sometimes stopped with SIGTERM. With --plug, a kill also takes any part of what wasn't flushed.
 
-A run that has a problem keeps its history, and prints where it is. `check` looks at one again, and needs no server for it.
+A run that has a problem keeps its history, and prints where it is. `check` looks at one again, and needs no server for it. `postgres`
+does workload 1 in Postgres, where the check has to find faults at the weaker levels and none at `serializable`.
 It runs in a network of its own, because clients that hang up leave closed connections behind.
 """
 
@@ -32,7 +34,8 @@ import traceback
 from pathlib import Path
 
 import history_lists
-from history_order import SOON, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
+import history_postgres
+from history_order import HEALTHY, TOO_LITTLE, WRONG, Found, History, count_units, evidence, how_it_went, make_units
 from real import Incomplete, Real, build, uuid7
 
 WORKLOADS = {"lists": (history_lists.Lists, history_lists)}
@@ -356,7 +359,7 @@ def judge(history):
     for text in history.own_problems:
         found.problem(WRONG, "the run itself", text)
     units = make_units(history, found)
-    allowed = {"write_id_reused"} | SOON
+    allowed = {"write_id_reused", *history.settings.get("also", ())} | HEALTHY
     for unit in units.values():
         for t in unit.tries:
             if t.error and t.error["code"] not in allowed | module.may_be_refused_with(unit.wants):
@@ -389,10 +392,18 @@ def say(history, found, took):
     found.show()
 
 
+def read_and_judge(path):
+    history = History.read(path)
+    return history, judge(history)
+
+
+def check_folder():
+    return Path(os.environ.get("CHECK_FOLDER") or tempfile.mkdtemp(prefix="hemolith-histories-"))
+
+
 def check_file(path):
     began = time.monotonic()
-    history = History.read(path)
-    found = judge(history)
+    history, found = read_and_judge(path)
     enough(history.settings, found, WORKLOADS[history.settings["workload"]][1].NEEDS)
     say(history, found, time.monotonic() - began)
     return found
@@ -400,7 +411,6 @@ def check_file(path):
 
 def run(given, seed):
     """Records each workload in a process of its own, checks it, and gives back whether all was well."""
-    folder = Path(os.environ.get("CHECK_FOLDER") or tempfile.mkdtemp(prefix="hemolith-histories-"))
     names = [given.only] if given.only else list(WORKLOADS)
     if len(names) > 1:
         words = [sys.executable, __file__, "--program", given.program, "--seconds", str(given.seconds), "--clients", str(given.clients), "--seed", str(seed)]
@@ -411,7 +421,7 @@ def run(given, seed):
             print(part.communicate()[0], end="", flush=True)
             good &= part.returncode == 0
         return good
-    path = folder / f"history-{names[0]}-{seed}-{os.getpid()}.jsonl"
+    path = check_folder() / f"history-{names[0]}-{seed}-{os.getpid()}.jsonl"
     record(given.program, names[0], path, given, seed)
     found = check_file(path)
     if found.problems or given.keep:
@@ -429,11 +439,12 @@ def go_inside():
 
 def main():
     options = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    options.add_argument("command", nargs="?", default="run", choices=("run", "check"))
+    options.add_argument("command", nargs="?", default="run", choices=("run", "check", "postgres"))
     options.add_argument("file", nargs="?", help="a history, for check")
     options.add_argument("--program")
     options.add_argument("--only", choices=list(WORKLOADS))
-    options.add_argument("--seconds", type=float, default=35, help="how long the clients go on, for each workload")
+    options.add_argument("--level", choices=history_postgres.LEVELS, help="only this one, for postgres")
+    options.add_argument("--seconds", type=float, help="how long the clients go on, for each workload. 35 unless you say, or 8 for each level of Postgres.")
     options.add_argument("--clients", type=int, default=16)
     options.add_argument("--seed", type=int)
     options.add_argument("--kills", type=int, help="how many times the server is ended. About one every 3.5 seconds unless you say.")
@@ -449,6 +460,14 @@ def main():
             sys.exit(f"{len(problems)} problems")
         print("An order fits, in real time too.")
         return
+    if given.command == "postgres":
+        seed = given.seed if given.seed is not None else random.randrange(10 ** 9)
+        levels = [given.level] if given.level else history_postgres.LEVELS
+        if not history_postgres.show(levels, given.clients, given.seconds or 8, seed, check_folder(), Recorder, read_and_judge, given.keep):
+            sys.exit(f"The check didn't find what it had to, with seed {seed}")
+        print("The check finds faults where Postgres has them, and none where it doesn't.")
+        return
+    given.seconds = given.seconds or 35
     if INSIDE not in os.environ:
         given.program or sys.argv.extend(["--program", str(build())])
         go_inside()

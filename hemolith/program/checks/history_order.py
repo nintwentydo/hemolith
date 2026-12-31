@@ -27,6 +27,8 @@ NOT_IN_TIME = "an order fits, but not in real time"
 WRONG = "wrong"  # It doesn't take an order to see that this can't be.
 TOO_LITTLE = "too little"  # The run didn't stress what it's meant to.
 
+# All that a server says about one try when it's well, and somebody ends it now and then. Any other error is news.
+HEALTHY = {"stopping"}
 # Errors about one try, which say nothing about the write.
 SOON = {"stopping", "too_busy", "too_many_connections", "too_many_bodies", "out_of_time", "cancelled", "database_unavailable"}
 WHOLE = '"complete":true}'
@@ -325,7 +327,7 @@ class Order:
         steps = list(zip(circle, circle[1:] + circle[:1]))
         kinds = collections.Counter(self.kind(a, b) for a, b in steps)
         if verdict == NOT_IN_TIME:
-            kind = "a saved write is missing from what was read later" if kinds[MISSED] else "something was seen before it was sent"
+            kind = ("something was seen before it was sent", "a saved write is missing from what was read later")[kinds[MISSED]] if kinds[MISSED] < 2 else "several missed what others did, and their times show it"
         elif not kinds[MISSED]:
             kind = "each came after the other"
         elif kinds[MISSED] == 1:
