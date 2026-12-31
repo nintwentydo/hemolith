@@ -119,7 +119,7 @@ priv fn in_other_words(e: hemolith.run.Error, row_limit: Option<u64>) -> hemolit
         .Storage(code) => match code {
             "disk_full" => hemolith.wire.disk_full(message),
             "write_too_large" => hemolith.wire.Error.new(.Limit, code, message),
-            "database_stopped" => shut_for_now(),
+            "database_stopped" => shut_for_now("This database"),
             "change_needs_every_row" => hemolith.wire.Error.new(.BadRequest, code, "This has to read every row of a table that already has some, and Hemolith can't do that yet. Nothing was changed."),
             _ => hemolith.wire.Error.new(.Broken, code, message),
         },
@@ -152,23 +152,25 @@ priv fn place(text: [u8], span: hemolith.query.Span) -> hemolith.wire.Position {
     hemolith.wire.Position { start, end: std.num.clamp(span.end.to_u64(), start, text.len()), line, column }
 }
 
-priv fn unavailable(health: Health) -> hemolith.wire.Error {
-    match health { .Broken(why) => shut(why), .Waiting(why) => waiting(why), .Fine | .Opening => shut_for_now() }
+/// Says which one it is, because someone who asked for a list of roles named none. Whoever gets this may know that it's there.
+priv fn unavailable(name: str, health: Health) -> hemolith.wire.Error {
+    let it = "The database '$name'"
+    match health { .Broken(why) => shut(it, why), .Waiting(why) => waiting(it, why), .Fine | .Opening => shut_for_now(it) }
 }
 
 /// The database's disk failed a moment ago and a keeper is opening it again, or the server has just started.
-priv fn shut_for_now() -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Busy, "database_unavailable", "This database is being opened. This request changed nothing. Send it again in a moment.")
+priv fn shut_for_now(it: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it is being opened. This request changed nothing. Send it again in a moment.")
 }
 
 /// Its disk won't let a keeper open it, and the keeper will try again.
-priv fn waiting(why: str) -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Busy, "database_unavailable", "This database can't be opened just now: $why. The server is going to try again. This request changed nothing. Send it again in a moment.")
+priv fn waiting(it: str, why: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Busy, "database_unavailable", "$it can't be opened just now: $why. The server is going to try again. This request changed nothing. Send it again in a moment.")
 }
 
 /// The database can't be used at all until someone does something about it.
-priv fn shut(why: str) -> hemolith.wire.Error {
-    hemolith.wire.Error.new(.Broken, "database_unavailable", "This database can't be used now: $why. This request changed nothing.")
+priv fn shut(it: str, why: str) -> hemolith.wire.Error {
+    hemolith.wire.Error.new(.Broken, "database_unavailable", "$it can't be used now: $why. This request changed nothing.")
 }
 
 priv fn not_there(name: str) -> hemolith.wire.Error {
@@ -179,7 +181,7 @@ priv fn not_there(name: str) -> hemolith.wire.Error {
 /// Trouble before a request has begun, so nothing was changed.
 priv fn not_begun(e: hemolith.tables.Error) -> hemolith.wire.Error {
     match e {
-        .Store { error: .Stopped } => shut_for_now(),
+        .Store { error: .Stopped } => shut_for_now("This database"),
         .Store { error: .TooManySessions } => hemolith.wire.Error.new(.Busy, "too_busy", "Too many requests are using this database. Try again soon."),
         _ => hemolith.wire.Error.new(.Broken, e.code(), "This database couldn't be read: $e. Nothing was changed."),
     }

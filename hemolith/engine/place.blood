@@ -100,7 +100,7 @@ fn Place.tables_known(p: Place) -> Option<Vec<u32>> {
 linear enum Found {
     Open(std.sync.Shared<Opened>),
     /// It's there, but can't be used now.
-    Shut { number: u32, health: Health, known: Option<Vec<u32>> },
+    Shut { number: u32, name: str, health: Health, known: Option<Vec<u32>> },
     NotThere,
 }
 
@@ -114,7 +114,7 @@ fn Places.find(p: Places, name: str) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].name != name { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, health: all[i].health.clone(), known: all[i].tables_known() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number: all[i].number, name: all[i].name.clone(), health: all[i].health.clone(), known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere
@@ -126,7 +126,7 @@ fn Places.find_number(p: Places, number: u32) -> Found {
     p.all.with { mut all =>
         for i in 0..all.len_linear() {
             if all[i].is_removed || all[i].number != number { continue }
-            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, health: all[i].health.clone(), known: all[i].tables_known() } }
+            if all[i].health != .Fine || all[i].open.len_linear() == 0 { return .Shut { number, name: all[i].name.clone(), health: all[i].health.clone(), known: all[i].tables_known() } }
             return .Open(all[i].open[0].share())
         }
         .NotThere

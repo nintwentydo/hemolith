@@ -177,6 +177,11 @@ def damaged_files(program):
         c.manage("create_role", role="bad reader")
         c.manage("grant", role="bad reader", permissions=[{"allow": "read", "database": "bad", "all_tables": True}])
         make_user(server, c, "eve", ["bad reader"])
+        c.manage("create_role", role="one table")
+        c.manage("grant", role="one table", permissions=[{"allow": "read", "database": "bad", "table": "Order"}])
+        server.passwords["max"] = "the password of max, long enough"
+        c.manage("create_user", user="max", password=server.passwords["max"], kind="manager")
+        roles = c.manage("list_roles")
         check(server.stop() == 0, "it didn't stop")
         folder = server.data / "databases/2"
         kept = server.folder / "kept"
@@ -212,6 +217,13 @@ def damaged_files(program):
                 said = e.error["message"]
             check(refusal(eve.ask, "select count(*) as n from Order", database="bad") == "database_unavailable", f"{what}: eve can read it, and wasn't told")
             check(refusal(dan.ask, "select count(*) as n from Order", database="bad") == "unknown_database", f"{what}: dan learnt that it's there")
+            # A list of roles needs the names of its tables, and whoever asks for one doesn't name a database.
+            try:
+                check(False, f"{what}: it listed the roles without knowing the tables: {c.manage('list_roles')}")
+            except Refused as e:
+                check(e.code == "database_unavailable" and "'bad'" in str(e) and not e.maybe_done, f"{what}: the refusal to list roles doesn't say which database it is: {e}")
+            seen = json.dumps(server.client("max").manage("list_roles"))
+            check("one table" not in seen and "'bad'" not in seen, f"{what}: a manager who has none of these roles heard about it: {seen}")
             for database in ("good", "fine"):
                 check(c.value("select count(*) as n from Order", database=database) == 20, f"{what}: {database} lost rows")
                 c.ask("insert into Order set number = 100; delete from Order where number = 100", database=database)
@@ -229,6 +241,7 @@ def damaged_files(program):
         server.start()
         c = server.client()
         check(c.value("select count(*) as n from Order", database="bad") == 20, "it didn't come back with its files")
+        check(c.manage("list_roles") == roles, "the roles changed")
         c.manage("remove_database", database="bad")
         check(server.stop() == 0, "it didn't stop")
 

@@ -97,7 +97,7 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, mut answer: hemolith.wire.A
             let_go(move o)
             done?
         },
-        .Shut { health, .. } => fail unavailable(health),
+        .Shut { name, health, .. } => fail unavailable(name, health),
         .NotThere => fail not_there(work.request.database),
     }
 }
@@ -133,7 +133,7 @@ fn Engine.tables_of(e: Engine, database: u32) -> Vec<hemolith.server.Numbered> n
             let_go(move o)
             found
         },
-        .Shut { health, .. } => fail unavailable(health),
+        .Shut { name, health, .. } => fail unavailable(name, health),
         .NotThere => [],
     }
 }
