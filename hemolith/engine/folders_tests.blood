@@ -113,6 +113,36 @@ test "folders: a removed database's folder stays as it is if someone put another
     }
 }
 
+// The data file is still the right one here, so its ID says that all is well. Only the second mark tells that the logs may be another's.
+test "folders: a database with another one's logs and mark in its folder is never opened or removed" {
+    // Whoever only looks at one of the marks has to be wrong in some of these, whether that's the first or the last, by name or by age.
+    for (name, folder, from, is_newer) in [("first", "1", "2", false), ("second", "2", "1", false), ("first", "1", "2", true), ("second", "2", "1", true)] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Live } {
+            {
+                let e = new_server("/server")?
+                defer e.close()
+                e.create_database("first")?
+                e.create_database("second")?
+            }
+            let own = ["/server/databases/$folder/$file" for file in files_in("/server/databases/$folder")? if file.starts_with("database.")]
+            let mark = std.sys.Fs.read(own[0])?
+            for file in files_in("/server/databases/$from")? {
+                if file != "data" { std.sys.Fs.write("/server/databases/$folder/$file", std.sys.Fs.read("/server/databases/$from/$file")?)? }
+            }
+            if is_newer { std.sys.Fs.remove(own[0])?; std.sys.Fs.write(own[0], mark)? }
+            let before = all_in("/server/databases/$folder")?
+            assert before.len() == 6
+            let e = open("/server", small())?
+            defer e.close()
+            match move (try e.get_hold_of(name)) { .Ok(o) => { let_go(move o); assert false }, .Err(_) => {} }
+            e.remove_database(name)?
+            e.finish_removals()
+            assert all_in("/server/databases/$folder")? == before
+            assert (e.trouble() ?? "").contains("databases/$folder stays, because this server can't be sure that it's the one it was going to delete")
+        }
+    }
+}
+
 test "folders: a database that was never finished goes completely if nobody put anything there" {
     for reached in [Reached.Folder, .HalfTheFiles, .AllFiles] {
         provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
