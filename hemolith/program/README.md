@@ -218,7 +218,7 @@ To choose a number, take the memory you can spare, leave a good part of it for t
 
 If the caches of all the databases could take more than the computer or the container has, the server warns about it in its log, with both figures. It does that when it starts and when a database is made, and it goes on working.
 
-**A higher `log_mb` makes long loads smoother, and a start after a crash slower.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait for it. With a higher `log_mb` that happens less often. It costs this:
+**Leave `log_mb` alone unless you've measured that a higher one helps.** Every change goes to the log first. When the log is full, the server moves what's in it to the data file. If changes come in faster than that, they have to wait. A higher `log_mb` puts that off, but the changed pages also have to fit in `cache_mb`, and with a long load that's often full first. It costs this:
 
 - **Time to start.** After a crash, the server goes through the whole log before it listens. With small rows, each 100 MB took about 15 seconds of processor time here, and with large texts less than half a second. The log can get to twice `log_mb` when it's busy. A normal stop doesn't clear it either.
 - **Disk space.** Each database has two log files, and each can grow to twice `log_mb`. They never get shorter, not even with a lower `log_mb` later. If the disk is too small for them, the server clears the log when the disk is full and goes on.
