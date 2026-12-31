@@ -327,9 +327,23 @@ test "a row that has just been deleted isn't found where it was" {
                 assert said == "changed $count x, n | $wanted"
                 let store = store_with(setup)?
                 defer MemoryStore.release(move store)
-                let _ = say(store, request, Params.new(), anything)
+                assert say(store, request, Params.new(), anything) == "changed $count "
                 assert both_say(store, see, Params.new()) == "changed 0 x, n | $wanted"
+                let left = if request.contains("set id = $new") { "2 | 9" } else { "2" }
+                assert both_say(store, "select n from P order by n", Params.new()) == "changed 0 n | $left"
             }
+        }
+        // Here only a loop inside another one stopped at the row that goes. In the second, it goes because another row does.
+        for (tables, request, wanted) in [
+            ("create table P (n int); create table Pal (l references P, r references P, between l and r inverse friends); insert into P set id = $two, n = 2; insert into P set id = $one, n = 1; insert into Pal set l = $two, r = $one",
+             "delete from P where n = 1 and exists(P where n = 1); update P set n = count(friends) where true; delete from Pal where true; select n from P", "changed 3 n | 0"),
+            ("create table Root (n int); create table P (root references Root on delete cascade inverse kids); create table Note (about references P, x int);
+                insert into Root set id = $new, n = 1; insert into Root set id = $note, n = 2; insert into P set id = $one, root = $new; insert into P set id = $two, root = $note; insert into Note set about = $one, x = 0",
+             "delete from Root where exists(kids where id = $one); update Note set x = 1, about = $two where about = $one; select x, about.root.n as n from Note", "changed 2 x, n | 1, 2"),
+        ] {
+            let said = both_say_afresh(tables, request, Params.new())?
+            if said != wanted { dbg("$request: $said") }
+            assert said == wanted
         }
     }
 }
