@@ -178,6 +178,7 @@ These have a `position`, unless a parameter is to blame. Then `details` has its 
 | `work_limit`, `memory_limit` | It needs more work or memory than one request may use. | Narrow it down, or do it in parts. |
 | `too_many_rows` | A `select` gives more rows than `row_limit` or the server's own limit. | Use `limit`. |
 | `row_too_big`, `reply_too_big` | One row of the answer, or the whole answer to a write with a `write_id`, is too big. | Select less. |
+| `answer_too_big` | The part of the answer that has to go out at once needs more memory than there is for all answers. | Select less in each row. |
 | `write_too_large` | It changes too much at once. | Do it in parts. |
 
 If a write with a `write_id` goes over the limit on work, memory or rows, that refusal is kept. Use a new ID after you've changed it.
@@ -192,6 +193,7 @@ Wait a second, or as long as the `Retry-After` header says. Then look at the err
 | Code | What happened |
 | --- | --- |
 | `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once, or one database has as many requests as it may have. |
+| `answers_busy` | Clients aren't reading their answers fast enough, and those take too much memory. See if it's [one of yours](http.md#good-manners-for-a-client). |
 | `structure_busy`, `management_busy` | Somebody else is changing the structure or the users. |
 | `head_too_slow`, `request_too_slow` | The request took too long to arrive. |
 | `cache_busy` | Every page in memory is in use. If it goes on, give the server more [memory](server.md#memory). |

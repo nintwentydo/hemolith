@@ -51,6 +51,32 @@ priv fn end_shared(move shared: Shared) {
     end_free(move free)
 }
 
+/// How much of the room for answers is taken, as the log says it.
+priv fn answers_held(shared: Shared) -> str { held_line(shared).split(" ")[2].clone() }
+
+test "an answer only takes room past its first 1 MiB, and gives back what it no longer needs" {
+    provide { std.sys.Clock.Live } {
+        let shared = shared_for(Settings { max_answers_bytes: 20_000_000 }, SERVING)
+        let (a, b) = (Room {}, Room {})
+        assert hold_answer(mut a, UNCOUNTED_BYTES, shared) && answers_held(shared) == "answers=0"
+        assert hold_answer(mut a, UNCOUNTED_BYTES + 12_000_000, shared) && answers_held(shared) == "answers=12000000"
+        // One that doesn't fit takes nothing, and keeps what it had.
+        assert hold_answer(mut b, UNCOUNTED_BYTES + 5_000_000, shared) && !hold_answer(mut b, UNCOUNTED_BYTES + 8_000_001, shared)
+        assert answers_held(shared) == "answers=17000000"
+        // Others can use its turn while it's read, so the rest goes back first and this stays.
+        give_back(mut a, shared)
+        assert answers_held(shared) == "answers=17000000"
+        assert hold_answer(mut a, UNCOUNTED_BYTES + 1, shared) && answers_held(shared) == "answers=5000001"
+        assert hold_answer(mut b, UNCOUNTED_BYTES + 19_999_999, shared)
+        leave(move a, shared)
+        leave(move b, shared)
+        let left = answers_held(shared)
+        let codes = [no_room_for_answer(UNCOUNTED_BYTES + n, shared.settings).code.clone() for n in [20_000_000u64, 20_000_001]]
+        end_shared(move shared)
+        assert left == "answers=0" && codes == ["answers_busy", "answer_too_big"]
+    }
+}
+
 test "nothing that isn't running yet starts once the server is stopping, or its own time is up" {
     provide { std.sys.Clock.Live } {
         let now = std.sys.Clock.now()
