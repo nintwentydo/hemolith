@@ -99,7 +99,10 @@ priv fn held_value(p: Plan, mut r: Runner, cell: Cell, kind: hemolith.value.Fiel
 priv fn write_row(mut r: Runner, t: TablePlan, values: Vec<hemolith.value.Value>, at: hemolith.query.Span) needs { std.sys.Clock } fails { Stop } {
     r.new_row.clear()
     hemolith.value.push_row(mut r.new_row, t.version, t.slots, values) catch {
-        e => fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. ${e.message()}"),
+        e => {
+            let why = if e.kind is .TooLong { "It's too long. One value can have up to ${hemolith.value.MAX_VALUE_BYTES} bytes, and a whole row up to ${hemolith.value.MAX_ROW_BYTES}." } else { e.message() }
+            fail stop(mut r, .BadValue, at, "This row doesn't fit in ${t.name}. $why")
+        },
     }
     check_memory(mut r)?
     let size = r.new_row.len()
@@ -318,7 +321,7 @@ priv fn check_unsaid(mut r: Runner, unsaid: Vec<Unsaid>) needs { Rows, std.sys.C
     for own in tables {
         // The tables are in the order of their first command, so the rest can only have later ones.
         if own[0] > first { break }
-        if first_lost(mut r, unsaid, own)? is .Some(i) { first = std.num.min(first, i) }
+        if first_lost(mut r, unsaid, own.clone())? is .Some(i) { first = std.num.min(first, i) }
     }
     if first == unsaid.len() { return }
     let lost: view Unsaid = unsaid[first]
@@ -342,7 +345,8 @@ priv fn first_lost(mut r: Runner, unsaid: Vec<Unsaid>, move left: Vec<u64>) -> O
             if more { fail broken_storage(mut r) }
             return found
         }
-        let held = batch.bytes.len() + batch.len() * ROW_EXTRA
+        // The first row settles it for a hidden one, and how long that is stays a secret.
+        let held = batch.len() * ROW_EXTRA + if is_hidden { 0 } else { batch.bytes.len() }
         hold_other(mut r, held)?
         let units = batch.len() + batch.len() * left.len() / FIELDS_PER_UNIT
         if units > r.work_left {

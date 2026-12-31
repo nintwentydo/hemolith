@@ -118,10 +118,7 @@ priv fn literal(mut c: Checker, q: Asked, l: hemolith.query.Literal, at: hemolit
         .Int(x) => constant(mut c, .Int(x), .Int, .Number, at)?,
         .Decimal(d) => {
             let x = hemolith.value.read_decimal(d.text()) catch {
-                e => {
-                    let why = if e.kind is .Inexact { "has more digits than a decimal can keep, and Hemolith doesn't round" } else { "is too big for a decimal" }
-                    fail refuse(mut c, .BadValue, at, "${said(q, at)} $why.")
-                },
+                e => fail refuse(mut c, .BadValue, at, "${said(q, at)} is too big for a decimal. ${e.message()}")
             }
             constant(mut c, .Decimal(x), .Decimal(.Some(x.scale())), .Number, at)?
         },

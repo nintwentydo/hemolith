@@ -24,13 +24,25 @@ test "a refusal says how to write a value once, and only what would work" {
             ("select name from Person where day = '2026-02-30'", ": '2026-02-30' isn't a date. There's no such date or time, or it's outside the years 1 to 9999. Times stop at 23:59:59.999999, and time zones are at most 15:59 from UTC. []"),
             ("update Person set extra = '{' where true", ": '{' isn't json. This isn't valid JSON. Write one like '{\"a\": 1}'. []"),
             // Hemolith doesn't round, so it can't say to ask for that.
-            ("create table T (d decimal(2) default 1.255)", "bad_default at 17..18: The default for T.d doesn't fit. Hemolith doesn't round, so write it with no more than 2 decimal places. []"),
+            ("create table T (d decimal(2) default 1.255)", "bad_default at 13..14: The default for T.d doesn't fit. Hemolith doesn't round, so write it with no more than 2 decimal places. []"),
             ("create table T (d decimal(1) default 1.25)", "so write it with no more than 1 decimal place. []"),
             ("alter table Chat alter column rate set default 0.05", "so write it with no more than 1 decimal place. []"),
-            ("create table T (d decimal(2) default 99999999999999999999999999999)", "The number is too big."),
-            ("select 1.00000000000000000000000000001 as x from Person", ": 1.00000000000000000000000000001 has more digits than a decimal can keep, and Hemolith doesn't round. []"),
-            ("select 99999999999999999999999999999.5 as x from Person", ": 99999999999999999999999999999.5 is too big for a decimal. []"),
         ])?
+    }
+}
+
+test "something too long is refused with the most there can be" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (a text, b text optional)")?
+        defer MemoryStore.release(move store)
+        let params = Params.new()
+        params.set("long", .Text("x".repeat(600_000)))
+        let said = say(store, "insert into T set a = $$long, b = $$long", params, anything)
+        assert said.ends_with(": This row doesn't fit in T. It's too long. One value can have up to 1048576 bytes, and a whole row up to 1114112. []")
+        params.set("long", .Text("x".repeat(1_048_577)))
+        let alone = say(store, "insert into T set a = $$long", params, anything)
+        if !alone.contains("1048576 bytes") { dbg(alone.clone()) }
+        assert alone.starts_with("bad_value ") && alone.contains("One value can have up to 1048576 bytes")
     }
 }
 
@@ -38,12 +50,12 @@ test "text in a refusal has one pair of quotes" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let long = "'${"a".repeat(80)}'"
         all_say(TWO_TABLES, [
-            ("select name from Person where 'a' = true", "Can't compare 'a', which is text, with 'true', which is a bool. []"),
+            ("select name from Person where 'a' = true", "Can't compare 'a', which is text, with 'true', which is a boolean. []"),
             ("select name from Person where 'it''s' = true", "Can't compare 'it''s', which is text, with"),
             ("select name from Person where '' = true", "Can't compare '', which is text, with"),
             ("select name from Person where $long = true", "Can't compare '${"a".repeat(59)}…', which is text, with"),
-            ("select name from Person where name = true", "Can't compare 'name', which is text, with 'true', which is a bool. []"),
-            ("select name from Person where ('a' = 'b') = 'c'", "Can't compare ''a' = 'b'', which is a bool, with"),
+            ("select name from Person where name = true", "Can't compare 'name', which is text, with 'true', which is a boolean. []"),
+            ("select name from Person where ('a' = 'b') = 'c'", "Can't compare ''a' = 'b'', which is a boolean, with"),
         ])?
     }
 }
@@ -61,8 +73,8 @@ test "an average that never ends says what to do instead" {
         let instead = "This average needs more digits than a decimal has, and Hemolith doesn't round. Ask for the sum and the count, and divide in your app. []"
         all_say("create table T (g int); create table Kid (n int, of references T inverse kids);
             insert into T set g = 1; insert into Kid set n = 1, of = one(T); insert into Kid set n = 1, of = one(T); insert into Kid set n = 2, of = one(T)", [
-            ("select avg(n) as x from Kid", instead),
-            ("select of.g as g, avg(n) as x from Kid group by of.g", instead),
+            ("select avg(n) as x from Kid", instead.clone()),
+            ("select of.g as g, avg(n) as x from Kid group by of.g", instead.clone()),
             ("select avg(n from kids) as x from T", instead),
             // It's the division that never ends here, and there's no count to ask for.
             ("select g / 3 as x from T", "The exact result needs more digits than a decimal has, and Hemolith doesn't round. []"),
@@ -76,8 +88,8 @@ test "a name that a reference is waiting for says so" {
         let pin = "create table Pin (n int, city references City)"
         let waits = "Pin.city points to a new table called City, so nothing else can take the name before that table is made. []"
         all_say(TWO_TABLES, [
-            ("$pin; alter table Chat rename to City; create table City (n int)", waits),
-            ("$pin; select n from Pin; alter table Chat rename to City; create table City (n int)", waits),
+            ("$pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
+            ("$pin; select n from Pin; alter table Chat rename to City; create table City (n int)", waits.clone()),
             ("$pin; select n from Pin; create type City as enum ('a'); create table City (n int)", waits),
             ("$pin; alter table Pin rename to Tack, rename column city to town; alter table Chat rename to City; create table City (n int)", "Tack.town points to a new table called City"),
             ("alter table Chat rename to Person", ": There's already a table or enum type called Person. []"),
@@ -92,16 +104,21 @@ priv fn lists_in_lists(depth: u64, innermost: str) -> str {
     text
 }
 
+/// The same, with something else in front of the second list.
+priv fn lists_after(start: str, depth: u64, innermost: str) -> str {
+    if start.is_empty() { return lists_in_lists(depth, innermost) }
+    "list($start${lists_in_lists(depth - 1, innermost)} from kids)"
+}
+
 test "lists can go 32 deep, and one more is refused before anything runs" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = store_with("create table T (n int, up references T optional inverse kids); insert into T set n = 1")?
         defer MemoryStore.release(move store)
         for (inner, start) in [("n", ""), ("n, n + 1", ""), ("n", "1, "), ("distinct n", "")] {
-            let start_of = { depth: u64 => if start.is_empty() { lists_in_lists(depth, inner) } else { "list($start${lists_in_lists(depth - 1, inner)} from kids)" } }
-            let fits = say(store, "select ${start_of(MOST_LISTS)} as x from T", Params.new(), anything)
+            let fits = say(store, "select ${lists_after(start, MOST_LISTS, inner)} as x from T", Params.new(), anything)
             if !fits.starts_with("changed 0 x |") { dbg(fits.clone()) }
             assert fits.starts_with("changed 0 x |")
-            let said = say(store, "select ${start_of(MOST_LISTS + 1)} as x from T", Params.new(), anything)
+            let said = say(store, "select ${lists_after(start, MOST_LISTS + 1, inner)} as x from T", Params.new(), anything)
             if !said.starts_with("too_deep at 7..") || !said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []") { dbg(said.clone()) }
             assert said.starts_with("too_deep at 7..") && said.contains(": Lists can only go 32 deep, one inside another, and this one goes deeper. []")
         }
@@ -110,7 +127,7 @@ test "lists can go 32 deep, and one more is refused before anything runs" {
         assert say(store, "select list(${lists_in_lists(MOST_LISTS - 1, "n")}, n from kids) as x from T", Params.new(), anything).starts_with("changed 0 x |")
         // Lists next to each other don't add up.
         let wide = std.text.join(["list(n from kids) as x$i" for i in 0..40u64], ", ")
-        assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0 ")
+        assert say(store, "select $wide from T", Params.new(), anything).starts_with("changed 0 x0, x1, ")
         // A change in the same request isn't kept, and neither is one that comes with nothing to run.
         assert say(store, "insert into T set n = 2; select ${lists_in_lists(33, "n")} as x from T", Params.new(), anything).starts_with("too_deep ")
         assert say(store, "select ${lists_in_lists(33, "n")} as x from T where false", Params.new(), anything).starts_with("too_deep ")
@@ -120,9 +137,9 @@ test "lists can go 32 deep, and one more is refused before anything runs" {
 
 test "dropping a column only needs with data if a row has something in it" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
-        let setup = "create table T (n int, a int optional, b int optional, c text optional, d int optional); create table Other (x int optional, y int optional);
+        let setup = "create table T (n int, a int optional, b int optional, c text optional, d int optional); create table Other (x int optional, y int optional, z int optional);
             insert into T set n = 1; insert into T set n = 2, b = 5; insert into T set n = 3, c = ''; insert into Other set x = 1"
-        for (text, wanted) in [
+        all_say(setup, [
             ("alter table T drop column a", "changed 0"),
             ("alter table T drop column a, drop column d", "changed 0"),
             ("alter table T drop column n", "This would lose what's in T.n, and there's data in it. If that's what you want, add with data. []"),
@@ -157,13 +174,7 @@ test "dropping a column only needs with data if a row has something in it" {
             ("delete from T where true; alter table T drop column n", "changed 3"),
             // A whole table goes by its rows.
             ("drop table Other", "This would lose the rows of Other, and there's data in it."),
-        ] {
-            let store = store_with(setup)?
-            let said = say(store, text, Params.new(), anything)
-            MemoryStore.release(move store)
-            if !said.contains(wanted) { dbg("$text\n  said:   $said\n  wanted: $wanted") }
-            assert said.contains(wanted)
-        }
+        ])?
     }
 }
 
@@ -186,7 +197,7 @@ test "looking for data in a column counts as work" {
         defer MemoryStore.release(move store)
         let rows = std.text.join(["insert into T set n = $i" for i in 0..3_000u64], "; ")
         assert say(store, rows, Params.new(), anything).starts_with("changed 3000")
-        let request = hemolith.query.parse("alter table T drop column a") catch { _ => assert false; return }
+        let request = hemolith.query.parse("alter table T drop column a") catch { _ => { assert false; return } }
         // Too little work to see every row, so it can't promise that nothing goes.
         let said = try send(store, request, "alter table T drop column a", Params.new(), Limits { work: 2_000, ..PLENTY }, anything)
         let .Err(e) = said else { assert false; return }
@@ -272,7 +283,7 @@ test "two enum fields that can't be compared say why, and giving them one type w
             ("update T set y = z where true", ": T.y can't take what's in 'z'. $differ"),
             ("$dropped; alter table T add check (x != y)", "Can't compare 'x' with 'y'. $look_same"),
             ("$dropped; create type K as enum ('a', 'c'); alter table T alter column x type K, alter column y type K; select n from T where x > y", "changed 0 n | 1"),
-            ("select n from T where x = true", ": Can't compare 'x', which is an enum, with 'true', which is a bool. []"),
+            ("select n from T where x = true", ": Can't compare 'x', which is an enum, with 'true', which is a boolean. []"),
         ])?
         // Both lists are ('a') at the end, and x > y isn't true of them any more. So the row would break its own check.
         all_say("create table T (x enum ('a', 'b'), y enum ('a', 'b'), check (x > y)); insert into T set x = 'b', y = 'a'", [

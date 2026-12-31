@@ -500,12 +500,15 @@ test "a login that may only do one thing with a table still knows that it's ther
 /// A login that can use every table but one. Nothing's hidden from one that can change the structure, so it can't.
 priv fn sees_all_but(table: u32, need: Need) -> bool { !(need.action is .Structure) && need.table != table }
 
-/// How a request with little work left ends, for every amount up to `most`.
-priv fn ends_by_work(store: MemoryStore, text: str, params: Params, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
+priv enum Scarce { Work, Memory }
+
+/// How a request ends with little work left, or with little memory, for every amount up to `most`.
+priv fn ends_by(store: MemoryStore, text: str, params: Params, scarce: Scarce, most: u64, may: Need -> bool) -> Vec<str> needs { std.sys.Clock, std.sys.Random } {
     let request = hemolith.query.parse(text) catch { e => return ["not read: ${e.message}"] }
     let ends: Vec<str> = []
-    for work in 0..most {
-        match (try send(store, request, text, params, Limits { work, ..PLENTY }, may)) {
+    for amount in 0..most {
+        let limits = if scarce is .Work { Limits { work: amount, ..PLENTY } } else { Limits { memory: amount, ..PLENTY } }
+        match (try send(store, request, text, params, limits, may)) {
             .Ok(done) => ends.push("changed ${done.changed} ${if done.answer is .Some(a) { answer_text(a) } else { "" }}"),
             .Err(e) => ends.push(error_text(e)),
         }
@@ -529,8 +532,8 @@ test "a guess at a hidden row's ID takes the same work, right or wrong" {
         for before in ["", "update Person set name = name where name = 'p7'; ", "update Shop set size = 2 where true; "] {
             for ask in ["select name from Person where badge = $$guess", "select count(Person where badge = $$guess) as n from Shop", "select exists(Person as p where p.badge = $$guess and p.name = 'p3') as x from Shop"] {
                 let text = "$before$ask"
-                let right = ends_by_work(store, text, there, 150, { need => sees_all_but(payroll, need) })
-                let wrong = ends_by_work(store, text, not_there, 150, { need => sees_all_but(payroll, need) })
+                let right = ends_by(store, text, there, .Work, 150, { need => sees_all_but(payroll, need) })
+                let wrong = ends_by(store, text, not_there, .Work, 150, { need => sees_all_but(payroll, need) })
                 for work in 0..right.len() {
                     if right[work] != wrong[work] { dbg("$text with $work: ${right[work]}, not ${wrong[work]}") }
                     assert right[work] == wrong[work]
@@ -650,5 +653,59 @@ test "how much a delete counts says nothing about hidden tables" {
         assert effort_of_delete(secret, ["S1", "S2", "S3"])? == plain
         // The same tables do count for someone who can see them.
         assert effort_of_delete(secret, [])? > plain
+    }
+}
+
+/// Checks that a request ends the same way in both databases, at every limit up to `most`. The lowest has to refuse it
+/// and the highest has to let it through, so the edge is somewhere in between.
+priv fn same_at_every_limit(a: MemoryStore, b: MemoryStore, text: str, scarce: Scarce, most: u64, last: str, may: Need -> bool) needs { std.sys.Clock, std.sys.Random } {
+    let params = Params.new()
+    let (one, other) = (ends_by(a, text, params, scarce, most, may), ends_by(b, text, params, scarce, most, may))
+    for i in 0..one.len() {
+        if one[i] != other[i] { dbg("$text with $i: ${one[i]}, not ${other[i]}") }
+        assert one[i] == other[i]
+    }
+    if !one[0].contains("_limit") || !one[one.len() - 1].starts_with(last) { dbg("$text: ${one[0]}, then ${one[one.len() - 1]}") }
+    assert one[0].contains("_limit") && one[one.len() - 1].starts_with(last)
+}
+
+/// An answer comes with the names of the tables in it. A hidden one's isn't there, and neither is its length: with the
+/// memory limit just at the edge, that would be the difference between an answer and a refusal.
+test "a hidden table's name doesn't change how much memory a request takes" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table Pay (n int); create table Shop (size int);
+            create table Person (name text, badge references Pay optional, spot references Pay | Shop optional, shop references Shop optional inverse staff);
+            insert into Shop set size = 1; insert into Pay set n = 1;
+            insert into Person set name = 'Ann', badge = one(Pay where n = 1), spot = one(Pay where n = 1), shop = one(Shop where size = 1);
+            insert into Person set name = 'Bo', spot = one(Shop where size = 1)"
+        let long_name = "PayAndEverythingElseThatIsASecret"
+        let short = store_with(setup)?
+        defer MemoryStore.release(move short)
+        let long = store_with(setup.replace("Pay", long_name))?
+        defer MemoryStore.release(move long)
+        let hidden = number_of_table(short.schema(), "Pay")
+        assert number_of_table(long.schema(), long_name) == hidden
+        for text in [
+            "select badge from Person",
+            "select name, badge, spot from Person order by name",
+            "select list(badge, spot from staff) as x from Shop",
+            "update Person set name = name where true; select spot from Person",
+        ] {
+            same_at_every_limit(short, long, text, .Memory, 1_200, "changed", { need => sees_all_but(hidden, need) })
+            same_at_every_limit(short, long, text, .Work, 40, "changed", { need => sees_all_but(hidden, need) })
+        }
+    }
+}
+
+test "how long a row is that a login can't read doesn't change what it takes to drop a column" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let setup = "create table T (n int, a text optional, b int optional)"
+        let short = store_with("$setup; insert into T set n = 1, a = 'x'")?
+        defer MemoryStore.release(move short)
+        let long = store_with("$setup; insert into T set n = 1, a = '${"x".repeat(300)}'")?
+        defer MemoryStore.release(move long)
+        for text in ["alter table T drop column a", "alter table T drop column b", "drop table T"] {
+            same_at_every_limit(short, long, text, .Memory, 600, "loses_data", { need => !(need.action is .Read) })
+        }
     }
 }
