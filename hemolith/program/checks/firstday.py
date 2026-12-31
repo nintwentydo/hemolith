@@ -134,7 +134,7 @@ def denied(program, base):
                             need(time.monotonic() < until, f"{what}: the log doesn't name it. It says: {server.log()[-500:]}")
                             time.sleep(0.02)
                         c.close()
-                        need(server.stop() == 0, f"{what}: it didn't stop cleanly")
+                        need((code := server.stop()) == 0, f"{what}: it didn't stop cleanly, but with {code}. It says: {server.log()[-500:]}")
                     else:
                         says(what, ran(program, "serve", server.data, "port=0", "cache_mb=8"), "Permission denied", path)
                 finally:
