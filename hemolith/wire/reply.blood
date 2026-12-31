@@ -59,7 +59,8 @@ pub fn AnswerWriter.send_again(mut w: AnswerWriter, saved: [u8]) fails { Error }
             _ => fail damaged(),
         }
     }
-    w.out.clear()
+    // No bigger than it has to be. The server can't refuse this for want of memory, because the write is saved.
+    w.out = std.bytes.Bytes.with_capacity(reply.len())
     w.out.push_bytes(reply)
     w.open.clear()
     w.stage = .Ended

@@ -130,6 +130,53 @@ test "a row can't grow without end" {
     assert outcome(w.ready()) == "refused: row_too_big"
 }
 
+/// Adds a row with one text of `bytes` bytes.
+priv fn long_row(mut w: AnswerWriter, bytes: u64) fails { Error } {
+    w.begin_row()?
+    w.text(std.text.repeat("x", bytes))?
+    w.end_row()?
+}
+
+test "a long row's memory goes back once it's sent or dropped, and what comes after it is right" {
+    let w = AnswerWriter.new()
+    w.columns([column("a", "text")])?
+    long_row(mut w, 3_000_000)?
+    assert w.memory() >= 3_000_000
+    // The row that isn't finished stays, and so does its place.
+    w.begin_row()?
+    w.text("half")?
+    let all = w.ready().to_vec()
+    w.clear_ready()
+    assert w.memory() < 1_000
+    w.end_row()?
+    all.push_bytes(w.ready())
+    w.clear_ready()
+    // Whatever is dropped can be finished, ended or neither.
+    for how in 0u64..3 {
+        let rest = w.clone()
+        let text = all.clone()
+        long_row(mut rest, 3_000_000)?
+        if how == 1 { rest.finish()? }
+        if how == 2 { rest.begin_row()? }
+        rest.drop_rest()
+        assert rest.memory() == 0
+        rest.finish_with_error(Error.new(.Busy, "no_room", "No."))
+        text.push_bytes(rest.ready())
+        assert outcome(text) == "refused: no_room"
+        assert (text.to_str() ?? "").ends_with(r#"["half"]],"error":{"code":"no_room","message":"No.","settled":false,"maybe_done":false}}"#)
+    }
+    // An error that takes the place of a long answer doesn't keep its memory, and neither does a saved reply.
+    let early = AnswerWriter.new()
+    early.columns([column("a", "text")])?
+    long_row(mut early, 3_000_000)?
+    let again = early.clone()
+    early.finish_with_error(Error.new(.Busy, "no_room", "No."))
+    assert early.memory() < 1_000
+    let saved = Error.new(.Conflict, "clash", "No.").to_saved()?
+    again.send_again(saved.view_of())?
+    assert again.memory() < 1_000 && outcome(again.ready()) == "refused: clash"
+}
+
 test "values take no memory of their own" {
     let w = AnswerWriter.new()
     let id = std.Uuid { hi: 1, lo: 2 }

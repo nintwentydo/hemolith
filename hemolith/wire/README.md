@@ -167,6 +167,8 @@ Skip any field you don't know, because a newer server can add some.
 
 With a `write_id` the whole answer is always held until the write is saved.
 
+**Read answers as soon as they come.** One that you haven't read takes memory that all clients share. If too much of it is taken, a request that's writing an answer over 1 MB gets `answers_busy`. A write never gets that once it's saved.
+
 ## An error
 
 ```sh
@@ -438,6 +440,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 422 | `too_many_parameters` | It has more than 10,000 parameters. | fix it |
 | 422 | `too_many_listed` | `roles` or `permissions` has more than 1,000 in it. | fix it |
 | 422 | `row_too_big` | One row of the answer is over 8 MB. | fix it |
+| 422 | `answer_too_big` | The part of the answer that has to go out at once takes more memory than there is for all answers. Select less in each row. | fix it |
 | 422 | `reply_too_big` | The answer to a write with a `write_id` is over 1 MB. | fix it |
 | 431 | `head_too_big` | The headers are over 16 KB, or there are more than 64. | fix it |
 | 500 | `damaged_reply` | The write came before, but its saved answer is damaged. | look first |
@@ -448,6 +451,7 @@ These come from the server itself and from reading the request, and a few are sh
 | 503 | `too_many_bodies` | There's no room to read another request yet. | soon |
 | 503 | `structure_busy` | Another `/structure` request is running. | soon |
 | 503 | `memory_busy` | Other requests are using too much of the memory. | soon |
+| 503 | `answers_busy` | Answers that other clients haven't read yet are using too much of the memory. | soon |
 | 503 | `too_busy` | Too many requests are running. | soon |
 | 503 | `management_busy` | Other changes to users, roles or databases took too long. | soon |
 | 503 | `structure_changed` | The structure kept changing while the request was starting. | soon |
