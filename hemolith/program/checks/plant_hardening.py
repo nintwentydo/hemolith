@@ -25,6 +25,7 @@ from real import WORKSPACE, build
 from ending import end_all  # After real.py, which says where that is.
 
 LONG = ("long.py", "--seconds", "40", "--rounds", "12", "--kills", "0", "--clients", "8", "--seed", "1")
+ENDINGS = ("long.py", "--seconds", "20", "--rounds", "9", "--kills", "4", "--clients", "8", "--seed", "1")
 
 
 def hanging(only):
@@ -42,6 +43,15 @@ def firstday(only):
 # What goes wrong, then each file with the code as it is and the broken version, the check, and the words that it has to say about it.
 MISTAKES = [
     ("nothing: a long run", [], LONG, None),
+    ("nothing: four endings, and an export after the last", [], ENDINGS, None),
+    ("a distance leaves out the last number",
+     [("hemolith/run/searching.blood", "for i in 0..n { numbers.push(std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4))) }",
+       "for i in 0..n { numbers.push(if i + 1 < n { std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) } else { 0.0 }) }")], LONG, "finder: the nearest to"),
+    ("a change that goes through every row passes one over",
+     [("hemolith/tables/rebuild.blood", "                    one_row(s, new, job, number, bytes, mut finds, mut bench, cutoff)?\n",
+       "                    if number != 98 { one_row(s, new, job, number, bytes, mut finds, mut bench, cutoff)? }\n")], LONG, "builder: "),
+    ("a loaded database doesn't know that a write is from before the export",
+     [("hemolith/export/load.blood", "floor: .Some(floor_in(m)?) }", "floor: .None }")], ENDINGS, "a write from before the export got done"),
     ("nothing: a disk that hangs", [], hanging(""), None),
     ("nothing: a start while a disk hangs", [], starting("st"), None),
     ("each write of the log to a pipe leaves a file open",
@@ -53,7 +63,9 @@ MISTAKES = [
      [("hemolith/store/session.blood", "if state.number != v.state.number { v.gone.push(state.number) }", "if false { v.gone.push(state.number) }")], LONG, "too big: data files"),
     ("nobody tidies up the log",
      [("hemolith/store/tidy.blood", "    while tidied < MOST_TIDIES && s.is_due(log) { s.tidy()?; tidied += 1 }\n", ""),
-      ("hemolith/store/tidy.blood", "    if !s.has_to_tidy(log) { return }\n", "    if !s.has_to_tidy(log) || true { return }\n")],
+      ("hemolith/store/tidy.blood", "    if !s.has_to_tidy(log) { return }\n", "    if !s.has_to_tidy(log) || true { return }\n"),
+      # A change to the structure does it too, and the run makes one all the time.
+      ("hemolith/tables/finish.blood", "    if is_slow { m.s.inner.tidy() ?? {} }\n", "")],
      LONG, "too big: log files"),
     ("a removed database's files stay",
      [("hemolith/engine/keep.blood", "        if left.is_none() { if e.listed(number) is .Some(d) { left = delete_folder(e.database_folder(number), d)? } }\n", "")], LONG, " and the folders of "),
