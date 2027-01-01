@@ -10,10 +10,13 @@ priv const TURNS: u64 = 16
 priv const COUNT: [u8; 1] = [110]
 priv const COPIED: [u8; 1] = [99]
 
+/// Every database that this makes has the same one, because nothing here mixes them.
+priv const ITS_ID: std.Uuid = std.Uuid { hi: 0x0192_f3a4_b5c6_7d7e, lo: 0x8f90_a1b2_c3d4_e5f6 }
+
 /// Small enough that memory fills up and tidy-ups come often.
 priv fn cramped(callers: u64) -> hemolith.store.Options {
     hemolith.store.Options {
-        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, allow_unproven_disk: true, write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
+        cache_bytes: 90_000 * (callers + 5) + 2_000_000, sessions: callers + 4, allow_unproven_disk: true, id: .Some(ITS_ID), write_bytes: 1_048_576, step: 1_048_576, kept_back: 262_144, log_limit: 1_048_576,
         log: hemolith.log.Options { first_size: 262_144, step: 262_144, kept_back: 65_536, pending_limit: 4_194_304 },
     }
 }

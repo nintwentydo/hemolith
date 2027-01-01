@@ -80,8 +80,9 @@ class DataFile:
     def __init__(self, path):
         self.raw = open(path, 'rb').read()
         self.used = set()
-        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 2, PAGE), 'the file starts wrong'
+        assert self.raw[:8] == b'Hemolith' and self.raw[8:16] == struct.pack('<II', 3, PAGE), 'the file starts wrong'
         assert struct.unpack_from('<I', self.raw, 40)[0] == zlib.crc32(self.raw[:40]), 'the header is damaged'
+        self.id = self.raw[16:32]
         self.slots, self.gap = struct.unpack_from('<II', self.raw, 32)
         assert self.slots < PLACES
 
@@ -104,9 +105,9 @@ class DataFile:
             magic, place, generation, number, pages = struct.unpack_from('<IIQQQ', b)
             assert magic == 0x31526D48 and place == slot, 'a root is in the wrong slot'
             size = struct.unpack_from('<H', b, 66)[0]
-            version, log_generation, log_number, log0, log1, reached = struct.unpack('<IQQQQQ', b[68:68 + size])
-            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), sizes=(log0, log1), reached=reached)
-            assert version == 2
+            version, log_generation, log_number, opening, log0, log1, reached = struct.unpack('<IQQQQQQ', b[68:68 + size])
+            root = dict(generation=generation, number=number, pages=pages, names=b[32:49], map=b[49:66], log=(log_generation, log_number), opening=opening, sizes=(log0, log1), reached=reached)
+            assert version == 3
             # Two copies of the same root say the same.
             assert best is None or generation != best['generation'] or root == best, 'two copies of a root are different'
             if best is None or generation > best['generation']:
@@ -191,7 +192,7 @@ def read_database(folder):
     generation, number = root['log']
     records, blocks = [], 0
     for g in (generation, generation + 1):
-        raw, more, befores = log_kill.read_generation(folder, g, number, generation)
+        raw, more, befores = log_kill.read_generation(folder, data.id, g, number, generation, root['opening'])
         assert g == generation or all(before <= blocks for before in befores), 'blocks are missing from the generation before'
         blocks += more
         at = 0

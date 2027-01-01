@@ -14,8 +14,8 @@
 // again gives the same bytes.
 namespace hemolith.schema
 
-/// Version 1 had no vectors and no text indexes.
-priv const FORMAT: u8 = 2
+/// Version 1 had no vectors and no text indexes. If this goes up, [[hemolith.pages.FORMAT]] has to go up too.
+pub const FORMAT: u8 = 2
 
 /// Why bytes couldn't be read as a schema.
 pub enum LoadError {

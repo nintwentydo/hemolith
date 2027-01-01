@@ -16,6 +16,14 @@ test "odd: only one can open it at a time" {
     }
 }
 
+test "odd: a database can't be made without an ID" {
+    provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
+        assert (try create("/db", Options { id: .None, ..small() })) == .Err(Error.NoId)
+        assert !Drive.exists("/db/lock") && !Drive.exists("/db/data")
+        create("/db", small())?
+    }
+}
+
 test "odd: what isn't there can't be opened" {
     provide { std.sys.MemFs, DriveState, DiskFs, DiskItself } {
         match (try open<Error>("/db", small(), again)) { .Ok(db) => { db.close(); assert false }, .Err(e) => assert e == Error.NotThere }
@@ -47,6 +55,8 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
                 Drive.set_faults(Faults { power: at })
                 let made = (try create("/db", small())).is_ok()
                 if made { finished += 1 }
+                // Whoever tries again makes another database. What's left of the first one mustn't look like somebody else's log to it.
+                let next = Options { id: .Some(THEIRS), ..small() }
                 if seed % 2 == 0 { Drive.cut(seed * 40 + at) } else { Drive.set_faults(Faults {}); Drive.all_let_go() }
                 let opened = try open<Error>("/db", small(), again)
                 match move opened {
@@ -57,12 +67,18 @@ test "odd: a crash while it's being made leaves nothing, or all of it" (seed: u6
                         // has to delete it.
                         let left = if Drive.exists("/db/data.new") { Drive.bytes(Drive.find("data.new"), false) } else { Vec.new<u8>() }
                         if (left.get(0) ?? 0) != 'H' && left.any({ b => b == NONSENSE }) {
-                            assert (try create("/db", small())) == .Err(Error.AlreadyThere)
+                            assert (try create("/db", next)) == .Err(Error.AlreadyThere)
                             std.sys.Fs.remove("/db/data.new")?
                         }
-                        create("/db", small())?
-                        let db = open<Error>("/db", small(), again)?
-                        db.close()
+                        create("/db", next)?
+                        for i in 0u64..2 {
+                            let db = open<Error>("/db", next, again)?
+                            defer db.close()
+                            let s = db.open_session()?
+                            defer s.close()
+                            assert (value_of(s, 1, "a")? is .Some(_)) == (i > 0)
+                            save(s, 1, "a", "b")?
+                        }
                     },
                 }
             }
@@ -366,7 +382,7 @@ priv fn all_files(folder: str) -> Vec<Vec<u8>> needs { std.sys.Fs } fails { std.
 
 test "odd: a data file from another database is refused before anything is changed" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
-        let ids = [std.Uuid { hi: 0x0102_0304_0506_0708, lo: 0x090a_0b0c_0d0e_0f10 }, std.Uuid { hi: 0x0102_0304_0506_0708, lo: 0x090a_0b0c_0d0e_0f11 }]
+        let ids = [OURS, THEIRS]
         for i in 0u64..2 {
             let own = Options { id: .Some(ids[i]), ..small() }
             create("/$i", own)?
@@ -387,7 +403,7 @@ test "odd: a data file from another database is refused before anything is chang
         for _ in 0u64..2 { assert refused(try open<Error>("/0", own, again)) == .Some(Error.WrongDataFile) }
         assert all_files("/0")? == before
         std.sys.Fs.write("/0/data", right)?
-        for options in [own, small()] {
+        for options in [own, Options { id: .None, ..small() }] {
             let db = open<Error>("/0", options, again)?
             defer db.close()
             assert db.id() == ids[0]
@@ -395,6 +411,72 @@ test "odd: a data file from another database is refused before anything is chang
             defer s.close()
             assert value_of(s, 1, "who")? == .Some("0")
         }
+    }
+}
+
+test "odd: a log from another database is refused before anything is changed" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        // The second one has done the same as the first, so nothing but the ID can tell their logs apart. Each has saves in both files.
+        for i in 0u64..2 {
+            let own = Options { id: .Some([OURS, THEIRS][i]), ..small() }
+            create("/$i", own)?
+            let db = open<Error>("/$i", own, again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            save(s, 1, "who", "$i")?
+            s.tidy()?
+            save(s, 1, "and", "$i")?
+        }
+        let mine = all_files("/0")?
+        let theirs = all_files("/1")?
+        for which in 1u64..4 {
+            for i in 0u64..2 { if which >> i & 1 == 1 { std.sys.Fs.write("/0/log$i", theirs[1 + i].clone())? } }
+            let before = all_files("/0")?
+            // Without an ID in the options as well, because the data file says which database it is.
+            for options in [small(), small(), Options { id: .None, ..small() }] {
+                let .Some(e) = refused(try open<Error>("/0", options, again)) else { assert false; return }
+                assert e is .Log { error: .OtherDatabase { file, database } } && which >> file & 1 == 1 && database == THEIRS
+                assert e.code() == "log_other_database" && "$e".contains("01020304-0506-0708-090a-0b0c0d0e0f11") && "$e".contains("Put back the one that was here")
+                assert all_files("/0")? == before
+            }
+            for i in 0u64..2 { std.sys.Fs.write("/0/log$i", mine[1 + i].clone())? }
+        }
+        let db = open<Error>("/0", small(), again)?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        assert value_of(s, 1, "who")? == .Some("0") && value_of(s, 1, "and")? == .Some("0")
+    }
+}
+
+/// The log's files are full of zeros until somebody opens the database, so only the data file beside them says whose they are.
+test "odd: a log says whose it is as soon as anything is in it" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        create("/db", small())?
+        for name in ["log0", "log1"] { for id in [OURS, THEIRS] { assert is_likely_own("/db", name, id)? } }
+        {
+            let db = open<Error>("/db", small(), again)?
+            defer db.close()
+            let s = db.open_session()?
+            defer s.close()
+            // A tidy-up with nothing to move wouldn't go on to the other file.
+            save(s, 1, "a", "a")?
+            s.tidy()?
+            save(s, 1, "a", "b")?
+        }
+        for name in ["log0", "log1", "data"] { assert is_likely_own("/db", name, OURS)? && !is_likely_own("/db", name, THEIRS)? }
+    }
+}
+
+/// An older or newer program has to stop at the first page of the data file, and never halfway. So whoever is here because they changed how
+/// a root or a block of the log is saved: give `hemolith.pages.FORMAT` the next number too, and then change this.
+test "odd: how the root and the log are saved goes with the data file's format" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain } {
+        create("/db", small())?
+        open<Error>("/db", small(), again)?.close()
+        let block = std.sys.Fs.read("/db/log1")?
+        assert (hemolith.pages.FORMAT, EXTRA, std.bytes.load_u16_le(block, 8)) == (3, 3, 2)
     }
 }
 

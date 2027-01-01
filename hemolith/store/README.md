@@ -14,8 +14,8 @@ It puts three packages together: [pages](../pages) has the trees, [cache](../cac
 
 ## How to use it
 
-1. `create(folder, options)` once. It refuses on a file system where Hemolith hasn't been tested. See [Which file systems](#which-file-systems).
-2. `open(folder, options, apply)`. After a crash, `apply` gets each saved record that isn't in the data file yet, oldest first, and has to make the same changes again. Only one program can have a database open.
+1. `create(folder, options)` once, with an ID of its own in `options.id`. It refuses on a file system where Hemolith hasn't been tested. See [Which file systems](#which-file-systems).
+2. `open(folder, options, apply)`. After a crash, `apply` gets each saved record that isn't in the data file yet, oldest first, and has to make the same changes again. Only one program can have a database open. Give `options.log.opening` a new random number each time.
 3. **Give each thread its own `Session`.** Close it when the thread is done. Every session has to be closed before the database can be, and Blood won't compile code that forgets.
 4. **Call `Session.upkeep` about ten times a second, from a thread and session of its own.** It does the tidy-ups, and leaves a note in the log that everything so far is safe. Without that note, damage to just the last save looks like a power cut. About once a second it also lets writes try a disk that was full again. When there's nothing new to say, it writes nothing.
 5. To read, take a `Snapshot` with `read`, look at its trees, and close it. While it's open the data file keeps every page it might need, so the file can grow.
@@ -100,6 +100,7 @@ Opening makes each change in the log again in a write of its own, as it was the 
 | A structure change leaves a mark in the log | It isn't in the log itself, so an older root would bring the database back without it. If both copies of its root are damaged, the mark makes opening refuse |
 | The root has the sizes of both log files | The log can't tell when the end of a file is missing |
 | The root has the number of a save that was certainly on the disk: the first after each tidy-up, and the last when the database is closed | If a log file has been wiped, what's left looks just like a new one. This way, opening knows that something's gone |
+| Each opening has a random number, in the root and in every block of the log | Two copies of a database have the same ID, and their logs can fit each other. This way, opening knows that they're mixed up. Whoever opens a store has to give it, in `options.log.opening` |
 | A load makes sure of its room before it takes any, and nobody else can count on that room | A tidy-up that's running needs a few pages as well, and two loads in one write mustn't share the last ones |
 
 ### Which slot a root goes in
@@ -154,6 +155,10 @@ Locks are always taken in this order: the write's turn, the data file's turn, fl
 | `write_too_large` | Split the write, or raise `write_bytes` |
 | `unproven_disk` | Use a folder on ext4 or XFS, or set `allow_unproven_disk`. Only `create` says this |
 | `wrong_data_file` | Somebody copied `data` here from another database. Put the right one back. Nothing has been changed. The store only knows this if `Options.id` says which database it should be |
+| `log_other_database` | Somebody copied `log0` or `log1` here from another database. Put the right one back, or a backup of the whole folder. Nothing has been changed |
+| `log_other_copy` | `data` and one of the log's files are from two copies of this database, or from different times. Put back the ones that belong together, or a backup of the whole folder. Nothing has been changed |
+| `other_format_version` | Another version of Hemolith made this database. [Export it with that version](../../docs/server.md#move-to-a-newer-version), and load the export into this one. Nothing has been changed |
+| `log_other_version` | Only `log0` or `log1` is from another version. Put the right one back, or a backup of the whole folder. Nothing has been changed |
 | `log_damaged` or `bad_root` | Try once more, in case the disk couldn't read something just then. If it stays, restore a backup. Opening would mean losing saves without saying so |
 | `not_enough_memory` | `cache_bytes` is more than the computer or container has |
 
@@ -198,6 +203,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 | `roots:` | Choose the next slot for all 371,293 ways that five can be, and write down everything that the store does to its files on a disk where a lot goes wrong. `roots.py` goes through both |
 | `full:` | Fill the disk at 96 different sizes. Reads and deletes have to carry on, and so does everything else once there's room. Whatever fitted has to open again too |
 | `damage:` | Damage every page and every block of the log, cut the log's files short, and make slots that can't be read or written |
+| `copies:` | Mix up the files of two copies of a database that went their own ways. It has to refuse, or have exactly what one of them saved |
 | `disks:` | Make and open a database on other file systems |
 | `wiped:` | Fill one or both of the log's files with zeros or rubbish, all of it or from any block on |
 | `memory:` | The memory that goes from one write to the next: how much of it there is, that a write that fails leaves nothing behind, and that the files are the same whatever was in it. The tests with made-up days and crowds put rubbish in it before every write |
@@ -211,5 +217,7 @@ python3 hemolith/store/checks/kill.py ./store_check 1600 FOLDER...  # kills a re
 
 - No test has cut the power to a real computer. The tests use a pretend disk that keeps any mix of unflushed 512-byte pieces.
 - **If the program is killed, and then the log is wiped from some save right to its end, that looks just like a power cut.** Opening doesn't notice that those saves are gone. The note that `upkeep` leaves doesn't help, because it goes too. It does help when only the last save is damaged and the rest is left. After a clean stop, opening notices both. Closing this gap would take one more flush of the data file each time things go quiet.
-- **`log0` and `log1` don't say which database they're from.** If somebody copies those from another one, opening may not notice, and then the changes in them go into the wrong database. So copy the whole folder or nothing.
+- **The same goes for an older copy of only `log0` and `log1`,** if the program was killed, and the copy is from after the last tidy-up and the last opening. An older one is noticed, and so is any after a clean stop. So copy the whole folder or nothing.
+- **It can't tell if `data` itself is pieced together from two copies,** as when somebody copies it while a server uses it. Each page says whether it's damaged, and not which copy it's from.
+- **Nor can it tell the logs of two copies apart if a whole computer was copied while the server ran,** memory and all, as a virtual machine can be. Both have the same numbers for their openings until each server has started again.
 - The data file never gets shorter.

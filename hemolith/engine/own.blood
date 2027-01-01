@@ -32,8 +32,11 @@ priv fn lock_folder(folder: str) -> std.os.Fd needs { std.sys.Fs } fails { Error
 }
 
 /// Makes the small database if it isn't there, and the folder too. It holds nothing at first.
-priv fn make_own(folder: str, options: Options) needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
-    let made = try hemolith.store.create(own_folder(folder), own_options(options))
+///
+/// It has an ID like every other database, so its log can't be taken for another server's. That would change who can log in.
+priv fn make_own(folder: str, options: Options) needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
+    let id = std.Uuid.v4() catch { _ => fail Error.NotMade { why: .NoRandomness } }
+    let made = try hemolith.store.create(own_folder(folder), hemolith.store.Options { id: .Some(id), ..own_options(options) })
     // If there's no database, a file of someone else's is in the way.
     if made is .Err(e) { if e != hemolith.store.Error.AlreadyThere || !is_there("${own_folder(folder)}/data")? { fail own_error(e) } }
     // `create` flushes what's inside its folder. This makes sure that the folder itself is still there after a power cut.
@@ -81,16 +84,19 @@ priv fn parent_of(folder: str) -> str {
 }
 
 /// Opens the small database for the first time. `saves` is for [[FailedSaves]].
-fn open_first(folder: str, options: Options, saves: Saves) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+fn open_first(folder: str, options: Options, opening: u64, saves: Saves) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
     provide { FailedSaves(saves) } {
         // `set_up` can have failed just before it did this, and then nobody would know what a power cut could take.
         keep_folder(folder)?
-        open_own(folder, options)?
+        open_own(folder, options, opening)?
     }
 }
 
-priv fn open_own(folder: str, options: Options) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
-    let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own_options(options)) { mut w, s, r => put_again(mut w, s, r.bytes)? }
+/// `opening` is from [[Engine.new_opening]].
+priv fn open_own(folder: str, options: Options, opening: u64) -> Own needs { std.sys.Fs, hemolith.direct.Disk } fails { Error } {
+    let own = own_options(options)
+    own.log.opening = .Some(opening)
+    let opened = try hemolith.store.open<hemolith.store.Error>(own_folder(folder), own) { mut w, s, r => put_again(mut w, s, r.bytes)? }
     match move opened {
         .Ok(store) => Own { store: move store },
         .Err(e) => fail own_error(e),

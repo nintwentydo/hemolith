@@ -72,7 +72,9 @@ fn read_schema(b: [u8]) -> hemolith.schema.Schema fails { hemolith.run.ReadError
 
 priv fn schema_fault(e: hemolith.schema.LoadError) -> hemolith.run.ReadError {
     match e {
-        .OtherFormat(found) => fault("other_schema_format", found.to_u64()),
+        .OtherFormat(found) => hemolith.run.ReadError {
+            code: "other_schema_format", at: found.to_u64(), detail: hemolith.pages.other_format("this database's structure", found.to_u32(), hemolith.schema.FORMAT.to_u32()),
+        },
         .Damaged { at } => fault("damaged_schema", at),
         // Why isn't said, because the message can name tables and this can reach whoever sent a request.
         .Refused(_) => fault("damaged_schema", 0),
@@ -128,7 +130,7 @@ priv fn known_in(get: ([u8], mut Vec<u8>) -> Result<bool, hemolith.pages.Error>)
     if !found { fail store_error(hemolith.store.Error.NotThere) }
     if b.len() != 4 { fail read_error(bad_meta(0)) }
     let format = std.bytes.load_u32_be(b, 0)
-    if format != FORMAT { fail Error.OtherFormat { found: format } }
+    if format != FORMAT { fail Error.OtherFormat { it: "what this database says about itself", found: format, reads: FORMAT } }
     let has_id = got(get(b"database", mut b)) catch { e => fail read_error(e) }
     if !has_id || b.len() != 16 { fail read_error(bad_meta(4)) }
     let id = id_at(b, 0)

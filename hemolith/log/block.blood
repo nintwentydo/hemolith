@@ -4,12 +4,12 @@
 namespace hemolith.log
 
 priv const BLOCK: u64 = 4096
-priv const HEADER: u64 = 64
+priv const HEADER: u64 = 88
 /// How many bytes of records fit in one block.
 priv const ROOM: u64 = BLOCK - HEADER
 /// "HMLG" when the bytes are read in order.
 pub const MAGIC: u32 = 0x474c_4d48
-priv const VERSION: u16 = 1
+priv const VERSION: u16 = 2
 
 @derive(Copy, Eq)
 priv enum Kind { Records, Note, Unknown }
@@ -30,6 +30,10 @@ priv struct Header {
     priv base: u64,
     /// The newest generation whose root the caller has said is safe.
     priv root: u64,
+    /// The database that the log belongs to.
+    priv database: std.Uuid,
+    /// The number of the opening that wrote it.
+    priv opening: u64,
 }
 
 @derive(Copy)
@@ -62,6 +66,10 @@ priv fn build_blocks(first: Header, records: [u8]) -> std.bytes.Bytes {
         out.push_u64_le(first.previous_blocks)
         out.push_u64_le(first.base)
         out.push_u64_le(first.root)
+        // In the order that people write it in, as in the data file.
+        out.push_u64_be(first.database.hi)
+        out.push_u64_be(first.database.lo)
+        out.push_u64_le(first.opening)
         out.push_bytes(part)
         out.resize(start + BLOCK, 0)
         let sum = std.hash.crc32(out.view_range(start + 4, start + BLOCK))
@@ -69,6 +77,11 @@ priv fn build_blocks(first: Header, records: [u8]) -> std.bytes.Bytes {
     }
     out
 }
+
+/// Whether these bytes start as a block of this database's log does. It doesn't mind if the rest is damaged.
+pub fn is_from(database: std.Uuid, b: [u8]) -> bool { b.len >= HEADER && std.bytes.load_u32_le(b, 4) == MAGIC && database_of(b) == database }
+
+priv fn database_of(block: [u8]) -> std.Uuid { std.Uuid { hi: std.bytes.load_u64_be(block, 64), lo: std.bytes.load_u64_be(block, 72) } }
 
 /// Reads the header of one whole block, with any bytes at all in it. Whether what it says fits its place is for the caller to check.
 priv fn read_block(block: [u8]) -> Block {
@@ -86,5 +99,7 @@ priv fn read_block(block: [u8]) -> Block {
         previous_blocks: std.bytes.load_u64_le(block, 40),
         base: std.bytes.load_u64_le(block, 48),
         root: std.bytes.load_u64_le(block, 56),
+        database: database_of(block),
+        opening: std.bytes.load_u64_le(block, 80),
     } }
 }

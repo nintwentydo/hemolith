@@ -7,7 +7,7 @@ priv const ROOMY: u64 = 67_108_864
 priv fn fresh_log(folder: str, size: u64) -> hemolith.log.Log needs { std.sys.Fs } fails { std.sys.IoError, hemolith.log.Error, Broken } {
     let options = hemolith.log.Options { first_size: size }
     hemolith.log.create(folder, options) { m => write_root(folder, Root { turn: 1, mark: m, digest: 0 })? }?
-    let o = hemolith.log.open(folder, read_root(folder)?.mark, options)?
+    let o = hemolith.log.open(folder, DATABASE, read_root(folder)?.mark, options)?
     read_all(mut o) ?? {}
     o.start() { m => write_root(folder, Root { turn: 2, mark: m, digest: 0 })? }?
 }
@@ -87,7 +87,7 @@ priv fn fill(folder: str, bytes: u64, size: u64) needs { std.sys.Fs } fails { st
 priv fn time_reading(folder: str) needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError, hemolith.log.Error, Broken } {
     let mark = read_root(folder)?.mark
     let start = std.sys.Clock.now()
-    let o = hemolith.log.open(folder, mark, hemolith.log.Options {})?
+    let o = hemolith.log.open(folder, DATABASE, mark, hemolith.log.Options {})?
     defer o.close()
     let opened = std.sys.Clock.now()
     let count: u64 = 0

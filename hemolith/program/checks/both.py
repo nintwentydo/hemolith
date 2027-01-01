@@ -28,8 +28,8 @@ After each, this is what has to be true:
   - A write with `maybe_done` is there once or not at all, and sending it again with its ID settles it. That mark is only for when nobody
     can know. A full disk refuses before anything reaches the log, so there it's always wrong. Every other write with an ID is sent again later,
     and has to get its first answer without changing anything.
-  - No folder of a database is without its data file. After a lie, one that was being made or removed can be left with only its logs, or with a
-    data file that has lost its start, if the server says so in its log.
+  - No folder of a database is without its data file. After a lie, one that was being made or removed can be left with files that have lost their
+    start, if the server says so in its log.
   - The files pass a full check: every page, link and index, by `hemolith/tables-check`, and every page and log block by
     `hemolith/store/checks/kill.py`, which isn't written in Blood.
   - Meanwhile `other` and `/health` answered, also while a disk hung, and nobody waited much longer than their time limit.
@@ -109,8 +109,8 @@ HOWS = ("all", "none", "some", "older")  # with the last, only the newest write 
 NUMBERS = {"shop": "1", "other": "2"}  # the folders of these databases. `Names` finds out about the ones that are made later.
 # Where a data file has its roots. The page before that says what it is.
 ROOTS = range(8192, 8 << 20)
-# How a refusal says that something is gone or damaged.
-DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot")
+# How a refusal says that something is gone or damaged. If the data file lost its newest root, the log is from a later start than that file knows of.
+DAMAGE = re.compile(r"[Dd]amaged|is missing, it's from another database|doesn't have a finished database in it|BadRoot|doesn't go with the one called data")
 
 SPLITS = {
     "log | data": {"names": ("the log's disk", "the data file's disk"), "paths": ((), ("far",), ("data/databases/1",)), "shop": (1, 2), "users": ()},
@@ -401,17 +401,29 @@ def cut_power(journal, root, disks, hows, rng, lies=()):
     return gone, robbed
 
 
-# How the server says that it leaves something of a database that it was removing: its logs, or everything.
+# How the server says that it leaves something of a database that it was removing: a log or two, or everything.
 STAYS = re.compile(r"The folder databases/(\d+) stays, because (?:what's still in it may not be the server's: (log[01](?:, log1)?)\. The rest is gone"
                    r"|the server can't be sure that the file called (data(?:\.new)?) in it is from this database)\. No database on the list uses it now")
 
 
-def left_behind(said, folder, forgives, shut):
-    """The folders that a lie left behind, of databases that were being made or removed. Only the start of a data file says whose the files are, and an
-    honest disk has that before anything else is in them. If it lied, the start can be blank. Then the server leaves the logs, or all of it if
-    there's more in the data file, and says so.
+def has_its_start(path):
+    """Whether the first sector that says whose this file is has something in it. In a data file that's the very first. A log can begin with blank
+    blocks, so there it's the first of the first block that isn't blank. An empty file has nothing to say, and counts as if it had."""
+    at = 0
+    with open(path, "rb") as f:
+        while block := f.read(4096):
+            if any(block):
+                return any(block[:512]) and (at == 0 or path.name.startswith("log"))
+            at += len(block)
+    return True
 
-    Nothing else explains a folder like that. `shut` are the databases on the list that didn't open."""
+
+def left_behind(said, folder, forgives, shut):
+    """The folders that a lie left behind, of databases that were being made or removed. Only the start of a file says whose it is. If the disk
+    lied, that can be blank though there's more after it. Then the server leaves that log, or everything if it's the data file, and says so.
+
+    `shut` are the databases on the list that didn't open. On a healthy disk, a power cut can do that to a log as well, in the moment when a
+    tidy-up moves on to it. That's so rare that this still counts it as a problem there."""
     left = set()
     for number, logs, data in STAYS.findall(said):
         there = sorted(p.name for p in (folder / number).iterdir())
@@ -421,8 +433,8 @@ def left_behind(said, folder, forgives, shut):
             need(there == logs.split(", "), f"it said that only {logs} is left in databases/{number}, and there's {there}")
         else:
             need(data in there, f"it said that it can't be sure of {data} in databases/{number}, and there's {there}")
-            with open(folder / number / data, "rb") as f:
-                need(not any(f.read(512)), f"it can't be sure of {data} in databases/{number}, and that has its start")
+        for name in there if logs else [data]:
+            need(not has_its_start(folder / number / name), f"it can't be sure of {name} in databases/{number}, and that has its start")
         left.add(number)
     return left
 

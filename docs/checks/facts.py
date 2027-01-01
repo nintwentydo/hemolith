@@ -192,7 +192,7 @@ def codes():
     # Trouble with the storage goes out with the storage's own code.
     add("run", re.findall(r'\.Storage\("(\w+)"\)', "".join(p.read_text() for p in sources("run"))))
     tables = "".join(p.read_text() for p in sources("tables"))
-    add("tables", re.findall(r'\b(?:refused|fault)\("(\w+)"', tables) + re.findall(r'ReadError \{ code: "(\w+)"', tables))
+    add("tables", re.findall(r'\b(?:refused|fault)\("(\w+)"', tables) + re.findall(r'ReadError \{\s*code: "(\w+)"', tables))
     add("tables", re.findall(r'=> "(\w+)",', between(source("tables/tables.blood"), "pub fn Error.code")))
     add("sort", re.findall(r'=> "(\w+)",', between(source("sort/sort.blood"), "pub fn Error.code")))
     for package in ("store", "pages", "log", "cache"):

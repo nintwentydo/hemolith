@@ -114,7 +114,7 @@ test "log: a damaged record never makes it trap, wherever the damage is" {
         assert records.len() == 5
 
         // The same records again in a store with nothing in it, each after every way of damaging it.
-        hemolith.store.create("/copy", small().store)?
+        hemolith.store.create("/copy", hemolith.store.Options { id: .Some(std.Uuid { hi: 1, lo: 1 }), ..small().store })?
         let (tried, refused) = (0u64, 0u64)
         {
             let store = hemolith.store.open<hemolith.store.Error>("/copy", small().store) { mut _w, _s, _r => () }?

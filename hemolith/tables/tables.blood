@@ -53,8 +53,9 @@ pub struct Options {
 @derive(Eq)
 pub enum Error {
     Store { error: hemolith.store.Error },
-    /// It was written by another version of Hemolith.
-    OtherFormat { found: u32 },
+    /// `it` was written by another version of Hemolith. The data file's own format goes up with every other, so this only happens if somebody
+    /// forgot that. See [[hemolith.pages.FORMAT]].
+    OtherFormat { it: str, found: u32, reads: u32 },
     /// Something saved in it makes no sense, or couldn't be read. The code is a short name that won't change.
     Failed { error: hemolith.run.ReadError },
     /// The system gave no randomness, and a database needs some for its keys.
@@ -75,8 +76,8 @@ impl Show for Error {
     fn show(e: Self, mut s: str) {
         match e {
             .Store { error } => s.push("$error"),
-            .OtherFormat { found } => s.push("this database is in format $found, and this version of Hemolith reads format $FORMAT"),
-            .Failed { error } => s.push("${error.code} at ${error.at}. ${error.detail}"),
+            .OtherFormat { it, found, reads } => s.push(hemolith.pages.other_format(it, found, reads)),
+            .Failed { error } => s.push(if error.detail.is_empty() { "${error.code} at ${error.at}" } else { "${error.detail} (${error.code} at ${error.at})" }),
             .NoRandomness => s.push("the system didn't give any randomness"),
         }
     }
@@ -198,11 +199,22 @@ priv fn open_store(folder: str, options: Options) -> hemolith.store.Store needs 
     }
 }
 
+/// With a number for this opening, unless the caller gave one. Without it, two programs that each opened a copy of the same database could
+/// have logs that fit each other. See [[hemolith.log.Options.opening]].
+priv fn numbered(options: Options) -> Options needs { std.sys.Random } fails { Error } {
+    let o = options.clone()
+    if o.store.log.opening is .Some(_) { return o }
+    let b = std.sys.Random.bytes(8) catch { _ => fail Error.NoRandomness }
+    // A test's random numbers can be fixed, and even then every opening needs one of its own.
+    o.store.log.opening = .Some(std.bytes.load_u64_le(b, 0) ^ std.sync.next_unique_id())
+    o
+}
+
 /// Opens the database in `folder`. Everything that was ever said to be saved is there.
 pub fn open(folder: str, options: Options) -> Database needs { std.sys.Fs, std.sys.Random, hemolith.direct.Disk } fails { Error } {
     let map_key = std.crypto.SipKey.random() catch { _ => fail Error.NoRandomness }
     let opened = std.Uuid.v4() catch { _ => fail Error.NoRandomness }
-    let store = open_store(folder, options)?
+    let store = open_store(folder, numbered(options)?)?
     errdefer store.close()
     let known = read_known(store)?
     let maker = Maker.starting_after(known.ids) catch { e => fail read_error(e) }

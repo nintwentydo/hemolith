@@ -87,6 +87,63 @@ test "opening: a data file that was copied here from another database is refused
     }
 }
 
+/// The names of this server's databases, or why it won't open.
+priv fn names_or_why(folder: str, options: Options) -> str needs { std.sys.Fs, std.sys.Random, std.sys.Clock, hemolith.direct.Disk } {
+    match move (try open(folder, options)) {
+        .Ok(e) => { defer e.close(); std.text.join([name.clone() for (name, _) in e.databases()], " ") },
+        .Err(why) => "$why",
+    }
+}
+
+/// The small database in `users` says who can log in. So nothing may get in there from another server, or from another copy of this one.
+test "opening: the log of another server's users is refused, and so is one from another copy" {
+    for is_copy in [false, true] {
+        provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
+            let options = Options { database: small_options() }
+            set_up("/one", options)?
+            if is_copy {
+                open("/one", options)?.close()
+                for folder in ["/two", "/two/users", "/two/databases"] { std.sys.Fs.create_dir_mode(folder, 0o700)? }
+                for name in ["data", "log0", "log1", "lock"] { std.sys.Fs.write("/two/users/$name", std.sys.Fs.read("/one/users/$name")?)? }
+            } else { set_up("/two", options)? }
+            // The same number of changes, so that their logs would go on from each other.
+            for name in ["one", "two"] {
+                let e = open("/$name", options)?
+                defer e.close()
+                e.create_database(name)?
+            }
+            let refused: u64 = 0
+            let names = ["data", "log0", "log1"]
+            let own = [std.sys.Fs.read("/one/users/$name")? for name in names]
+            for which in 1u64..4 {
+                for i in 0u64..2 { if which >> i & 1 == 1 { std.sys.Fs.write("/one/users/log$i", std.sys.Fs.read("/two/users/log$i")?)? } }
+                let got = names_or_why("/one", options)
+                let wanted = if is_copy { "from another copy of this database" } else { "is from another database" }
+                // One of the two files can have nothing in it that counts any more.
+                if got.contains(wanted) { refused += 1 } else { assert got == "one" }
+                // All of it, because a server that did open has moved its data file on.
+                for i in 0u64..3 { std.sys.Fs.write("/one/users/${names[i]}", own[i].clone())? }
+            }
+            assert refused >= 2 && names_or_why("/one", options) == "one"
+        }
+    }
+}
+
+/// Two servers can start from copies of the same files, and in each it's the first opening since the program began.
+test "opening: no two openings get the same number, in one server or in two" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, NewEachTime(std.sync.Atomic.new(0u64)) } {
+        let options = Options { database: small_options() }
+        set_up("/s", options)?
+        let seen: Vec<u64> = []
+        for _ in 0u64..3 {
+            let e = open("/s", options)?
+            defer e.close()
+            for _ in 0u64..100 { let n = e.options_for(std.Uuid.nil()).store.log.opening ?? 0; assert n != 0 && !seen.contains(n); seen.push(n) }
+        }
+        assert seen.len() == 300
+    }
+}
+
 /// Real damage never gets better, so nobody may think that waiting helps.
 test "opening: damage isn't worth another try" {
     provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {

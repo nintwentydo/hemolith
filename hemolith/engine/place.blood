@@ -223,6 +223,7 @@ priv fn close_opened(move o: Opened) needs { std.sys.Fs } {
 /// database.
 fn Engine.options_for(e: Engine, id: std.Uuid) -> hemolith.tables.Options {
     let o = e.options.database.clone()
+    o.store.log.opening = .Some(e.new_opening())
     hemolith.tables.Options { store: hemolith.store.Options { id: .Some(id), ..o.store.clone() }, sort_name: sort_name(id), ..o }
 }
 

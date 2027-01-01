@@ -30,7 +30,7 @@ from pathlib import Path
 WORKSPACE = Path(__file__).resolve().parents[3]
 PACKAGE = Path("hemolith/tables")
 BY_HAND = ("ordinary", "reads:", "scans:", "rules:", "ids:", "layer:", "replies:", "clock:", "structure:", "check:", "log:", "stopping:", "whole:", "large:",
-           "rebuild:", "rebuild request:", "blame:", "full:")
+           "rebuild:", "rebuild request:", "blame:", "full:", "versions:")
 THE_REST = ("random:", "compare:", "saving:", "power:", "rebuild power:", "rebuild replay:")
 
 # What runs each `blood` command, if there is anything.
@@ -288,6 +288,9 @@ MISTAKES = [
     ("a delete can't use the space that's kept back for it", "finish.blood",
      "if (d.work.has_deletes || d.work.has_drops)", "if d.work.has_drops"),
     ("a database has another ID than its data file", "tables.blood", "    set_up(s, store.id())?\n", "    set_up(s, id)?\n"),
+    ("an opening that got no number isn't given a random one", "tables.blood", "open_store(folder, numbered(options)?)?", "open_store(folder, options)?"),
+    ("openings with the same random numbers all get the same number", "tables.blood", " ^ std.sync.next_unique_id())\n", ")\n"),
+    ("a number that the caller gave isn't used", "tables.blood", "    if o.store.log.opening is .Some(_) { return o }\n", ""),
     ("a database can be made over one that's there", "tables.blood",
      "    if is_set_up(s)? { fail store_error(hemolith.store.Error.AlreadyThere) }\n", ""),
     ("after a change that failed, reads can see half of it", "layer.blood",

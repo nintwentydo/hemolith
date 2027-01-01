@@ -587,17 +587,17 @@ priv fn mark_root(store: Core, log: hemolith.log.Log) -> u64 needs { std.sys.Fs 
 }
 
 /// What the store keeps in a root: the version of this layout, the log's mark, and what's known about the log.
-priv const EXTRA: u32 = 2
+priv const EXTRA: u32 = 3
 
 fn Saved.with_note(s: Saved, known: Known) -> hemolith.pages.SavedRoot {
     let extra: Vec<u8> = []
     extra.push_u32_le(EXTRA)
-    for n in [s.mark.generation, s.mark.number, known.sizes.0, known.sizes.1, known.reached] { extra.push_u64_le(n) }
+    for n in [s.mark.generation, s.mark.number, s.mark.opening, known.sizes.0, known.sizes.1, known.reached] { extra.push_u64_le(n) }
     hemolith.pages.SavedRoot { generation: s.generation, number: s.number, names: s.names, map: s.map, pages: s.pages, extra }
 }
 
 fn read_note(b: [u8]) -> Option<(hemolith.log.Mark, Known)> {
-    if b.len() != 44 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
-    let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 4), number: std.bytes.load_u64_le(b, 12) }
-    .Some((mark, Known { sizes: (std.bytes.load_u64_le(b, 20), std.bytes.load_u64_le(b, 28)), reached: std.bytes.load_u64_le(b, 36) }))
+    if b.len() != 52 || std.bytes.load_u32_le(b, 0) != EXTRA { return .None }
+    let mark = hemolith.log.Mark { generation: std.bytes.load_u64_le(b, 4), number: std.bytes.load_u64_le(b, 12), opening: std.bytes.load_u64_le(b, 20) }
+    .Some((mark, Known { sizes: (std.bytes.load_u64_le(b, 28), std.bytes.load_u64_le(b, 36)), reached: std.bytes.load_u64_le(b, 44) }))
 }

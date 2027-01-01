@@ -38,13 +38,13 @@ priv fn check_again(db: Store) -> Option<u64> needs { std.sys.Fs } {
     .Some(others.len())
 }
 
-/// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped. Place 85 is inside the first
-/// record of a block of the log.
+/// The ways one page can go bad: a flipped bit in several places, a wiped piece, or all of it wiped. Place 70 is inside
+/// the ID in a block of the log, and place 101 inside its first record.
 priv const HARMS: u64 = 10
 
 priv fn harm(mut b: Vec<u8>, start: u64, len: u64, how: u64) {
     if how < 7 {
-        let at = start + [0u64, 9, 40, 70, 85, len / 2, len - 1][how]
+        let at = start + [0u64, 9, 40, 70, 101, len / 2, len - 1][how]
         b[at] = b[at] ^ 0x10
     } else if how < 9 {
         for i in start + (how - 7) * 4 * PIECE..start + ((how - 7) * 4 + 1) * PIECE { b[i] = 0 }
