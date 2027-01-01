@@ -119,12 +119,13 @@ pub service Rows {
 /// **Waiting before an answer.** `begin` can start from changes that aren't safely saved yet. `finish`
 /// and `keep_refusal` wait for those as well as their own. Any other way to end has to call
 /// [[Changes.settle]] before it tells anyone anything: a repeat that gets its first reply, a refusal
-/// with no key, and a request that changed nothing.
+/// with no key, and a request that changed nothing. Only a request that gave up while it waited for a turn, in `begin` or
+/// `keep_refusal`, needn't do that, because what it says doesn't come from anything it read.
 ///
 /// **Giving up.** A request holds everyone else up while it's open. So each call that can take long gets a
 /// [[Cutoff]], and has to look at it at least every 100 ms, with [[Cutoff.check]]. That goes for the wait
-/// in `begin` as well. `keep_refusal` and `settle` don't get one, because nobody can be told anything
-/// before they're done.
+/// in `begin` and `keep_refusal` as well. `settle` doesn't get one, because nobody can be told anything
+/// before it's done.
 pub service Changes {
     /// Starts a request. Nobody else sees any of it until [[Changes.finish]] works. Requests that change
     /// things run one at a time, so this may wait for another one to end.
@@ -201,8 +202,10 @@ pub service Changes {
     /// - `Same`: another copy got there first. Send its reply, and not this one.
     /// - `Different` and `Expired`: as for [[Changes.earlier]]. Nothing was kept.
     ///
-    /// It fails with `Failed` and `MaybeSaved` as [[Changes.finish]] does.
-    fn keep_refusal(reply: SavedReply) -> Earlier fails { ChangeError }
+    /// It waits for its turn as [[Changes.begin]] does. If `cutoff` says to give up by then, it fails with `Stopped` or `OutOfTime`, and this
+    /// refusal isn't on record and never will be. Nobody has looked for another copy then. Otherwise it fails with `Failed` and
+    /// `MaybeSaved` as [[Changes.finish]] does.
+    fn keep_refusal(reply: SavedReply, cutoff: Cutoff = Cutoff {}) -> Earlier fails { ChangeError }
 
     /// Forgets everything since [[Changes.begin]]. It's fine to call it twice.
     fn undo()

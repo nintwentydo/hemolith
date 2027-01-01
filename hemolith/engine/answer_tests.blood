@@ -116,6 +116,72 @@ test "starting again: a write whose client leaves during a wait ends at the next
     }
 }
 
+test "a refusal whose time is up before it's kept isn't the write's answer, and says that an earlier copy may have worked" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small_options())?
+        let who = an_admin()?
+        let o = open_database("/db", 1, small_options())?
+        for (query, code, n) in [("insert into Thing set day = date 'soon'", "bad_date", 1u64), ("insert into Thing set n = 1", "unknown_table", 2)] {
+            let once = id_number(n)
+            let .Some(e) = asked_for(o, work(who, .Query, query, .Some(once), 0)) else { assert false; return }
+            if e.code != "out_of_time" { dbg("$query: ${e.code}, ${e.message}") }
+            assert e.code == "out_of_time" && !e.maybe_done() && !e.settled()
+            assert e.message.contains("This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID")
+            // With time, the same ID gets the refusal itself, and that's its answer from then on.
+            let first = answer_to(o, work(who, .Query, query, .Some(once), std.u64.MAX))
+            assert first.contains("\"code\":\"$code\"") && first.contains("\"settled\":true")
+            assert answer_to(o, work(who, .Query, query, .Some(once), std.u64.MAX)) == first
+        }
+        close_opened(move o)
+    }
+}
+
+test "a write that's stopped before anybody looked for an earlier copy keeps the reason's code, and says that one may have worked" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        hemolith.tables.create("/db", small_options())?
+        let who = an_admin()?
+        let o = open_database("/db", 1, small_options())?
+        assert asked_for(o, work(who, .Structure, "create table Thing (n int)", .None, std.u64.MAX)) is .None
+        for (query, n) in [("insert into Thing set day = date 'soon'", 1u64), ("insert into Nowhere set n = 1", 2), ("insert into Thing set n = 1", 3)] {
+            for has_id in [true, false] {
+                let answer = hemolith.wire.AnswerWriter.new()
+                let once: Option<hemolith.server.Once> = if has_id { .Some(id_number(n)) } else { .None }
+                // The hint comes before the first look, and the server says why when it's asked after that.
+                let hint = std.sync.Atomic.new(true)
+                let asks: u64 = 0
+                let ended = (try answer_request(o, Options {}, work(who, .Query, query, once, std.u64.MAX), hint, mut answer) { mut _ =>
+                    asks += 1
+                    if asks == 1 { .None } else { .Some(hemolith.wire.Error.new(.Busy, "stopping", "The server is stopping. This request changed nothing.")) }
+                }).err()
+                // Without an ID, a request that can't be read is refused at once.
+                if !has_id && n == 1 { continue }
+                let .Some(e) = ended else { assert false; return }
+                if e.code != "stopping" { dbg("$query, with an ID: $has_id: ${e.code}, ${e.message}") }
+                assert e.code == "stopping" && e.kind is .Busy && !e.maybe_done() && !e.settled()
+                assert e.message.contains("If you sent this write before, that one may have worked, so send it again with the same ID") == has_id
+            }
+        }
+        // Once somebody has looked, there's no earlier copy to warn about, and the reason's own words say what to do.
+        let answer = hemolith.wire.AnswerWriter.new()
+        let asks: u64 = 0
+        let .Some(e) = (try answer_request(o, Options {}, work(who, .Query, "insert into Thing set n = 1", .Some(id_number(4)), std.u64.MAX), std.sync.Atomic.new(false), mut answer) { mut _ =>
+            asks += 1
+            if asks == 1 { .None } else { .Some(hemolith.wire.Error.new(.Limit, "reply_too_big", "Select less at the end of it.")) }
+        }).err() else { assert false; return }
+        assert e.code == "reply_too_big" && e.message == "Select less at the end of it." && !e.maybe_done()
+        close_opened(move o)
+    }
+}
+
+/// The bytes that a request sends, if it doesn't fail.
+priv fn answer_to(o: Opened, w: hemolith.server.Work) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let answer = hemolith.wire.AnswerWriter.new()
+    match (try answer_request(o, Options {}, w, std.sync.Atomic.new(false), mut answer) { mut _ => .None }) {
+        .Ok(_) => std.text.from_utf8_lossy(answer.ready()).clone(),
+        .Err(e) => "failed: ${e.code}",
+    }
+}
+
 test "a refusal that can't be kept says what to do about an earlier copy" {
     for (code, can_ask) in [("damaged_reply", false), ("damaged_page", true)] {
         let e = not_kept(.Failed(hemolith.run.ReadError { code: code.clone(), at: 0 }))

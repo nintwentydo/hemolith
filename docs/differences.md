@@ -20,7 +20,6 @@ These are wrong or untried in Hemolith today. The first three are about losing d
 | If the server's clock was far ahead and is put right, new changes can get `write_id_too_old` until it catches up. | Check the clocks. Never leave out the `write_id` to get around it. |
 | Checking a very big request can take hundreds of MB that `memory_mb` doesn't count. | [Leave room for it](server.md#memory). |
 | A route can take many times longer to find if the same request changed something first. | Ask in a request of its own, if it doesn't matter that others can change something in between. |
-| A request with a `write_id` and a mistake in it can wait past its time limit, while other changes to the same database run. | Give long changes a time limit of their own. |
 | Two `enum` fields with the same choices can't always be compared, if one of them once had a choice taken out of the middle. You get `type_mismatch`. | [Give the choices a name](structure.md#enum-types-with-a-name), and use it for both fields. |
 
 ## Not there yet

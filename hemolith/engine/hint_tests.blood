@@ -71,6 +71,9 @@ priv fn all_tried() -> Vec<Tried> { [
     Tried { kind: .Query, query: "insert into Thing set n = 100", has_id: false, undo: "delete from Thing where n = 100", look: "select count(*) as n from Thing where n = 100" },
     Tried { kind: .Query, query: "insert into Thing set n = 100", has_id: true, undo: "delete from Thing where n = 100", look: "select count(*) as n from Thing where n = 100" },
     Tried { kind: .Query, query: "update Thing set n = n + 1000 where n > 20; select n from Thing order by n", has_id: true, undo: "update Thing set n = n - 1000 where n > 1000", look: "select n from Thing where n > 1000 order by n" },
+    // Two refusals, which the ID keeps. The first is from whoever runs the request, and the second can't even be read.
+    Tried { kind: .Query, query: "insert into Nowhere set n = 1", has_id: true, undo: "", look: "select count(*) as n from Thing" },
+    Tried { kind: .Query, query: "insert into Thing sett n = 1", has_id: true, undo: "", look: "select count(*) as n from Thing" },
     Tried { kind: .Structure, query: "create table Extra (n int)", has_id: false, undo: "drop table Extra", look: "select count(*) as n from Extra" },
 ] }
 

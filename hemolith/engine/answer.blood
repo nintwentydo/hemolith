@@ -116,7 +116,11 @@ priv fn try_until_done(o: Opened, mut s: hemolith.tables.Session, asked: Asked, 
 /// Fails if there really was a reason to leave off, which is what `send` says right after it. If there was none, the hint was for an earlier
 /// request, and this one has to start again. This gives what to say if there's no time left for that.
 priv fn without_reason(e: hemolith.run.Error, move reason: Option<hemolith.wire.Error>) -> hemolith.wire.Error fails { hemolith.wire.Error } {
-    if move reason is .Some(why) { fail why }
+    if move reason is .Some(why) {
+        // The reason doesn't know that an earlier copy of this write may have worked. `run` does, and says what to do.
+        if e.nobody_looked { why = hemolith.wire.Error.new(why.kind, why.code, e.message) }
+        fail why
+    }
     hemolith.wire.Error.new(.Limit, "out_of_time", e.message)
 }
 
@@ -229,30 +233,29 @@ priv fn write_once(asked: Asked, key: hemolith.run.WriteKey, mut known: hemolith
     needs { hemolith.run.Rows, hemolith.run.Changes, std.sys.Clock, std.sys.Random } fails { hemolith.wire.Error } {
     // Before anything runs or is kept. This error is never kept as the reply, so sending the write again still works.
     give_up_if_nobody_waits(mut answer, send)?
-    let bytes = match asked.request {
-        .None => keep_refusal(key, asked.refusal.clone() ?? never())?,
-        .Some(request) => {
-            let made = try hemolith.run.change_request_once(question(asked, request), key, mut known, { need => may(asked, need) }) { r =>
-                let bytes = reply_bytes(asked, r)
-                if r.is_ok() {
-                    // The last chance to hear that the time is up or that the client has gone. This sends nothing, because there's
-                    // nothing in `answer` yet. `run` looks at the hint once more after the reply is made, just before it saves.
-                    if send(mut answer).is_some() { leave_off(asked.hint) }
-                }
-                bytes
+    let made = match asked.request {
+        .None => keep_refusal(asked, key, asked.refusal.clone() ?? never())?,
+        .Some(request) => try hemolith.run.change_request_once(question(asked, request), key, mut known, { need => may(asked, need) }) { r =>
+            let bytes = reply_bytes(asked, r)
+            if r.is_ok() {
+                // The last chance to hear that the time is up or that the client has gone. This sends nothing, because there's
+                // nothing in `answer` yet. `run` looks at the hint once more after the reply is made, just before it saves.
+                if send(mut answer).is_some() { leave_off(asked.hint) }
             }
-            match move made {
-                .Ok(bytes) => bytes,
-                .Err(e) => {
-                    if left_off(e) { return .LeftOff(e) }
-                    if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
-                    fail refuse(asked, e)
-                },
-            }
+            bytes
         },
     }
-    answer.send_again(bytes)?
-    .Answered
+    match move made {
+        .Ok(bytes) => {
+            answer.send_again(bytes)?
+            .Answered
+        },
+        .Err(e) => {
+            if left_off(e) { return .LeftOff(e) }
+            if e.kind is .SchemaChanged { return .StartAgain(refuse(asked, e)) }
+            fail refuse(asked, e)
+        },
+    }
 }
 
 /// The reply to a write with an ID, in the form it's saved in.
@@ -282,13 +285,18 @@ priv fn refusal_bytes(e: hemolith.wire.Error) -> Vec<u8> {
 /// Saves a refusal from before anything ran, and gives what to send. An earlier copy of the write could have been told something
 /// else, and then that's what this one gets.
 ///
-/// It waits for its turn behind other writes, and nothing stops that wait: not `hint`, and not the request's time limit.
-priv fn keep_refusal(key: hemolith.run.WriteKey, e: hemolith.wire.Error) -> Vec<u8> needs { hemolith.run.Changes } fails { hemolith.wire.Error } {
+/// It waits for its turn behind other writes. If the request has to end before that, nothing is kept, and this gives the error from `run`.
+priv fn keep_refusal(asked: Asked, key: hemolith.run.WriteKey, e: hemolith.wire.Error) -> Result<Vec<u8>, hemolith.run.Error>
+    needs { hemolith.run.Changes, std.sys.Clock } fails { hemolith.wire.Error } {
     let bytes = refusal_bytes(e)
-    let kept = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key, reply: bytes.clone() }) catch { why => fail not_kept(why) }
+    let cutoff = hemolith.run.Cutoff { until: asked.limits.until, stop: .Some(asked.hint) }
+    let kept = hemolith.run.Changes.keep_refusal(hemolith.run.SavedReply { write: key, reply: bytes.clone() }, cutoff) catch { why => {
+        let .Some(e) = hemolith.run.gave_up_waiting(why) else { fail not_kept(why) }
+        return .Err(e)
+    } }
     match move kept {
-        .New => bytes,
-        .Same(first) => first,
+        .New => .Ok(bytes),
+        .Same(first) => .Ok(first),
         .Different => fail hemolith.wire.write_id_reused(),
         .Expired => fail hemolith.wire.write_id_too_old(hemolith.run.TOO_OLD_TO_TELL),
     }

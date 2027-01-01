@@ -99,7 +99,7 @@ pub fn change_request_once(q: Question, key: WriteKey, mut known: Structure, may
     let ready = check_within(q, known, may) catch { e => {
         // Nothing has asked yet whether this write came before.
         if e.kind is .TimeLimit | .Stopped { fail before_its_turn(e) }
-        return refuse_write(key, e, encode)?
+        return refuse_write(key, e, Cutoff { until: q.limits.until, stop: q.stop }, encode)?
     } }
     change_once(ready, q.limits, q.stop, key, encode)?
 }
@@ -247,7 +247,7 @@ priv fn change_once_as(ready: Ready, limits: Limits, stop: Option<view std.sync.
                 fail e
             }
             Changes.undo()
-            refuse_write(key, e, encode)?
+            refuse_write(key, e, Cutoff { until: limits.until, stop }, encode)?
         },
     }
 }
@@ -304,15 +304,15 @@ priv fn give_up(has_id: bool) needs { Changes } fails { Error } {
 }
 
 /// Puts a refusal on record and gives what to send. Another copy of the write may have got there first.
-priv fn refuse_write(key: WriteKey, move e: Error, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Changes } fails { Error } {
+priv fn refuse_write(key: WriteKey, move e: Error, cutoff: Cutoff, encode: Result<Done, Error> -> Vec<u8>) -> Vec<u8> needs { Changes, std.sys.Clock } fails { Error } {
     let reply = encode(.Err(move e))
     if reply.len() > MAX_REPLY_BYTES {
         reply = encode(.Err(refusal(.ReplyTooLong, .None, "This write was refused, and the reasons take more than 1 MiB. Nothing was changed. Send a smaller write with a new ID to see them.")))
     }
-    let kept = Changes.keep_refusal(SavedReply { write: key, reply: reply.clone() }) catch {
+    let kept = Changes.keep_refusal(SavedReply { write: key, reply: reply.clone() }, cutoff) catch {
         ChangeError.BadWriteId => return encode(.Err(change_error(.BadWriteId, hemolith.schema.Schema.new(), [], NOWHERE))),
         // Another copy could have worked since, so there's no telling even if this one saved nothing.
-        why => fail nobody_knows(change_error(why, hemolith.schema.Schema.new(), [], NOWHERE), true),
+        why => fail gave_up_waiting(why) ?? nobody_knows(change_error(why, hemolith.schema.Schema.new(), [], NOWHERE), true),
     }
     if kept is .New { return reply }
     told(kept, encode)

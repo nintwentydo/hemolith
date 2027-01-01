@@ -10,9 +10,8 @@ stop. Then every one of them has to end soon, and not only once its own time is 
                        on all the while.
   a server that stops  Every client hears `stopping`, and the server ends with 0. With 1 it would say that something hangs.
 
-One kind isn't here, because it does go on: a write with an ID and a mistake in it, behind a long one. Its refusal waits for its turn.
-
-Either way none of the writes is saved. A write with an ID can be sent again, with the same bytes, and then it happens once.
+Either way none of the writes is saved. A write with an ID can be sent again, with the same bytes, and then it happens once. That goes for one
+with a mistake in it too: its refusal wasn't kept, so it's no answer for good. Here it's right by the time it's sent again.
 
   no rows          A read that looks at everything and finds nothing.
   rows             One that finds a row now and then. The engine has them all before it sends any.
@@ -21,6 +20,7 @@ Either way none of the writes is saved. A write with an ID can be sent again, wi
   a write          One that's long before it changes anything.
   a write, ID      The same with an ID.
   a waiting write  A quick one, behind a long one in the same database.
+  a mistake, ID    A write with an ID that needs a table that isn't there, behind the same long one. Its refusal waits for a turn to be kept.
 """
 
 import argparse
@@ -49,6 +49,7 @@ KINDS = {
     "a write": ("write", f"update One set n = n + 1 where not {LONG}", False),
     "a write, ID": ("write_id", f"update One set n = n + 1 where not {LONG}", True),
     "a waiting write": ("line", "update One set n = n + 1 where true", False),
+    "a mistake, ID": ("line", "insert into Later set n = 1", True),
 }
 DATABASES = tuple(dict.fromkeys(database for database, _, _ in KINDS.values()))
 # Its client stays. It holds up the waiting write, and it shows that only the requests without a client end.
@@ -99,16 +100,19 @@ def saved(server, database):
     return server.client("ann").value("select n from One", database=database)
 
 
-def check_writes(server, again):
-    """None of them was saved, and the one with an ID still can be."""
+def check_writes(server, asked):
+    """None of them was saved, and the ones with an ID still can be."""
     for database in DATABASES:
         need(saved(server, database) == 0, f"{database}: a write was saved, and nobody waited for it")
     # With no rows left, it's a quick one.
     server.client("ann").ask("delete from T where true", database="write_id")
-    for _ in range(2):
-        heard = read_all(again.send(server))
-        need(heard.startswith("HTTP/1.1 200 "), f"the write with an ID was sent again and got {heard[-300:]}")
-    need(saved(server, "write_id") == 1, f"the write with an ID was sent again twice, and it happened {saved(server, 'write_id')} times")
+    server.client("ann").ask("create table Later (n int)", database="line")
+    for name in ("a write, ID", "a mistake, ID"):
+        for _ in range(2):
+            heard = read_all(asked[name].send(server))
+            need(heard.startswith("HTTP/1.1 200 "), f"{name}: it was sent again and got {heard[-300:]}")
+    times = {"a write, ID": saved(server, "write_id"), "a mistake, ID": server.client("ann").value("select count(*) as n from Later", database="line")}
+    need(set(times.values()) == {1}, f"both were sent again twice, and this is how often they happened: {times}")
 
 
 def leave(server, way):
@@ -130,7 +134,7 @@ def leave(server, way):
     while not stays.ended(server):
         need(time.monotonic() < left + 60, "the one whose client stayed never ended")
         time.sleep(0.02)
-    check_writes(server, asked["a write, ID"])
+    check_writes(server, asked)
     need(server.stop() == 0, "it didn't stop well")
     return f"its client {way:16} the last one ended after {max(took.values()):.2f} s"
 
@@ -145,9 +149,12 @@ def stop(server, _):
         heard = read_all(a.socket)
         if not (heard.startswith("HTTP/1.1 503 ") and '"code":"stopping"' in heard):
             wrong.append(f"{name}, the server stops: its client heard {heard[-300:]!r}")
+        # It never had its turn, so nobody has looked whether it came before.
+        elif name == "a mistake, ID" and "If you sent this write before, that one may have worked" not in heard:
+            wrong.append(f"{name}, the server stops: it doesn't say that an earlier one may have worked: {heard[-300:]!r}")
     need(not wrong, "\n".join(wrong))
     server.start()
-    check_writes(server, asked["a write, ID"])
+    check_writes(server, asked)
     need(server.stop() == 0, "it didn't stop well the second time")
     return f"the server stops            it took {took:.2f} s"
 

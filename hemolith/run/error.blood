@@ -21,6 +21,8 @@ pub struct Error {
     /// this request changed nothing. **It speaks for this try alone.** Whoever sent a write with this ID before
     /// and never heard back can't forget about it yet. That one may have worked, so send it again with the same ID.
     pub maybe_done: bool,
+    /// A write with an ID ended before anything looked for an earlier copy, so that one may have worked. The message says so too.
+    pub nobody_looked: bool = false,
 }
 
 /// Saved rows that a structure change can't keep, all for the reason that the error gives.
@@ -177,7 +179,19 @@ priv fn before_its_turn(e: Error) -> Error {
         .Stopped => "This request was stopped.",
         _ => e.message.clone(),
     }
-    refusal(e.kind, .None, "$why This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID to find out.")
+    let said = refusal(e.kind, .None, "$why This try changed nothing. If you sent this write before, that one may have worked, so send it again with the same ID to find out.")
+    Error { nobody_looked: true, ..said }
+}
+
+/// What to say if a refusal had to give up before it had its turn to be kept, and `.None` if `why` is anything else.
+///
+/// **The refusal isn't the write's answer then, so don't send it.** Nobody has looked whether an earlier copy worked.
+pub fn gave_up_waiting(why: ChangeError) -> Option<Error> {
+    match why {
+        .Stopped => .Some(before_its_turn(was_stopped())),
+        .OutOfTime => .Some(before_its_turn(took_too_long())),
+        _ => .None,
+    }
 }
 
 /// Refuses after this point only need to say that they did. The reason waits in the runner, so nearly

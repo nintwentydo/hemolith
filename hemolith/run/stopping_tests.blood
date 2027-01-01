@@ -368,6 +368,45 @@ test "a write that's cut short while it's checked isn't on record, so sending it
     }
 }
 
+test "a refusal that's cut short while it waits to be kept isn't on record, and says that an earlier copy may have worked" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let watch = new_watch()
+        defer end_watch(move watch)
+        cut_refusals(watch)?
+    }
+}
+
+priv fn cut_refusals(watch: TablesWatch) needs { std.sys.Random } fails { ReadError } {
+    provide { WatchClock(watch) } {
+        // One is refused by the check, and the other once it has run and been undone.
+        for (text, code, mend) in [("insert into Shop set name = 'North', size = 1", "unknown_field", "alter table Shop add column size int optional; delete from Shop where true"), ("insert into Shop set name = 'North'", "unique_clash", "delete from Shop where true")] {
+            for (what, cut) in [(CutShort.Stopped, "stopped"), (.OutOfTime, "time_limit")] {
+                for is_kept in [false, true] {
+                    let store = store_with("create table Shop (name text unique); insert into Shop set name = 'North'")?
+                    defer MemoryStore.release(move store)
+                    reset_watch(watch)
+                    // Left alone, the refusal is on record.
+                    if is_kept { assert send_cut(store, watch, text, .Some(test_key(1, 1))) == code }
+                    reset_watch(watch)
+                    cut_short_at(watch, .KeepRefusal, 1, what)
+                    let said = send_cut(store, watch, text, .Some(test_key(1, 1)))
+                    // Once it's on record, a write that ran would have found it before it got here. The check doesn't look.
+                    let as_expected = if is_kept && code == "unique_clash" { said == code } else { said == "not this time: $cut" }
+                    if !as_expected { dbg("$text, $what, kept before: $is_kept: $said") }
+                    assert as_expected
+                    assert say(store, mend, Params.new(), anything).starts_with("changed 1")
+                    for _ in 0..2 {
+                        reset_watch(watch)
+                        let again = send_cut(store, watch, text, .Some(test_key(1, 1)))
+                        assert if is_kept { again == code } else { again == "changed 1" }
+                    }
+                    assert say(store, "select count(*) as n from Shop", Params.new(), anything) == "changed 0 n | ${if is_kept { "0" } else { "1" }}"
+                }
+            }
+        }
+    }
+}
+
 /// Every spot has a way to every other, so there are far more routes than anyone could walk.
 priv fn tangle() -> MemoryStore needs { std.sys.Clock, std.sys.Random } fails { ReadError } {
     let store = store_with("create table Spot (n int); create table Way (a references Spot, b references Spot, cost int check (cost >= 0), from a to b)")?
@@ -386,29 +425,40 @@ test "a long request ends soon after someone stops it, wherever it is" {
             "select count(*) as n from paths(Way, 30)",
             "select hops from paths(Way, 41)",
             "select sum(count(Way as x where x.cost < w.cost and exists(Way as y where y.cost > x.cost and y.cost < 0))) as n from Way as w",
-            "update Spot set n = count(Way as x where exists(Way as y where y.cost > x.cost and y.cost < 0)) where true",
+            // The count is worked out once for all rows, so it takes three loops to last.
+            "update Spot set n = count(Way as x where exists(Way as y where y.cost > x.cost and exists(Way as z where z.cost > y.cost and z.cost < 0))) where true",
         ] {
-            // The machine can be busy, so the best of a few tries counts. Without the flag, none of them would end.
+            // The machine can be busy, so the best of a few tries counts.
             let best: u64 = std.u64.MAX
+            let whole: u64 = 0
             for _ in 0..3 {
-                let (said, took) = stop_after(store, text, 30)
+                let (said, took, all) = stop_after(store, text, 30)
                 if said != "stopped" { dbg("$text: $said") }
                 assert said == "stopped"
-                best = std.num.min(best, took)
+                if took < best {
+                    best = took
+                    whole = all
+                }
                 if best < 100_000_000 { break }
             }
             if best >= 100_000_000 { dbg("$text took ${best / 1_000_000} ms to stop") }
             assert best < 100_000_000
+            // A request that was nearly done would have ended about then anyway. Left alone for five times as long, this one
+            // is still going, so it was stopped part of the way through.
+            let (said, _, _) = stop_after(store, text, 5 * whole / 1_000_000)
+            if said != "stopped" { dbg("$text ended by itself: $said") }
+            assert said == "stopped"
         }
     }
 }
 
-/// Sends a request, stops it from another thread after some milliseconds, and says how it ended and how many
-/// nanoseconds that took.
-priv fn stop_after(store: MemoryStore, text: str, milliseconds: u64) -> (str, u64) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// Sends a request, stops it from another thread after some milliseconds, and says how it ended, how many
+/// nanoseconds that took, and how many the whole request took. No limit ends it before that.
+priv fn stop_after(store: MemoryStore, text: str, milliseconds: u64) -> (str, u64, u64) needs { std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let stop = std.sync.Atomic.new(false)
     let stopped_at = std.sync.Atomic.new(0u64)
-    let limits = Limits { work: std.u64.MAX, ..PLENTY }
+    let limits = Limits { work: std.u64.MAX, rows: std.u64.MAX, memory: 4_000_000_000, ..PLENTY }
+    let started = std.sys.Clock.now()
     let said = ""
     scope {
         let stopper = fork {
@@ -419,7 +469,8 @@ priv fn stop_after(store: MemoryStore, text: str, milliseconds: u64) -> (str, u6
         said = send_stoppable(store, text, limits, stop)
         std.tasks.Task.join_ok(move stopper)
     }
-    (said, std.sys.Clock.now() - stopped_at.load(.Acquire))
+    let ended = std.sys.Clock.now()
+    (said, ended - stopped_at.load(.Acquire), ended - started)
 }
 
 priv fn send_stoppable(store: MemoryStore, text: str, limits: Limits, stop: std.sync.Atomic<bool>) -> str needs { std.sys.Clock, std.sys.Random } {
