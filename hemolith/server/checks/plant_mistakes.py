@@ -206,6 +206,7 @@ MISTAKES = [
     ("a request's own line comes before the note that it has ended", S + "stuck.blood", "    end(p)\n    write_log(log, mut line, number, took_ns, o)\n", "    write_log(log, mut line, number, took_ns, o)\n    end(p)\n", BLOOD_STUCK),
     ("a request that's still arriving is called stuck", S + "stuck.blood", "started + std.num.max(s.head_time_ms, s.request_time_ms) * MS + ", "started + ", BLOOD_STUCK),
     ("there's a line at every look", S + "stuck.blood", "    said.next = look.now + said.pause\n", "", BLOOD_STUCK),
+    ("there's a line at every look while the server stops", S + "stuck.blood", "    said.next = look.now + said.pause\n", "", attack("stopping while things hang")),
     ("the pause between two lines doesn't grow", S + "stuck.blood", "    said.pause = std.num.min(said.pause * 2, LONGEST_PAUSE_NS)\n", "", BLOOD_STUCK),
     ("the pause between two lines grows for ever", S + "stuck.blood", "std.num.min(said.pause * 2, LONGEST_PAUSE_NS)", "said.pause * 2", BLOOD_STUCK),
     ("the time limit of an earlier request stays", S + "stuck.blood", "        p.until.store(0, .Release)\n", "", BLOOD_STUCK),
@@ -407,6 +408,7 @@ MISTAKES = [
      ("        let upkeep = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n", "        shared.over.release(1)\n"),
      ("        let upkeep = fork { keep_up(shared) }\n        let second = fork { keep_up(shared) }\n", "        std.tasks.Task.join_ok(move upkeep)\n        std.tasks.Task.join_ok(move second)\n", "        shared.over.release(2)\n"),
      attack("upkeep once more")),
+    ("upkeep pauses for half as long", S + "upkeep.blood", "UPKEEP_PAUSE_MS: i64 = 100\n", "UPKEEP_PAUSE_MS: i64 = 50\n", attack("upkeep beside requests")),
     ("upkeep ends when it fails", S + "upkeep.blood",
      "        if last { return }\n", "        if last || trouble.said.is_some() { return }\n", attack("upkeep beside requests")),
     # The log

@@ -89,13 +89,14 @@ def is_running(server):
 
 def leave(server, make, way, clients, after=0.0):
     """Every client sends its request and leaves. Gives back how those requests ended, and how many clients surely left within
-    twice `after`. With `after` they go one at a time, so that no request has to wait for another one."""
-    before, in_time = ends(server), 0
+    twice `after`. With `after` they go one at a time, so that no request has to wait for another one. Then more of them go if few
+    were in time, because a busy machine can hold this script up as well."""
+    before, in_time, n = ends(server), 0, 0
     login = server.client("ann").login
     at_once = 1 if after else 8
-    for n in range(0, clients, at_once):
+    while n < clients or after and in_time < clients / 2 and n < clients * 10:
         group = []
-        for i in range(n, min(n + at_once, clients)):
+        for i in range(n, n + 1 if after else min(n + at_once, clients)):
             s, sent = socket.create_connection(("127.0.0.1", server.port)), make(login, i)
             group.append((s, time.monotonic()))
             s.sendall(sent)
@@ -112,17 +113,25 @@ def leave(server, make, way, clients, after=0.0):
             time.sleep(0.01)
         for s, _ in group:
             s.close()
+        n += len(group)
     found = ends(server) - before
-    need(sum(found.values()) == clients, f"{found} are more than the {clients} requests")
+    need(sum(found.values()) == n, f"{found} are more than the {n} requests")
+    need(not after or in_time >= clients / 2, f"only {in_time} of {n} clients left in time, so this shows nothing")
     return found, in_time
 
 
-def rows_for(client, seconds):
-    """Fills the table until going through it like that takes this long, even at its quickest."""
+def worked(server):
+    """How long the server has had a processor until now, in seconds, with all its threads together."""
+    return sum(int(Path(f"/proc/{server.process.pid}/task/{t}/schedstat").read_text().split()[0]) for t in os.listdir(f"/proc/{server.process.pid}/task")) / 1e9
+
+
+def rows_for(server, client, seconds):
+    """Fills the table until going through it like that takes the server this much work, even at its quickest. By the clock it can only take
+    longer. That doesn't go for a time by the clock: on a busy machine most of it can be waiting for a processor, and not a moment later."""
     def once():
-        started = time.monotonic()
+        before = worked(server)
         client.ask(f"select count(*) from Slow as a where {SLOW}", time_limit_ms=60_000)
-        return time.monotonic() - started
+        return worked(server) - before
     while True:
         if once() >= seconds and (took := min(once() for _ in range(4))) >= seconds:
             return took
@@ -143,9 +152,9 @@ def make_tables(server):
 
 def run(server, clients, rows):
     hold = make_tables(server)
-    # Quick enough to be a write that takes about this long, and slow enough for a client to leave during it. The machine can be twice as
-    # quick a moment later, when the other checks on it are done. So they leave early enough that even then the write isn't over.
-    part = rows_for(hold, 0.03)
+    # Quick enough to be a write that takes about this long, and slow enough for a client to leave during it. A processor can be twice as
+    # quick a moment later, when the other checks on the machine are done. So they leave early enough that even then the write isn't over.
+    part = rows_for(server, hold, 0.03)
 
     def write(note, **more):
         return lambda login, i: request(login, f"insert into Done set n = {i}, note = '{note}'", **{k: v() for k, v in more.items()})
@@ -154,7 +163,7 @@ def run(server, clients, rows):
         for way in WAYS:
             before = hold.value("select n from One")
             found, in_time = leave(server, lambda login, i: request(login, SLOW_WRITE, **more()), way, clients, after=part / 6)
-            rows.append((kind, way, found, hold.value("select n from One") - before, clients - in_time))
+            rows.append((kind, way, found, hold.value("select n from One") - before, sum(found.values()) - in_time))
     for way in WAYS:
         found, _ = leave(server, lambda login, i: request(login, f"select n, note from Done where n = {i}"), way, clients)
         rows.append(("a quick read", way, found, None, None))
@@ -162,7 +171,7 @@ def run(server, clients, rows):
         for way in WAYS:
             found, _ = leave(server, write(f"{kind} {way}", **more), way, clients)
             rows.append((kind, way, found, saved(hold, f"{kind} {way}"), None))
-    rows_for(hold, 0.4)
+    rows_for(server, hold, 0.4)
     for way in WAYS:
         found, _ = leave(server, lambda login, i: request(login, f"select count(*) from Slow as a where {SLOW}"), way, clients)
         rows.append(("a slow read", way, found, None, None))
@@ -190,7 +199,7 @@ def send_again(server, body):
 def run_waiting(server, clients, rows):
     """One request runs at a time, and a slow one is running."""
     hold = make_tables(server)
-    rows_for(hold, 0.2)
+    rows_for(server, hold, 0.2)
     for kind, way in [(kind, way) for kind in ("a write that waits", "a read that waits") for way in WAYS]:
         note, done = f"waits {way}" if "write" in kind else None, collections.Counter()
         for n in range(0, clients, 8):
@@ -224,8 +233,6 @@ def check(rows):
             yield f"{kind}, {way}: some began, and their clients had gone before their turn, {dict(found)}"
         if kind.startswith("left half way") and there > late:
             yield f"{kind}, {way}: {there} were saved, and all but {late} of their clients had gone before that"
-        if kind.startswith("left half way") and late > sum(found.values()) / 2:
-            yield f"{kind}, {way}: {late} clients left too late, so this shows nothing"
         if kind == "a slow read" and set(found) - {"client_left", RAN}:
             yield f"{kind}, {way}: some were answered, {dict(found)}"
         if kind == "a slow read" and found[RAN] > sum(found.values()) / 4:
