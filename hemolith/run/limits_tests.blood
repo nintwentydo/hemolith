@@ -180,6 +180,36 @@ test "the memory limit counts every buffer of rows" {
     }
 }
 
+test "the memory limit counts everything that a batch holds for a row" {
+    // If this fails, a batch holds more for each row than before, so change ROW_EXTRA to match.
+    assert std.mem.size_of<RowHead>() == ROW_EXTRA
+}
+
+test "the memory limit counts everything that's held for a row that a reference leads to" {
+    provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let store = store_with("create table T (n int)")?
+        defer MemoryStore.release(move store)
+        let fill = std.text.join(["insert into T set n = $i" for i in 0..30u64], "; ")
+        assert say(store, fill, Params.new(), anything).starts_with("changed 30")
+        let text = "select n from T"
+        let request = hemolith.query.parse(text)?
+        let known = Structure.unknown()
+        provide { Tables.InMemory(store) } {
+            Rows.structure(mut known)?
+            let r = new_runner(check(request, text, known, Params.new(), 0, anything)?, PLENTY, .None)?
+            let before = bytes_held(r)
+            let a_row = std.mem.size_of<RowHead>() + std.mem.size_of<hemolith.value.RowRef>()
+            for number in 1..=30u64 {
+                assert numbered_row(mut r, number_of_table(known.schema, "T"), number)? == .Some((number - 1).to_u32())
+                assert bytes_held(r) - before == r.followed.batch.bytes.len() + number * a_row
+            }
+            // Dropping some gives their room back.
+            drop_followed(mut r.followed, 10)
+            assert bytes_held(r) - before == r.followed.batch.bytes.len() + 10 * a_row
+        }
+    }
+}
+
 /// The least memory that a request can do with, give or take a hundred bytes.
 priv fn least_memory(store: MemoryStore, text: str) -> u64 needs { std.sys.Clock, std.sys.Random } {
     let (low, high) = (0u64, PLENTY.memory)

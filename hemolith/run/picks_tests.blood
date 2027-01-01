@@ -555,17 +555,18 @@ test "shortcuts: a limit stops a grouped read at the same place, whichever way i
 }
 
 /// Both ways share the code that finds a group and adds to a total, so comparing them can't show that it got cheaper or dearer. These are what the
-/// version before rows were picked took: units of work, bytes left over, and the least memory it could do with.
+/// version before rows were picked took: units of work, bytes left over, and the least memory it could do with. The memory has 2,048 bytes added,
+/// because each of the 256 rows in a batch now counts the 40 bytes that it really takes, and not 32.
 test "shortcuts: a grouped read costs what it did before rows were picked" {
     provide { std.sys.Clock.Fixed, std.sys.Random.Fixed } {
         let store = numbered_store(3_000) { i => i * 11 % 700 }?
         defer MemoryStore.release(move store)
         for (text, spent, unpaid, least) in [
-            ("select n, count(*) as many from T group by n", 3141u64, 1016u64, 465872u64),
-            ("select w, count(*) as many, sum(n) as total, min(n) as low, max(n) as high from T group by w", 3508, 226, 1671160),
-            ("select w, n, min(w) as low, count(distinct n) as many, sum(n * 2) as twice from T group by w, n", 3712, 558, 1367837),
-            ("select count(n) as many, sum(n) as total, max(w) as high, count(distinct w) as different from T", 3493, 316, 43931),
-            ("select n * 2 as twice, max(n) as high, count(*) as many from T where n < 300 group by n * 2 having sum(n) > 100", 3340, 355, 532632),
+            ("select n, count(*) as many from T group by n", 3141u64, 1016u64, 467920u64),
+            ("select w, count(*) as many, sum(n) as total, min(n) as low, max(n) as high from T group by w", 3508, 226, 1673208),
+            ("select w, n, min(w) as low, count(distinct n) as many, sum(n * 2) as twice from T group by w, n", 3712, 558, 1369885),
+            ("select count(n) as many, sum(n) as total, max(w) as high, count(distinct w) as different from T", 3493, 316, 45979),
+            ("select n * 2 as twice, max(n) as high, count(*) as many from T where n < 300 group by n * 2 having sum(n) > 100", 3340, 355, 534680),
         ] {
             let (whole, picked, _) = run_inside(store, text, Trying {}, anything)
             if whole.spent != spent || whole.unpaid != unpaid { dbg("$text took ${whole.spent} and ${whole.unpaid}") }

@@ -31,11 +31,18 @@ priv fn add_row(m: Here, mut d: Desk, tree: u64, spot: u64, number: u64, mut bat
     true
 }
 
+/// How long the row in these saved bytes is, and its ID. `.None` if they're too short for one, or if the ID can't be a row's.
+@inline
+priv fn row_in(b: [u8]) -> Option<(u64, std.Uuid)> {
+    let .Some(saved) = open_saved(b) else { return .None }
+    if !hemolith.value.is_v7(saved.id) { return .None }
+    .Some((saved.row.len(), saved.id))
+}
+
 /// Cuts off what's after the row form, now that a whole saved row is in the batch.
 @inline
 priv fn end_row(number: u64, start: u64, mut batch: hemolith.run.RowBatch) fails { hemolith.run.ReadError } {
-    let found: Option<(u64, std.Uuid)> = if open_saved(batch.bytes.view_of()[start..]) is .Some(saved) { .Some((saved.row.len(), saved.id)) } else { .None }
-    let .Some((len, id)) = found else {
+    let .Some((len, id)) = row_in(batch.bytes.view_of()[start..]) else {
         batch.start_row()
         fail damaged_row(number)
     }
@@ -46,8 +53,9 @@ priv fn end_row(number: u64, start: u64, mut batch: hemolith.run.RowBatch) fails
 /// Pages are mostly copied whole, and each row stays where it lies in its page. So all of a page's rows go in, even if the batch is full by
 /// then. Long rows are different. A page only says where they are, so each one has to be loaded, and that's only done while there's room.
 ///
-/// It looks at every key there is, so a damaged one is an error and never a row that's quietly missing. That's why a batch goes on right after
-/// the last row's key, and not at the next number: a damaged key could lie between the two. The first batch starts at the lowest key there can be.
+/// It looks at every key there is, and one that can't be a row's is an error, never a row that's quietly missing. That's why a batch goes on
+/// right after the last row's key, and not at the next number: a damaged key could lie between the two. The first batch starts at the lowest
+/// key there can be. A key that was changed into another row's number looks right here. Only the full check finds that.
 fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
     d.from.clear()
@@ -71,8 +79,7 @@ fn read_scan(m: Here, plan: Plan, mut d: Desk, table: u32, after: Option<u64>, m
                 (end, d.value.len())
             },
         }
-        let found: Option<(u64, std.Uuid)> = if open_saved(batch.bytes.view_of()[start..start + len]) is .Some(saved) { .Some((saved.row.len(), saved.id)) } else { .None }
-        let .Some((row, id)) = found else { fail damaged_row(number) }
+        let .Some((row, id)) = row_in(batch.bytes.view_of()[start..start + len]) else { fail damaged_row(number) }
         batch.add_lying(number, id, start, row)
     }
     more
@@ -100,9 +107,13 @@ fn read_find(m: Here, plan: Plan, mut d: Desk, table: u32, ids: [std.Uuid], mut 
 }
 
 /// Goes along the tree of IDs, and gets each row by its number, the way [[read_find]] does for one.
+///
+/// It looks at every key in the stretch, and one that can't be an ID is an error, never a row that's quietly missing. A stretch from the ID of
+/// all zeros starts at the lowest key there can be, because a damaged key could sort before that ID.
 fn read_in_order(m: Here, plan: Plan, mut d: Desk, table: u32, ids: hemolith.run.IdRange, backwards: bool, mut batch: hemolith.run.RowBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let t = need_table(plan, table)?
-    let from = id_key(ids.from)
+    let first = id_key(ids.from)
+    let from = if ids.from == std.Uuid.nil() { first[..0] } else { first[..] }
     let end = id_key(ids.to ?? std.Uuid.nil())
     let to: Option<[u8]> = if ids.to.is_some() { .Some(end) } else { .None }
     if ids.to is .Some(last) { if !(ids.from < last) { return false } }
@@ -208,6 +219,9 @@ fn push_target(mut out: Vec<u8>, several: bool, table: u32, number: u64) {
 /// Whether a reference's own field can point at rows of this table.
 fn can_point_at(index: IndexPlan, table: u32) -> bool { if index.parts[0].kind is .Reference(targets) { targets.contains(table) } else { false } }
 
+/// It looks at every key that starts with this target, and one that can't be a link's is an error, never a link that's quietly missing. So a
+/// batch goes on right after the last link's key, like [[read_scan]], and a key that's longer or shorter than a link's isn't believed. A key that
+/// was changed into a link to another row looks right here. Only the full check finds that, because it compares each link with its row.
 fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run.RowAt, after: Option<u64>, mut batch: hemolith.run.NumberBatch) -> bool needs { std.sys.Fs } fails { hemolith.run.ReadError } {
     let i = need_index(plan, index)?
     let _ = need_table(plan, target.table)?
@@ -216,12 +230,15 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     if target.number > MOST_ROWS || !can_point_at(plan.indexes[i], target.table) { return false }
     // Entries for a row that this request deleted stay until it finishes.
     if d.work.is_gone(target.table, target.number) { return false }
-    let .Some(first) = first_above(after) else { return false }
     d.from.clear()
     push_target(mut d.from, points.several, target.table, target.number)
+    let size = d.from.len() + 8
     let ends = after_all(d.from, mut d.to)
     let to: Option<[u8]> = if ends { .Some(d.to) } else { .None }
-    d.from.push_u64_be(first)
+    if after is .Some(n) {
+        d.from.push_u64_be(n)
+        d.from.push(0)
+    }
     let far = points.far.is_some()
     let far_table = if far && plan.indexes[i].parts[0].kind is .Reference(_) { far_table_of(plan, i, points) } else { 0 }
     let is_first = true
@@ -231,7 +248,8 @@ fn read_links(m: Here, plan: Plan, mut d: Desk, index: u32, target: hemolith.run
     // Links are small, so a part has as many of them as it can. Asking twice means finding the place again.
     d.trees.walk(m, plan.indexes[i].tree, plan.index_spot(i), d.from, to, .Forwards, MOST_COPIED, batch.room().saturating_add(1)) { key, value =>
         if !is_first && !batch.has_room() { more = true; return false }
-        let .Some(number) = last_number(key) else { is_bad = true; return false }
+        let number = if key.len() == size { last_number(key) ?? 0 } else { 0 }
+        if number == 0 { is_bad = true; return false }
         is_first = false
         if !far {
             batch.add(number)

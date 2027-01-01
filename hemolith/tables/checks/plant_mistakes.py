@@ -477,6 +477,8 @@ MISTAKES = [
      "ids_spot(t), from, to, way, batch.room().saturating_add(1))?", "ids_spot(t), from, to, way, MOST_COPIED)?"),
     ("damage right after a full batch is jumped over", "reads.blood",
      "            // Before asking for room, because", "            if !is_first && !batch.has_room() { return true }\n            // Before asking for room, because"),
+    ("a damaged key that sorts before every ID is left out of the order", "reads.blood",
+     "if ids.from == std.Uuid.nil() { first[..0] } else { first[..] }", "first[..]"),
     ("only the first part of the order of ID is read", "reads.blood",
      "        if !more { return false }\n        more = d.trees.next_part", "        if more || !more { return false }\n        more = d.trees.next_part"),
     ("a stretch of IDs has no end", "reads.blood",

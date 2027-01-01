@@ -123,6 +123,12 @@ MISTAKES = [
     # Links and reads
     ("links from a row that's gone are still there until the end", ROWS, (READS, "    if d.work.is_gone(target.table, target.number) { return false }\n", "")),
     ("the other end of a link can be a row that's gone", ROWS, (READS, "if work.is_gone(far_table, across.other) { 0 } else { across.other }", "across.other")),
+    ("links go on from the next number, so they pass over a damaged key in between", ROWS,
+     (READS, "        d.from.push_u64_be(n)\n        d.from.push(0)\n", "        d.from.push_u64_be(n + 1)\n")),
+    ("links start at the first number, so they pass over a damaged key below it", ROWS,
+     (READS, "        d.from.push_u64_be(n)\n        d.from.push(0)\n    }\n", "        d.from.push_u64_be(n)\n        d.from.push(0)\n    } else { d.from.push_u64_be(1) }\n")),
+    ("a link's key can be too long, and then it's from another row", ROWS,
+     (READS, "if key.len() == size { last_number(key) ?? 0 } else { 0 }", "last_number(key) ?? 0")),
     ("a target that's gone is still a target", ROWS, (READS, "            if work.is_gone(table, number) { last = number; repeats = 0; return true }\n", "")),
     ("a link that goes both ways is only found from one end", ROWS,
      (ENTRIES, "    if far != 0 { push_link(mut p, at, far, number, Across { other: near, side: BOTH_SIDES - points.side }) }\n", "")),
@@ -148,7 +154,8 @@ MISTAKES = [
     ("a batch that's full before a long row says that it's the last", ROWS, (READS, NO_ROOM, NO_ROOM.replace("true", "more"))),
     ("a long row cuts off the rows that come after it in the page", ROWS,
      (READS, "                let end = batch.bytes.len()\n", "                batch.start_row()\n                let end = batch.bytes.len()\n")),
-    ("a scan leaves out a damaged row", ROWS, (READS, "found else { fail damaged_row(number) }", "found else { continue }")),
+    ("a scan leaves out a damaged row", ROWS, (READS, "[start..start + len]) else { fail damaged_row(number) }", "[start..start + len]) else { continue }")),
+    ("a row with an ID that can't be one is given all the same", ROWS, (READS, "    if !hemolith.value.is_v7(saved.id) { return .None }\n", "")),
     ("a scan believes a key that can't be a row number", ROWS, (READS, "        if number == 0 || number > MOST_ROWS { fail damaged_row(0) }\n", "")),
     ("a scan doesn't see what its own request has changed", ROWS,
      (SOURCES, "    if t.is_writing() { return t.write[0].part_onto(m.s.inner, name, from, most, full, mut into, mut t.places) catch { e => fail page_fault(e) } }\n", "")),
@@ -157,6 +164,7 @@ MISTAKES = [
       "    let tree = newest.tree(name) catch { e => fail page_fault(e) }\n    tree.part_onto(")),
     ("only half of a scan's buffer counts towards the memory of its request", ROWS,
      ("../run/loops.blood", "    let size = s.batch.bytes.len() + s.batch.len()", "    let size = s.batch.bytes.len() / 2 + s.batch.len()")),
+    ("the memory of a request counts 32 bytes for a row that takes 40", ROWS, ("../run/loops.blood", "priv const ROW_EXTRA: u64 = 40", "priv const ROW_EXTRA: u64 = 32")),
 
     # Keys and older rows
     ("a key can be longer than the store takes", ROWS, (ENTRIES, "    if key > hemolith.pages.MAX_KEY { fail", "    if key > hemolith.pages.MAX_KEY * 2 { fail")),

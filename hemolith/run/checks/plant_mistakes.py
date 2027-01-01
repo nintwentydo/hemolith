@@ -347,6 +347,8 @@ MISTAKES = [
      "            pay_for_bytes(mut r, BYTES_PER_PART)?\n            is_out", "            is_out"),
     ("what counting took stays counted as memory", "tally.blood",
      "    let_go(mut r, t.found.len() * TALLIED_BYTES + left_out.len() * std.mem.size_of<EndTest>())\n", ""),
+    ("only the bytes of a row that a reference leads to are counted as memory", "runner.blood",
+     " + r.followed.rows.len() * FOLLOWED_EXTRA", ""),
     ("how many routes each group has isn't counted as memory", "runner.blood",
      " + r.counts.len() * std.mem.size_of<u64>()", ""),
     ("a request that counts routes doesn't start over when that ran out of something", "walks.blood",
@@ -505,7 +507,7 @@ MISTAKES = [
 
 # The tests that have to notice. Most mistakes show in what a request says.
 # A mistake can make a test go on for ever. Stopping at the first one that fails keeps that to one time limit.
-TESTS = ("blood", "test", "hemolith.run", "hemolith.graph", "-x", "-k", "shortcuts:", "-k", "a walk that stops part way")
+TESTS = ("blood", "test", "hemolith.run", "hemolith.graph", "-x", "-k", "shortcuts:", "-k", "a walk that stops part way", "-k", "held for a row that a reference leads to")
 
 
 def run(folder, seconds, *command):

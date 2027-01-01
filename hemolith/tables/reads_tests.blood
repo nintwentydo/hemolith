@@ -203,3 +203,216 @@ test "reads: row number 0 has no links, not even from rows whose reference is mi
         }
     }
 }
+
+/// Reads every link of row 1 of `table`, with room for this many at a time. Gives how many good ones came before the error, or `.None` if
+/// something was wrong or missing and there was no error.
+priv fn links_before_the_error(index: u32, table: u32, room: u64) -> Option<u64> needs { hemolith.run.Rows } {
+    let numbers = hemolith.run.NumberBatch.new()
+    let seen: u64 = 0
+    loop {
+        numbers.reset(room)
+        match (try hemolith.run.Rows.links(index, hemolith.run.RowAt { table, number: 1 }, if seen == 0 { .None } else { .Some(seen) }, mut numbers)) {
+            .Ok(more) => {
+                for n in numbers.numbers() { seen += 1; if n != seen { return .None } }
+                if !more || numbers.len() == 0 { return .None }
+            },
+            .Err(e) => return if e == fault("damaged_entry", links_tree(index)) { .Some(seen) } else { .None },
+        }
+    }
+}
+
+test "reads: a link whose key is damaged is an error, wherever the batch before it ended" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        // One tree for one target table, one for several, and one that has both ends of a link.
+        let db = database_of([
+            new_table("P", [int_field("n")], [], .None), new_table("Q", [int_field("n")], [], .None),
+            new_table("C", [ref_field("one", ["P"], .Restrict), ref_field("either", ["P", "Q"], .Restrict)], [], .None),
+            new_table("L", [end_field("a", "P", .Restrict), end_field("b", "P", .Restrict)], [], .Some(.Between { a: "a", b: "b" })),
+        ])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let last: u64 = 20
+        let (p, trees) = {
+            let m = s.start()?
+            defer m.close()
+            let schema = m.schema()
+            let p = number_of_table(schema, "P")
+            provide { Tables.Stored(m) } {
+                begin_now()?
+                for i in 1u64..=2 { let _ = put_row(schema, "P", i, [])? }
+                for i in 1..=last { let _ = put_row(schema, "C", 100 + i, [("one", ref_to(p, 1)), ("either", ref_to(p, 1))])? }
+                for i in 1..=last { let _ = put_row(schema, "L", 200 + i, [("a", ref_to(p, 1)), ("b", ref_to(p, 2))])? }
+                save_it()?
+            }
+            (p, [(index_of(schema, "C", "one"), false), (index_of(schema, "C", "either"), true), (index_of(schema, "L", "a"), false)])
+        }
+        for (index, several) in trees {
+            let target: Vec<u8> = []
+            push_target(mut target, several, p, 1)
+            for n in 1..=last {
+                let own = target.clone()
+                own.push_u64_be(n)
+                // Each link in turn moves to just after the one before it, and then to just after where it was. All the others are fine.
+                let ends: Vec<Vec<u8>> = [after_key(n - 1), after_key(n)]
+                if n == 1 { for end in [Vec.new<u8>(), Vec.filled<u8>(7, 0), number_key(0).to_vec()] { ends.push(end.clone()) } }
+                if n == last { for number in [MOST_ROWS + 1, std.u64.MAX] { ends.push(number_key(number).to_vec()) } }
+                let value = saved_at(s, links_tree(index), own)?
+                for end in ends {
+                    let key = target.clone()
+                    key.push_bytes(end)
+                    meddle(s, links_tree(index), own, .None)?
+                    meddle(s, links_tree(index), key, .Some(value.clone()))?
+                    {
+                        let m = s.start()?
+                        defer m.close()
+                        provide { Tables.Stored(m) } {
+                            for room in [1u64, 2, 3, last - 1, last, last + 1, 1000] {
+                                let good = links_before_the_error(index, p, room)
+                                // With room for one at a time, it gets to the last good one first.
+                                assert good is .Some(seen) && seen < n && (room > 1 || seen == n - 1)
+                            }
+                        }
+                    }
+                    meddle(s, links_tree(index), key, .None)?
+                    meddle(s, links_tree(index), own, .Some(value.clone()))?
+                }
+            }
+            let m = s.start()?
+            defer m.close()
+            provide { Tables.Stored(m) } { assert [x.0 for x in links_by(3, index, p, 1)?] == [i for i in 1..=last] }
+        }
+    }
+}
+
+/// Adds rows 1 to `last` to T, with those IDs and numbers, and gives T's number. Every sixth one is saved outside its page.
+priv fn fill_in_order(mut s: Session, last: u64) -> u32 needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Error, hemolith.run.ChangeError } {
+    let m = s.start()?
+    defer m.close()
+    provide { Tables.Stored(m) } {
+        begin_now()?
+        for i in 1..=last { assert put_row(m.schema(), "T", i, [("body", .Text("a".repeat(if i % 6 == 2 { 9_000 } else { 50 })))])? == i }
+        save_it()?
+    }
+    number_of_table(m.schema(), "T")
+}
+
+test "reads: a row whose ID can't be one is an error in order of ID, even if the tree of IDs has the same one" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let last: u64 = 9
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let table = fill_in_order(mut s, last)?
+        for n in [1u64, 2, 5, last] {
+            let good = saved_at(s, rows_tree(table), number_key(n))?
+            let own = id_key(uid(n)).to_vec()
+            // Only zeros, only ones, another version, and the right version but not the right kind of UUID.
+            for id in [std.Uuid.nil(), std.Uuid { hi: std.u64.MAX, lo: std.u64.MAX }, std.Uuid { hi: uid(n).hi ^ 0x3000, lo: uid(n).lo }, std.Uuid { hi: uid(n).hi, lo: n }] {
+                let bad = good.clone()
+                bad.truncate(good.len() - 16)
+                push_id(mut bad, id)
+                meddle(s, rows_tree(table), number_key(n), .Some(bad))?
+                for both_have_it in [false, true] {
+                    if both_have_it {
+                        meddle(s, ids_tree(table), own, .None)?
+                        meddle(s, ids_tree(table), id_key(id), .Some(number_key(n).to_vec()))?
+                    }
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        for backwards in [false, true] {
+                            for rows in [1u64, 2, 100] {
+                                let batch = hemolith.run.RowBatch.new()
+                                let left = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+                                let why: Option<hemolith.run.ReadError> = .None
+                                for _ in 0..last {
+                                    batch.reset(rows, 1_000_000)
+                                    match (try hemolith.run.Rows.in_order(table, left, backwards, mut batch)) {
+                                        .Err(e) => { why = .Some(e); break },
+                                        .Ok(more) => {
+                                            for i in 0..batch.len() { assert batch.number(i) != n && batch.id(i) == uid(batch.number(i)) }
+                                            if !more { break }
+                                            let end = batch.id(batch.len() - 1)
+                                            if backwards { left.to = .Some(end) } else { left.from = std.Uuid { hi: end.hi, lo: end.lo + 1 } }
+                                        },
+                                    }
+                                }
+                                if why != .Some(fault("damaged_row", n)) { dbg("row $n with the ID $id, in both $both_have_it, backwards $backwards, $rows rows: $why") }
+                                assert why == .Some(fault("damaged_row", n))
+                            }
+                        }
+                    }
+                }
+                meddle(s, ids_tree(table), id_key(id), .None)?
+                meddle(s, ids_tree(table), own, .Some(number_key(n).to_vec()))?
+                meddle(s, rows_tree(table), number_key(n), .Some(good.clone()))?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
+
+/// How a read in order of ID ends, in batches of one size: how many rows came first, and the error if there was one. It stops at a row that isn't
+/// the next one in line.
+priv fn in_order_until(table: u32, last: u64, backwards: bool, rows: u64, bytes: u64) -> (u64, Option<hemolith.run.ReadError>) needs { hemolith.run.Rows } {
+    let batch = hemolith.run.RowBatch.new()
+    let left = hemolith.run.IdRange { from: std.Uuid.nil(), to: .None }
+    let seen: u64 = 0
+    while true {
+        batch.reset(rows, bytes)
+        let more = match (try hemolith.run.Rows.in_order(table, left, backwards, mut batch)) { .Ok(more) => more, .Err(e) => return (seen, .Some(e)) }
+        for i in 0..batch.len() {
+            if batch.id(i) != uid(if backwards { last - seen } else { seen + 1 }) { return (seen, .None) }
+            seen += 1
+        }
+        if !more { break }
+        let end = batch.id(batch.len() - 1)
+        if backwards { left.to = .Some(end) } else { left.from = std.Uuid { hi: end.hi, lo: end.lo + 1 } }
+    }
+    (seen, .None)
+}
+
+test "reads: a damaged key among the IDs is an error in order of ID, wherever the batch before it ended" {
+    provide { std.sys.MemFs, hemolith.direct.Disk.Plain, std.sys.Clock.Fixed, std.sys.Random.Fixed } {
+        let last: u64 = 14
+        let db = database_of([new_table("T", [text_field("body")], [], .None)])?
+        defer db.close()
+        let s = db.open_session()?
+        defer s.close()
+        let table = fill_in_order(mut s, last)?
+        let tree = ids_tree(table)
+        for n in 1..=last {
+            let own = id_key(uid(n)).to_vec()
+            let value = saved_at(s, tree, own)?
+            // This row's ID moves to just after the one before it, and then to just after where it was. All the others are fine.
+            let ends: Vec<Vec<u8>> = [both(id_key(uid(n - 1)), [0u8]), both(own, [0u8])]
+            if n == 1 { for bytes in [0u64, 7, 15] { ends.push(Vec.filled<u8>(bytes, 0)) } }
+            if n == last { for bytes in [1u64, 15, 17] { ends.push(Vec.filled<u8>(bytes, 255)) } }
+            for key in ends {
+                meddle(s, tree, own, .None)?
+                meddle(s, tree, key, .Some(value.clone()))?
+                {
+                    let m = s.start()?
+                    defer m.close()
+                    provide { Tables.Stored(m) } {
+                        for backwards in [false, true] {
+                            for rows in [1u64, 2, 3, last - 1, last, last + 1, 100] {
+                                for bytes in [1u64, 120, 1_000_000] {
+                                    let (seen, why) = in_order_until(table, last, backwards, rows, bytes)
+                                    let is_right = why == .Some(fault("damaged_entry", tree)) && seen <= if backwards { last - n } else { n - 1 }
+                                    if !is_right { dbg("row $n moved to $key, backwards $backwards, $rows rows, $bytes bytes: $why after $seen") }
+                                    assert is_right
+                                }
+                            }
+                        }
+                    }
+                }
+                meddle(s, tree, key, .None)?
+                meddle(s, tree, own, .Some(value.clone()))?
+            }
+        }
+        check_all_is_well(mut s)?
+    }
+}
