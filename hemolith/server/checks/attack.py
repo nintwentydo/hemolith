@@ -1454,7 +1454,7 @@ def bodies_cost_what_is_counted(server, ann):
     for name, names in {"131,000 names": many, "one long name that's written out": ["\n" + "x" * (MB - 100)]}.items():
         value = json.dumps(dict.fromkeys(names, 1), separators=(",", ":")).encode()
         body = query("who", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
-        # Linux counts what a process has for each processor by itself, and what it says can be some MB out if the threads are on several.
+        # On one processor, because Linux counts on each by itself and adds that up later. With several it can say some MB too little.
         with Server(server.program, before=["taskset", "-c", str(random.choice(sorted(os.sched_getaffinity(0))))]) as fresh:
             c, h = fresh.client(timeout=30), Hanging(fresh)
             h.next_hangs("run")
@@ -1468,7 +1468,10 @@ def bodies_cost_what_is_counted(server, ann):
             h.let_go("run")
             t.join()
             used = fresh.memory("VmHWM") - before
-            expect(code_of(got[0][1]) == "ok" and used <= counted, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
+            # A buffer that grows is copied to one twice as long. The old ones are free then, but the C library can still keep them for the
+            # next one who needs memory. Together they're no longer than the body, and there's one for the body and one for what's read from it.
+            kept = 2 * len(body)
+            expect(code_of(got[0][1]) == "ok" and used <= counted + kept, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
             print(f"      JSON with {name} was counted as {counted / MB:.1f} MB, and used {used / MB:.1f} MB")
 
 
