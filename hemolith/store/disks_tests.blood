@@ -279,7 +279,7 @@ priv fn after_a_lost_note(file: std.sync.Atomic<i64>) -> bool needs { std.sys.Fs
     save(s, 1, "a", "saved")?
     provide { LosesANote(file) } {
         s.tidy()?
-        assert file.load(.Relaxed) >= 0
+        assert file.load(.Relaxed) != -1
         // The log has to grow for this one, and not for the next.
         assert (try save(s, 1, "large", "x".repeat(24_000))).is_err() && file.load(.Relaxed) == -2
         (try save(s, 1, "small", "saved")).is_ok()

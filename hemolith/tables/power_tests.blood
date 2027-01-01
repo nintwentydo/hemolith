@@ -336,11 +336,11 @@ priv layer DiskState(): Disk {
     fn let_write_go() { free_write.count_down() }
 }
 
-priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+priv fn open_number(fd: std.os.Fd) -> u64 { (fd.borrow().virtual_id() ?? 0).to_u64() - 1000 }
 
 /// The file calls that the store makes, answered by the pretend disk.
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Disk } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Disk.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.Fd.virtual(Disk.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?.to_u32()) ?? fail std.sys.io(.Other { code: std.os.EBADF }, path) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Disk.find(path).is_some() }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         let .Some(file) = Disk.find(path) else { fail std.sys.io(.NotFound, path) }

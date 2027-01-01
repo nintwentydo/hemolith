@@ -2,7 +2,7 @@
 
 This page builds Hemolith, sets it up, and makes a small database of shipments. Then it asks some questions, changes a cost, and stops the server without warning to show that nothing is lost.
 
-Copy each block into a terminal, in order. You need Linux, [Blood](https://blood-lang.org/) 0.0.27, `curl` and Python 3.
+Copy each block into a terminal, in order. You need Linux, [Blood](https://blood-lang.org/) 0.0.30, `curl` and Python 3.
 
 > Hemolith is new, and there's no release yet. It has [known faults](differences.md#known-faults), so never keep your only copy of anything in it.
 

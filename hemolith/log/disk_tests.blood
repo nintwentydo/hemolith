@@ -303,11 +303,11 @@ priv fn note_size(mut f: DiskFile, turn: u64) {
     if f.sizes[f.sizes.len() - 1].len != len { f.sizes.push(Size { turn, len }) }
 }
 
-priv fn slot_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+priv fn slot_of(fd: std.os.Fd) -> u64 { (fd.borrow().virtual_id() ?? 0).to_u64() - 1000 }
 
 /// The log's own file calls, answered by the pretend disk.
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Drive.open(path, how is .ReadWriteCreateNew)?) }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.Fd.virtual(Drive.open(path, how is .ReadWriteCreateNew)?.to_u32()) ?? fail std.sys.io(.Other { code: std.os.EBADF }, path) }
     fn size(fd: std.os.Fd) -> u64 fails { std.sys.IoError } { Drive.size(slot_of(fd)) }
     fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { Drive.read_at(slot_of(fd), at, len, mut into)? }
     fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } { Drive.write_at(slot_of(fd), at, bytes)? }

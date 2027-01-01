@@ -527,12 +527,12 @@ priv fn dying(d: DiskState, file: u64) -> bool { d.faults.dies != 0 && file == 1
 
 /// Each time a file is opened it gets its own number, which also says which file it is.
 priv const MOST_FILES: u64 = 64
-priv fn number_of(fd: std.os.Fd) -> u64 { (fd.borrow().raw_fd() - 1000).to_u64() }
+priv fn number_of(fd: std.os.Fd) -> u64 { (fd.borrow().virtual_id() ?? 0).to_u64() - 1000 }
 priv fn slot_of(fd: std.os.Fd) -> u64 { number_of(fd) % MOST_FILES }
 
 /// The store's own file calls, answered by the pretend disk.
 priv layer DiskFs: std.sys.Fs needs { std.sys.Fs, Drive } {
-    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.from_raw(Drive.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?) }
+    fn open(path: str, how: std.sys.OpenHow) -> std.os.Fd fails { std.sys.IoError } { std.os.Fd.virtual(Drive.open(path, how is .ReadWriteCreate | .ReadWriteCreateNew, how is .ReadWriteCreateNew)?.to_u32()) ?? fail std.sys.io(.Other { code: std.os.EBADF }, path) }
     fn exists(path: str) -> bool fails { std.sys.IoError } { Drive.exists(path) }
     fn stat(path: str) -> std.sys.Stat fails { std.sys.IoError } {
         if !Drive.exists(path) { fail std.sys.io(.NotFound, path) }
