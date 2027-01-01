@@ -1,6 +1,0 @@
-Package {
-    name: "hemolith.log_check"
-    entry: "hemolith.log_check.main"
-    caps: [.Fs, .Stdio, .Env, .Clock, .Scheduler]
-    deps: [Dep { name: "hemolith.log", caps: [.Fs] }]
-}

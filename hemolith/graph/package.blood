@@ -1,5 +1,0 @@
-Package {
-    name: "hemolith.graph"
-    caps: []
-    test_caps: [.Fs, .Env, .Stdio]
-}

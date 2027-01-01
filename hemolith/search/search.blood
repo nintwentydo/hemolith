@@ -1,2 +1,0 @@
-/// Splits text into words, ranks matches and compares vectors.
-namespace hemolith.search

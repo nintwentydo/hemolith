@@ -1,10 +1,4 @@
 Workspace {
     toolchain: "0.0.30"
-    members: ["hemolith/*", "hemolith/server/stand_in", "hemolith/client/driver"]
-    // What Blood's own `http` package reaches through what it's built on.
-    grants: [
-        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] },
-        Grant { via: ["http", "tls"], source: .Blood, caps: [.Fs] },
-        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] },
-    ]
+    members: []
 }

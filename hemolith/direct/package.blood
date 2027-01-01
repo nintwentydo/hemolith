@@ -1,6 +1,0 @@
-Package {
-    name: "hemolith.direct"
-    caps: [.Fs]
-    // Only what Blood's own `std.os` does with the C library, and Linux's flag for reading straight from the disk.
-    ffi: Ffi {}
-}

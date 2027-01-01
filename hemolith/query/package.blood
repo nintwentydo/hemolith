@@ -1,9 +1,0 @@
-Package {
-    name: "hemolith.query"
-    caps: []
-    // Only the tests need another package: everything `hemolith.schema` prints has to be readable here.
-    test_deps: [Dep { name: "hemolith.schema", caps: [] }, Dep { name: "hemolith.value", caps: [] }]
-    // The tests read the case files and where to find a bigger set of them, and run the deepest
-    // requests in a thread with a small stack.
-    test_caps: [.Fs, .Env, .Scheduler]
-}

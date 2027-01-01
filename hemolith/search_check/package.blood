@@ -1,7 +1,0 @@
-Package {
-    name: "hemolith.search_check"
-    entry: "hemolith.search_check.main"
-    // `.Fs` is only for the test that keeps an index in a file.
-    caps: [.Stdio, .Env, .Scheduler, .Fs]
-    deps: [Dep { name: "hemolith.search", caps: [] }]
-}

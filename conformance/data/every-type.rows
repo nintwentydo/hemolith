@@ -1,8 +1,0 @@
-# In every column, row 3 comes first, then rows 2 and 4 with one value between them, then row 1, then row 6. Row 5 has nothing.
-table Sample n whole price rate word raw step day clock moment
-r1 [1, 2, "2.00", 2.5, "a", "01", "high", "2026-10-01", "09:30:00.5", "2026-12-31T09:30:00.5Z"]
-r2 [2, -9, "-9.50", -9.5, "Z", "00ff", "mid", "2026-09-30", "09:30:00", "2026-12-31T09:30:00Z"]
-r3 [3, -10, "-10.00", -10.5, "", "", "low", "0999-12-31", "00:00:00", "1969-12-31T23:59:59Z"]
-r4 [4, -9, "-9.50", -9.5, "Z", "00ff", "mid", "2026-09-30", "09:30:00", "2026-12-31T09:30:00Z"]
-r5 [5, null, null, null, null, null, null, null, null, null]
-r6 [6, 10, "10.00", 10.5, "é", "ff", "top", "9999-12-31", "23:59:59.999999", "9999-12-31T23:59:59Z"]

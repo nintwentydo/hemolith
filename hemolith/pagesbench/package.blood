@@ -1,6 +1,0 @@
-Package {
-    name: "hemolith.pagesbench"
-    caps: [.Fs, .Stdio, .Env]
-    entry: "hemolith.pagesbench.main"
-    deps: [Dep { name: "hemolith.pages", caps: [.Fs] }]
-}

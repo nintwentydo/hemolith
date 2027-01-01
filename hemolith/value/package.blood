@@ -1,6 +1,0 @@
-Package {
-    name: "hemolith.value"
-    caps: []
-    deps: [Dep { name: "decimal", source: .Blood, caps: [] }, Dep { name: "uint", source: .Blood, caps: [] }]
-    test_caps: [.Clock, .Env, .Fs, .Random]
-}

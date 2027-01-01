@@ -1,6 +1,0 @@
-Package {
-    name: "hemolith.wire"
-    caps: []
-    deps: [Dep { name: "hemolith.value", caps: [] }, Dep { name: "decimal", source: .Blood, caps: [] }]
-    test_deps: [Dep { name: "verify", source: .Blood }]
-}

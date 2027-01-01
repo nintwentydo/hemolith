@@ -1,9 +1,0 @@
-Package {
-    name: "hemolith.cache_bench"
-    entry: "hemolith.cache_bench.main"
-    caps: [.Fs, .Stdio, .Env, .Scheduler]
-    deps: [
-        Dep { name: "hemolith.cache", caps: [.Fs, .Scheduler] }
-        Dep { name: "hemolith.pages", caps: [.Fs] }
-    ]
-}

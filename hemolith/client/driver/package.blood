@@ -1,9 +1,0 @@
-Package {
-    name: "client_driver"
-    entry: "client_driver.main"
-    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
-    deps: [
-        Dep { name: "hemolith.client", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] },
-        Dep { name: "hemolith.wire", caps: [] },
-    ]
-}

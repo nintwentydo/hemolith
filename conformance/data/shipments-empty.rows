@@ -1,6 +1,0 @@
-# Rows from the language trial.
-schema shipments
-table Warehouse name
-table Inspector name
-table Shipment number origin destination cost weight
-table Inspection number inspector shipment

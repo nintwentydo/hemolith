@@ -1,5 +1,0 @@
-Package {
-    name: "hemolith.search"
-    caps: []
-    test_caps: [.Scheduler]
-}

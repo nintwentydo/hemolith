@@ -1,8 +1,0 @@
-# Rows from the language trial.
-schema shop
-table Customer email name phone
-table Product name stock
-table Purchase number customer status shipping
-table Line number order product qty price
-table Person handle
-table Knows a b

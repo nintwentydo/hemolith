@@ -1,9 +1,0 @@
-// Which layers there are to check.
-namespace hemolith.tables_check
-
-priv fn serve(c: Cuts, layer_name: str) -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.sys.Random, SetClock, hemolith.direct.Disk } {
-    if layer_name == "memory" { return serve_memory(c) }
-    if layer_name == "stored" { return serve_stored(c) }
-    std.sys.Stdio.eprintln("no such layer: $layer_name")
-    2
-}
