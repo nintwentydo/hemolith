@@ -12,6 +12,7 @@ Without --program it builds the stand-in first.
 
 import argparse
 import contextlib
+import itertools
 import json
 import os
 import random
@@ -462,13 +463,11 @@ def never_a_gap(server, ann):
 def here_before_its_time_was_up(server, ann):
     """The body arrives at once, but the server only gets to it after the time is up, because the login took so long. That isn't the
     client's fault. Twice on one connection, because what counted for one request mustn't change the next."""
-    idle, h = server.client(), Hanging(server)
+    h = Hanging(server)
     s = connect(server.port)
     in_one_chunk = b"%x\r\n%s\r\n0\r\n\r\n" % (len(GOOD_BODY), GOOD_BODY)
     for body, kind in ((GOOD_BODY, b"Content-Length: %d" % len(GOOD_BODY)), (in_one_chunk, b"Transfer-Encoding: chunked")):
-        for end in ("hangs", "go"):
-            h.file("log_in", end).unlink(missing_ok=True)
-        idle.value("hang log_in")
+        h.next_hangs("log_in")
         s.sendall(post(ann, b"", kind, length=False))
         h.wait_for("log_in")
         s.sendall(body)
@@ -1301,6 +1300,43 @@ def too_many_bodies(server, ann):
     expect(server.client().value("who", {"a": "x" * 900_000}) == "ann", "the room wasn't given back")
 
 
+def names_need_room(server, ann):
+    """JSON with very many names takes far more memory than its own length, so the server makes room for that before it reads them.
+    One that needs all the room there is gets in once it's alone."""
+    names, h = 70_000, Hanging(server)
+    many = {"j": {"json": {str(i): 1 for i in range(names)}}}
+    plain = {"a": "x" * len(json.dumps(many))}
+    for chunked in (False, True):
+        for parameters, has_names in ((plain, False), (many, True)):
+            body = query("who", parameters=parameters)
+            s = connect(server.port, 20)
+            h.next_hangs("run")
+            s.sendall(post(ann, b"", b"Transfer-Encoding: chunked", length=False) + in_chunks(body, 65_536) if chunked else post(ann, body))
+            # It has all it needs by then, and keeps it until it's let go.
+            h.wait_for("run")
+            held = server.held()["bodies"]
+            h.let_go("run")
+            # 24 bytes for each, and twice that again while the list of them moves.
+            least = 3 * len(body) + (names - 10_000) * 72
+            expect((held >= least) == has_names, f"{len(body)} bytes with{'' if has_names else 'out'} {names} names hold {held}, chunked: {chunked}")
+            expect(s.recv(100).startswith(b"HTTP/1.1 200 "), "it didn't work")
+            s.close()
+            all_room_is_free(server)
+    # With only just enough room for the biggest body without names.
+    with Server(server.program, max_bodies_bytes=6 * MB, max_body_bytes=MB, max_structure_body_bytes=MB, max_manage_body_bytes=MB) as small:
+        login = basic("ann", small.passwords["ann"]).encode()
+        expect(small.client().value("who", many) == "ann", "a body with many names never gets in")
+        other = connect(small.port)
+        other.sendall(post(login, b"", b"Content-Length: 100", length=False) + b" ")
+        wait_until_held(small, "bodies")
+        try:
+            small.client().value("who", many)
+            expect(False, "a body with many names got in beside another one, and there's no room for both")
+        except Refused as e:
+            expect((e.status, e.code) == (503, "too_many_bodies"), f"got {e.status} {e.code}")
+        other.close()
+
+
 def v7():
     now = int(time.time() * 1000)
     return f"{now >> 16:08x}-{now & 0xffff:04x}-7{random.randrange(1 << 12):03x}-8{random.randrange(1 << 12):03x}-{random.randrange(1 << 48):012x}"
@@ -1413,6 +1449,30 @@ def bodies_cost_what_is_counted(server, ann):
         expect(set(codes) <= {"ok", "too_many_bodies"} and codes.count("ok") >= 3, f"{name}: got {codes}")
         expect(most <= counted, f"{name}: used {most / MB:.1f} MB, and only {counted / MB:.1f} MB was counted")
         print(f"      {codes.count('ok')} of 8 bodies with {name} were let in, counted as {counted / MB:.0f} MB, and used {most / MB:.0f} MB")
+    # What names in JSON take is only there for a moment, so this goes by the most that a new server had.
+    many = ["".join(name) for name in itertools.islice(itertools.product("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ", repeat=3), 131_000)]
+    for name, names in {"131,000 names": many, "one long name that's written out": ["\n" + "x" * (MB - 100)]}.items():
+        value = json.dumps(dict.fromkeys(names, 1), separators=(",", ":")).encode()
+        body = query("who", parameters={"a": {"json": "here"}}).replace(b'"here"', value)
+        # On one processor, because Linux counts on each by itself and adds that up later. With several it can say some MB too little.
+        with Server(server.program, before=["taskset", "-c", str(random.choice(sorted(os.sched_getaffinity(0))))]) as fresh:
+            c, h = fresh.client(timeout=30), Hanging(fresh)
+            h.next_hangs("run")
+            before, got = fresh.memory_now(), []
+            # From here on, the most is what it has now.
+            Path(f"/proc/{fresh.process.pid}/clear_refs").write_text("5")
+            t = threading.Thread(target=lambda: got.append(c.send(body)))
+            t.start()
+            h.wait_for("run")
+            counted = fresh.held()["bodies"]
+            h.let_go("run")
+            t.join()
+            used = fresh.memory("VmHWM") - before
+            # A buffer that grows is copied to one twice as long. The old ones are free then, but the C library can still keep them for the
+            # next one who needs memory. Together they're no longer than the body, and there's one for the body and one for what's read from it.
+            kept = 2 * len(body)
+            expect(code_of(got[0][1]) == "ok" and used <= counted + kept, f"JSON with {name}: got {got[0][0]}, used {used / MB:.1f} MB, and {counted / MB:.1f} MB was counted")
+            print(f"      JSON with {name} was counted as {counted / MB:.1f} MB, and used {used / MB:.1f} MB")
 
 
 def leaving_gives_memory_back(server, ann):
@@ -2425,6 +2485,12 @@ class Hanging:
     def file(self, place, end):
         return self.server.folder / f"users.{place}.{end}"
 
+    def next_hangs(self, place):
+        """The next call there hangs until it's let go, also if one has hung there before."""
+        for end in ("hangs", "go"):
+            self.file(place, end).unlink(missing_ok=True)
+        self.server.client().value(f"hang {place}")
+
     def wait_until(self, what, is_true):
         begun = self.now()
         while not is_true():
@@ -2682,6 +2748,7 @@ SLOW_ATTACKS = [
     ("too many connections", too_many_connections, {"connections": 20, "idle_time_ms": 60_000}, 0),
     ("too many requests", too_busy, {"running": 2, "turn_wait_ms": 300}, 0),
     ("too many requests to one database", one_database_has_most, {"running": 4, "turn_wait_ms": 300}, 0),
+    ("names need room", names_need_room, {}, 0),
     ("too many bodies", too_many_bodies, {"max_body_bytes": MB, "max_structure_body_bytes": MB, "max_bodies_bytes": 10 * MB}, 0),
     ("more memory than there is", more_memory_than_there_is, {**MEMORY, "query_reading_bytes": 32 * MB, "max_reading_bytes": 128 * MB, "structure_reading_bytes": 16 * MB}, 0),
     ("two structures at once", two_structures_at_once, {**MEMORY, "structure_reading_bytes": 16 * MB, "max_body_bytes": MB, "turn_wait_ms": 200}, 0),

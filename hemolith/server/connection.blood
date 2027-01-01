@@ -73,9 +73,8 @@ priv fn one_request(fd: std.os.Fd, mut c: Conn, shared: Shared) -> bool
     leave(move room, shared)
     end_and_log(shared.progress[c.thread], shared.log, mut c.line, number, std.sys.Clock.now() - started, outcome)
     shrink(mut c)
-    // Not before this, because all that it used has only been freed now. It looks first, so that threads don't take turns to
-    // write what's there already.
-    if !shared.leftovers.load(.Acquire) { shared.leftovers.store(true, .Release) }
+    // Not before this, because all that it used has only been freed now.
+    note_freed(shared)
     c.answered = true
     keep && phase(shared) == SERVING
 }
@@ -87,6 +86,13 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
     needs { Database, Management, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let whole = false
     let ready = try prepare(fd, mut c, started, mut room, mut whole, mut outcome, shared)
+    if ready is .Err(_) {
+        // What has arrived goes before its room does, because others can use that while this client reads its answer. If the request isn't
+        // whole, nothing reads any more of it.
+        if !whole { c.rx.clear() }
+        shrink(mut c)
+        note_freed(shared)
+    }
     match move ready {
         .Ok(.Run(p)) => run_request(fd, mut c, move p, started, mut room, mut outcome, shared),
         .Ok(.Manage(p)) => run_managing(fd, mut c, move p, mut room, mut outcome, shared),
@@ -100,7 +106,6 @@ priv fn answer_request(fd: std.os.Fd, mut c: Conn, started: u64, mut room: Room,
         },
         .Err(.Left) => { outcome.code = "client_left"; false },
         .Err(.Refused(r)) => {
-            // Its body has gone, so others can use the room while this one reads its answer.
             give_back(mut room, shared)
             outcome.status = r.status
             outcome.code = r.error.code.clone()
@@ -261,6 +266,7 @@ priv fn read_body<T>(fd: std.os.Fd, mut c: Conn, length: u64, mut room: Room, un
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stopped } {
     hold_body(mut room, length, shared)?
     while c.rx.len() < length { more_body(fd, mut c, until, shared)? }
+    hold_names(mut room, part(c.rx.view_of(), 0, length), shared)?
     let request = parse(part(c.rx.view_of(), 0, length))
     c.rx.consume(length)
     shrink(mut c)
@@ -287,5 +293,6 @@ priv fn read_chunks<T>(fd: std.os.Fd, mut c: Conn, path: Path, mut room: Room, u
         more_body(fd, mut c, until, shared)?
     }
     shrink(mut c)
+    hold_names(mut room, body.view_of(), shared)?
     parse(body.view_of())
 }

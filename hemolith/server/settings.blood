@@ -32,8 +32,9 @@ pub struct Settings {
     pub max_structure_body_bytes: u64 = 16_777_216
     /// To `/manage`.
     pub max_manage_body_bytes: u64 = 1_048_576
-    /// Memory for the bodies of all requests together. One of 8 MiB counts as 27 MB, because the text and
-    /// the parameters read out of it count too.
+    /// Memory for the bodies of all requests together. One of 8 MiB counts as 27 MB, because the text and the parameters read out of it
+    /// count too. With very many names in its JSON it counts as up to 42 MB. If that's more than there is, it only gets in alone, and can
+    /// then take more than this.
     pub max_bodies_bytes: u64 = 268_435_456
     /// Memory for answers that wait for their readers, of all requests together. With no room left, a request is refused before
     /// anything is saved.
