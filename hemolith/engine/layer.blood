@@ -45,6 +45,7 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
 
     fn databases() -> Vec<hemolith.server.Numbered> fails { hemolith.wire.Error } {
         let found = shared.with { e => try e.numbered() }
+        if found is .Err(.TurnTaken) { fail not_saved(.TurnTaken) }
         match move found {
             .Ok(all) => all,
             .Err(_) => fail hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed during an earlier change to the databases, and the server can't save there yet. This request did nothing."),
@@ -56,8 +57,8 @@ pub layer Databases(shared: std.sync.Shared<Engine>): hemolith.server.Database, 
         found?
     }
 
-    fn prepare_database() fails { hemolith.wire.Error } {
-        let done = shared.with { e => try e.prepare_database() }
+    fn prepare_database(until: u64) fails { hemolith.wire.Error } {
+        let done = shared.with { e => try e.prepare_database(until) }
         if done is .Err(why) { fail not_saved(why) }
     }
 
@@ -115,9 +116,12 @@ fn Engine.run(e: Engine, work: hemolith.server.Work, hint: std.sync.Atomic<bool>
 }
 
 /// See `hemolith.server.Management.databases`.
+///
+/// If a disk failed while the list was being saved, somebody has to find out first which list is there. That takes the turn. If others have it
+/// for a second, this fails with `TurnTaken`, because they can be waiting for a disk that hangs.
 fn Engine.numbered(e: Engine) -> Vec<hemolith.server.Numbered> needs { std.sys.Fs, std.sys.Clock, hemolith.direct.Disk } fails { Error } {
     if e.is_unsure.load(.Acquire) {
-        e.turn.acquire(1)
+        if !e.turn.acquire_timeout(1, std.time.seconds(1)) { fail Error.TurnTaken }
         defer e.turn.release(1)
         e.be_sure()?
     }
@@ -174,6 +178,7 @@ priv fn not_saved(why: Error) -> hemolith.wire.Error {
     if is_full { return hemolith.wire.disk_full("The server's disk is full, and nothing was changed.") }
     match why {
         .MaybeSaved => hemolith.wire.Error.new(.Broken, "not_saved", "The disk failed while this was being saved, so nobody knows whether it was.").with_maybe_done(),
+        .TurnTaken => hemolith.wire.Error.new(.Busy, why.code(), "Nothing was changed, because $why. Try again soon."),
         _ => hemolith.wire.Error.new(.Broken, "not_saved", "This couldn't be saved, and nothing was changed: $why."),
     }
 }

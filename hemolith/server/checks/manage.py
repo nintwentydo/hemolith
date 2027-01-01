@@ -1372,6 +1372,23 @@ def files_come_first(server):
     expect(root.manage("list_databases")["databases"] == ["shop", "one"], "the wrong databases are there")
 
 
+def files_behind_another_change(server):
+    """If making the files has to wait for another change, that ends in time too. That change can be waiting for a disk that hangs."""
+    root = server.client()
+    before = everything(root)
+    root.ask("files busy")
+    began = time.monotonic()
+    try:
+        raise Wrong(f"it worked: {root.manage('create_database', database='new')}")
+    except Refused as e:
+        expect((e.status, e.code, e.maybe_done) == (503, "management_busy", False), f"it got {e.status} {e.error}")
+    # It waits for a while first, because most changes are quick.
+    expect(0.4 < time.monotonic() - began < 15, f"it took {time.monotonic() - began:.1f} s")
+    expect(everything(root) == before, "something changed")
+    root.ask("files work")
+    root.manage("create_database", database="new")
+
+
 def files_for_nobody(server):
     """Someone who has left by the time there's a place to run in has no files made. There's only one place here."""
     root = server.client()
@@ -1931,12 +1948,12 @@ PATIENT = {"turn_wait_ms": 20_000}
 CHECKS = [(one_history(seed, 420), ["ada"], {}) for seed in range(8)] + [
     (refusals_hide_names, ["root"], {}), (saving_fails, ["root"], {}), (unsure_databases, ["root"], {}), (unsure_settles_itself, ["root"], {}), (confirmed_means_saved, ["root"], {}), (nothing_early, ["root"], {}), (two_at_once, ["root"], PATIENT),
     (nothing_works_after, ["root"], {}), (slow_body_with_an_old_password, ["root"], {}), (slow_query_with_an_old_password, ["root"], {}), (query_waits_with_an_old_password, ["root"], ONE_AT_A_TIME), (waiting_with_an_old_password, ["root"], PATIENT), (lists_with_an_old_password, ["root"], PATIENT), (in_pieces, ["root"], {}), (a_clean_end, ["root"], PATIENT), (someone_else_with_the_same_login, ["root"], {}), (sent_again, ["root"], {}), (own_password_and_no_answer, ["root"], PATIENT), (given_up, ["root"], PATIENT), (lists_for_nobody, ["root"], {}), (waiting_ends, ["root"], {"turn_wait_ms": 50}), (other_limits, ["root"], {"running": 1, "turn_wait_ms": 50}), (stopping, ["root"], PATIENT),
-    (databases_come_and_go, ["root"], {}), (sent_with_it, ["root"], PATIENT), (stopping_slowly, ["root"], PATIENT), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (a_database_goes_during_a_list, ["root"], PATIENT), (a_list_is_from_one_moment, ["root"], PATIENT), (a_list_that_keeps_changing, ["root"], {"turn_wait_ms": 50}), (asked_before_they_left, ["root"], PATIENT), (lists_beside_changes, ["root"], PATIENT), (passwords_stay_secret, ["root"], {}),
+    (databases_come_and_go, ["root"], {}), (sent_with_it, ["root"], PATIENT), (stopping_slowly, ["root"], PATIENT), (files_come_first, ["root"], PATIENT), (files_for_nobody, ["root"], {"running": 1, **PATIENT}), (files_behind_another_change, ["root"], {"turn_wait_ms": 500}), (removed_while_in_use, ["root"], {}), (between_looking_and_running, ["root"], ONE_AT_A_TIME), (tables_by_name, ["root"], {}), (a_database_goes_during_a_list, ["root"], PATIENT), (a_list_is_from_one_moment, ["root"], PATIENT), (a_list_that_keeps_changing, ["root"], {"turn_wait_ms": 50}), (asked_before_they_left, ["root"], PATIENT), (lists_beside_changes, ["root"], PATIENT), (passwords_stay_secret, ["root"], {}),
     (odd_names, ["root"], {}), (nothing_stops_it, ["root"], {}), (from_a_web_page, ["root"], {}), (many_users, ["root"], PATIENT),
 ]
 
 # These need the stand-in's bad or slow disk, its slow queries, or its log.
-STAND_IN_ONLY = [query_waits_with_an_old_password, own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, lists_for_nobody, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly, sent_with_it]
+STAND_IN_ONLY = [query_waits_with_an_old_password, own_password_and_no_answer, a_database_goes_during_a_list, a_list_is_from_one_moment, a_list_that_keeps_changing, asked_before_they_left, saving_fails, files_for_nobody, files_come_first, files_behind_another_change, unsure_databases, lists_with_an_old_password, a_clean_end, unsure_settles_itself, nothing_early, given_up, lists_for_nobody, waiting_ends, waiting_with_an_old_password, other_limits, stopping, removed_while_in_use, between_looking_and_running, stopping_slowly, sent_with_it]
 
 
 def check_given(a, chosen):

@@ -18,6 +18,8 @@ pub enum Error {
     UnknownDatabase { name: str },
     /// Every database number has been used. They're never used again, because permissions hold them.
     NumbersRunOut,
+    /// Others have had the turn all the time that this could wait, and that can be the server's own upkeep. It did nothing.
+    TurnTaken,
     /// The server's own small database can't be used.
     Own { why: hemolith.store.Error },
     /// The same, and the disk failed to save something, where nobody tested what's left then. So somebody has to copy it first.
@@ -58,6 +60,7 @@ pub fn Error.code(e: Error) -> str {
         .NameTooLong => "name_too_long",
         .UnknownDatabase { .. } => "unknown_database",
         .NumbersRunOut => "numbers_run_out",
+        .TurnTaken => "management_busy",
         .Own { why } => why.code(),
         .HasToBeCopied { .. } => "disk_error",
         .OwnWaiting => "own_waiting",
@@ -87,6 +90,7 @@ impl Show for Error {
             .NameTooLong => s.push("a database's name can have up to $MAX_NAME_BYTES bytes"),
             .UnknownDatabase { name } => s.push("there's no database called '$name'"),
             .NumbersRunOut => s.push("this server has made as many databases as it ever can"),
+            .TurnTaken => s.push("the server is still busy with its own list of users and databases, and a disk may be holding that up"),
             .Own { why: .AlreadyThere } => s.push("the folder \"users\" in it has a file with a name that Hemolith needs (data, data.new, log0, log1 or lock). If it's yours, move it somewhere else first. If the power went during an earlier try, data.new may be left from that, and you can delete it"),
             .Own { why } => s.push("the server's own small database can't be used: $why"),
             .HasToBeCopied { why } => s.push("$why. On this kind of file system, opening it again now could lose everything in it. ${copy_first("the folder users")}"),

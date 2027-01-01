@@ -151,7 +151,7 @@ priv fn doubted(kind: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>
         {
             let (e, _) = with_ann(allowing())?
             errdefer e.close()
-            e.prepare_database()?
+            e.prepare_database(std.sys.Clock.now())?
             wrong.store(FLUSH, .Relaxed)
             // Only its name isn't saved yet.
             assert (try e.create_database("shop")) is .Err(.MaybeSaved)
@@ -259,7 +259,7 @@ priv fn named(kind: u64, wrong: std.sync.Atomic<u64>, at: std.sync.Atomic<u64>) 
     provide { Breaking(wrong), Moving(at), KindsUntil(kind, kind, wrong) } {
         let (e, _) = with_ann(allowing())?
         defer e.close()
-        e.prepare_database()?
+        e.prepare_database(std.sys.Clock.now())?
         wrong.store(NAMES, .Relaxed)
         e.create_database("shop")?
         wrong.store(0, .Relaxed)

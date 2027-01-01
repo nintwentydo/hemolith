@@ -196,7 +196,7 @@ Wait a second, or as long as the `Retry-After` header says. Then look at the err
 | --- | --- |
 | `too_busy`, `too_many_connections`, `too_many_bodies`, `memory_busy` | Too much is going on at once, or one database has as many requests as it may have. |
 | `answers_busy` | Clients aren't reading their answers fast enough, and those take too much memory. See if it's [one of yours](http.md#good-manners-for-a-client). |
-| `structure_busy`, `management_busy` | Somebody else is changing the structure or the users. |
+| `structure_busy`, `management_busy` | Somebody else is changing the structure or the users, or a disk is holding that up. |
 | `head_too_slow`, `request_too_slow` | The request took too long to arrive. |
 | `cache_busy` | Every page in memory is in use. If it goes on, give the server more [memory](server.md#memory). |
 | `stopping` | The server is stopping. |

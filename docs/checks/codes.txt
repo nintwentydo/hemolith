@@ -716,6 +716,8 @@ mistake: it says that one of Hemolith's own parts did something impossible.
 mistake: every page has a checksum, so a damaged one is damaged_page. A page that's whole and makes no sense was written that way.
 --- bad_step, lost_entries, lost_load, lost_sorter, nothing_to_blame
 mistake: a change that goes through every row would have to lose track of its own work.
+--- structure_numbers_ran_out
+mistake: a database can have its structure changed four quintillion times.
 --- row_numbers_ran_out
 mistake: a table has numbers for four quintillion rows.
 --- ids_exhausted

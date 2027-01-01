@@ -193,7 +193,7 @@ priv layer Keeps(kept: std.sync.Shared<Kept>): hemolith.server.Management needs 
         if shut == "maybe" { fail failed.with_maybe_done() }
         kept.with() { k => k.registry.with() { mut r => tables_of(r, database) } }
     }
-    fn prepare_database() fails { hemolith.wire.Error } { prepare(kept)? }
+    fn prepare_database(until: u64) fails { hemolith.wire.Error } { prepare(kept, until)? }
     fn create_database(name: str) fails { hemolith.wire.Error } {
         change_registry(kept) { mut r =>
             r.list.push(Shop { number: r.next, name: name.clone(), next_table: 1, tables: [] })
@@ -242,14 +242,16 @@ priv fn hold_next(kept: std.sync.Shared<Kept>, words: Vec<str>) -> u64 {
 }
 
 /// There's nothing to get ready here, so this only counts, and waits or fails when it's told to.
-priv fn prepare(kept: std.sync.Shared<Kept>) needs { std.sys.Clock } fails { hemolith.wire.Error } {
+priv fn prepare(kept: std.sync.Shared<Kept>, until: u64) needs { std.sys.Clock } fails { hemolith.wire.Error } {
     kept.with() { k => k.files.with() { mut f => f.asked += 1 } }
     // A check that broke mustn't leave this here for ever.
     for _ in 0..6_000 {
         let how = kept.with() { k => k.files.with() { mut f => f.how.clone() } }
         // With `maybe_done`, which a layer shouldn't give here.
         if how == "fail" { fail hemolith.wire.Error.new(.Broken, "not_saved", "The stand-in was told to fail.").with_maybe_done() }
-        if how != "hold" { return }
+        // As if a change that waits for a disk had the turn.
+        if how == "busy" && std.sys.Clock.now() >= until { fail hemolith.wire.Error.new(.Busy, "management_busy", "The stand-in was told that others have the turn.") }
+        if how != "hold" && how != "busy" { return }
         std.sys.Clock.sleep(std.time.millis(5))
     }
 }
